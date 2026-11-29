@@ -678,7 +678,16 @@ jobs:
           if state=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null); then
             if [[ "$state" == false ]]; then exit 0; fi
           else
-            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "UFlinux kernels ${FINGERPRINT:0:12}" \
+            # Pin the release to the commit that produced these artifacts. A
+            # long build is usually behind main by the time it publishes, and
+            # GitHub rejects a GITHUB_TOKEN release whose target_commitish is
+            # not the default branch tip, so create the tag object here and let
+            # the pre-existing tag define the target.
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f "ref=refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+            fi
+            gh release create "$tag" --draft --title "UFlinux kernels ${FINGERPRINT:0:12}" \
               --notes "Signed Alpine kernel APKs. See the build manifests and SHA256SUMS."
           fi
           expected=$(find dist -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)

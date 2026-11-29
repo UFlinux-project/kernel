@@ -11,53 +11,46 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Probe release creation with GITHUB_TOKEN
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 10
+      - name: Replicate the publish release-creation fix with a stale head
         run: |
-          echo "event=$GITHUB_EVENT_NAME actor=$GITHUB_ACTOR"
+          set -euo pipefail
           api="repos/$GITHUB_REPOSITORY"
+          tag="kernels-probe-fix-$GITHUB_RUN_ID"
+          stale=$(git rev-parse HEAD~5 2>/dev/null || echo "$GITHUB_SHA")
+          echo "head=$GITHUB_SHA stale=$stale"
 
-          rm_probe() {
-            gh api -X DELETE "$api/releases/$(printf '%s' "$1" | jq -r .id)" >/dev/null 2>&1 || true
-          }
-
-          echo "--- A: POST /releases with a neutral tag ---"
-          if out=$(gh api -X POST "$api/releases" -f tag_name="probe-${GITHUB_RUN_ID}" -F draft=true 2>&1); then
-            echo "A OK"; rm_probe "$out"
+          echo "--- T0: control, --target stale (expect 403) ---"
+          if gh release create "kernels-probe-ctl-$GITHUB_RUN_ID" --draft --target "$stale" \
+               --title ctl --notes ctl 2>&1; then
+            echo "T0 OK (unexpected)"
+            gh release delete "kernels-probe-ctl-$GITHUB_RUN_ID" --yes || true
           else
-            echo "A FAILED: $out"
+            echo "T0 FAILED as expected"
           fi
 
-          echo "--- B: POST /releases with a kernels-* tag ---"
-          if out=$(gh api -X POST "$api/releases" -f tag_name="kernels-probe-${GITHUB_RUN_ID}" -F draft=true 2>&1); then
-            echo "B OK"; rm_probe "$out"
+          echo "--- T1: create tag object at stale sha via git API ---"
+          gh api -X POST "$api/git/refs" -f "ref=refs/tags/$tag" -f sha="$stale" >/dev/null
+          echo "T1 OK"
+
+          echo "--- T2: gh release create without --target ---"
+          if gh release create "$tag" --draft --title probe --notes probe 2>&1; then
+            echo "T2 OK"
           else
-            echo "B FAILED: $out"
+            echo "T2 FAILED"
           fi
 
-          echo "--- C: POST /git/refs for refs/tags/kernels-probe-ref, then release it ---"
-          if gh api -X POST "$api/git/refs" -f "ref=refs/tags/kernels-probe-${GITHUB_RUN_ID}-ref" \
-               -f sha="$GITHUB_SHA" >/dev/null 2>&1; then
-            echo "C tag OK"
-            if out=$(gh api -X POST "$api/releases" -f tag_name="kernels-probe-${GITHUB_RUN_ID}-ref" \
-                      -F draft=true -F make_latest=false 2>&1); then
-              echo "C release OK"; rm_probe "$out"
-            else
-              echo "C release FAILED: $out"
-            fi
-            gh api -X DELETE "$api/git/refs/tags/kernels-probe-${GITHUB_RUN_ID}-ref" >/dev/null 2>&1 || true
+          echo "--- T3: upload + undraft ---"
+          echo probe > probe-asset.txt
+          if gh release upload "$tag" probe-asset.txt --clobber &&
+             gh release edit "$tag" --draft=false; then
+            echo "T3 OK"
           else
-            echo "C tag FAILED"
+            echo "T3 FAILED"
           fi
 
-          echo "--- D: POST /releases with an EXISTING kernels-* tag ---"
-          if out=$(gh api -X POST "$api/releases" -f tag_name="kernels-b60c3c0382893f04f022c7e6" \
-                    -F draft=true -f target_commitish="$GITHUB_SHA" 2>&1); then
-            echo "D OK (unexpected: a live release already uses that tag)"; rm_probe "$out"
-          else
-            echo "D FAILED: $out"
-          fi
-
-          echo "--- E: rulesets visible to this token ---"
-          gh api "$api/rulesets" 2>&1 | head -20
-          echo "--- F: tag protection visible to this token ---"
-          gh api "$api/tag-protection" 2>&1 | head -20
+          echo "--- cleanup ---"
+          gh release delete "$tag" --yes || true
+          gh api -X DELETE "$api/git/refs/tags/$tag" || true
