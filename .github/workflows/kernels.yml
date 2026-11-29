@@ -515,7 +515,10 @@ jobs:
 
   coexist:
     needs: [resolve, build]
-    if: needs.resolve.outputs.full_release == 'true'
+    # !cancelled() keeps a dev release alive: without profiles the bolt job is skipped, and a
+    # skipped job would otherwise cascade down the needs graph and skip this job too, so a
+    # force-published release would never reach publish.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.resolve.outputs.full_release == 'true' }}
     strategy:
       matrix:
         include:
