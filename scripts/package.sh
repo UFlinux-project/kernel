@@ -74,6 +74,24 @@ if [ -n "$nvidia" ]; then
         --output "/out/$driver_package-$driver_version-r$revision.apk"
 fi
 mv /out/modules-root/lib/modules /out/stage/lib/modules
+# Packaging consumes the driver files, but later phases re-use this tree: the BOLT job re-tars
+# stage into the rewritten artifact after running this same phase to collect its profiles, and
+# the build job then packages the driver APK out of that artifact. Put the files back so a
+# second packaging run sees the same tree as the first.
+if [ -n "$nvidia" ]; then
+    staged_drivers=/out/stage/lib/modules/"$abi"/kernel/drivers/video
+    mv /out/driver-root/lib/modules/"$abi"/kernel/drivers/video/nvidia* "$staged_drivers"/
+    if [ -n "$unlock" ]; then
+        mv /out/driver-root/lib/modules/"$abi"/kernel/drivers/video/gpu_unlock* "$staged_drivers"/
+        mv /out/driver-root/lib/firmware/gpu-unlock /out/stage/lib/firmware/
+        mv /out/driver-root/etc/mkinitfs/features.d/gpu-unlock.modules \
+            /out/driver-root/etc/mkinitfs/features.d/gpu-unlock.files \
+            /out/stage/etc/mkinitfs/features.d/
+        mv /out/driver-root/usr/share/licenses/gpu-unlock \
+            /out/driver-root/usr/share/licenses/gpu-unlock-firmware \
+            /out/stage/usr/share/licenses/
+    fi
+fi
 rm -rf /out/modules-root /out/driver-root
 cp "$key.pub" /out/
 
