@@ -51,7 +51,7 @@ diff --git a/bolt/lib/Rewrite/LinuxKernelRewriter.cpp b/bolt/lib/Rewrite/LinuxKe
    const uint64_t SectionSize = SectionOrError->getSize();
    const uint64_t SectionAddress = SectionOrError->getAddress();
    assert((SectionSize % 4) == 0 &&
-@@ -498,6 +507,75 @@ void LinuxKernelRewriter::processLKKSymtab(bool IsGPL) {
+@@ -498,6 +507,81 @@ void LinuxKernelRewriter::processLKKSymtab(bool IsGPL) {
    }
  }
  
@@ -70,8 +70,14 @@ diff --git a/bolt/lib/Rewrite/LinuxKernelRewriter.cpp b/bolt/lib/Rewrite/LinuxKe
 +    if (Section.getSize() % 4)
 +      return createStringError(errc::executable_format_error,
 +                               "invalid patch-site table %s", Name.str().c_str());
++#if LLVM_VERSION_MAJOR >= 23
 +    AddressExtractor AE(Section.getContents(), Section.getAddress(),
 +                        BC.AsmInfo->isLittleEndian());
++#else
++    AddressExtractor AE(Section.getContents(), Section.getAddress(),
++                        BC.AsmInfo->isLittleEndian(),
++                        BC.AsmInfo->getCodePointerSize());
++#endif
 +    AddressExtractor::Cursor Cursor(0);
 +    while (Cursor.tell() < Section.getSize()) {
 +      const uint64_t Offset = Cursor.tell();
