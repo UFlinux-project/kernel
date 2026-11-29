@@ -156,6 +156,48 @@ def nvidia_open():
             "url": f"https://codeload.github.com/{repo}/tar.gz/{tag}"}
 
 
+def make_variables(text):
+    """Assignments of a Makefile with its line continuations joined, so values can be matched."""
+    return re.sub(r"^\t+", "", text.replace("\\\n", " "), flags=re.M)
+
+
+def gpu_unlock():
+    """gpu-unlock at the current tip of main, used by the flavor that ships it as a module.
+
+    The project has no release tags, so the branch tip is resolved to a commit and the build uses
+    that commit's tarball. Like the driver, this is an optional extra for one flavor: a GitHub
+    outage or a layout change is returned as an error record instead of aborting the matrix.
+    """
+    repo = "Zagitta/gpu-unlock"
+    unavailable = "gpu-unlock is unavailable, since {}"
+    try:
+        ref = commit(repo, "main")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return {"version": None, "ref": "", "url": None,
+                "error": unavailable.format(f"the newest {repo} commit could not be read ({error})")}
+    try:
+        version = fetch(raw(repo, ref, "VERSION")).decode().strip()
+        makefile = make_variables(fetch(raw(repo, ref, "Makefile")).decode())
+        artifacts = fetch(raw(repo, ref, "firmware/fetch_artifacts.py")).decode()
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return {"version": None, "ref": "", "url": None,
+                "error": unavailable.format(f"the {repo} sources at {ref[:12]} could not be read ({error})")}
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return {"version": None, "ref": "", "url": None,
+                "error": unavailable.format(f"{repo} has an unexpected VERSION {version!r}")}
+    # The module reads firmware that the project extracts from one pinned driver release, and the
+    # input URLs are pinned next to that version, so both come from the resolved tree.
+    nv = re.search(r"^NV\s*:=\s*(\d+\.\d+\.\d+)\s*$", makefile, re.M)
+    entries = re.findall(r'"filename":\s*((?:"[^"]*"\s*)+),\s*"url":\s*((?:"[^"]*"\s*)+)', artifacts)
+    inputs = [{"filename": "".join(re.findall(r'"([^"]*)"', name)),
+               "url": "".join(re.findall(r'"([^"]*)"', url))} for name, url in entries]
+    if not nv or len(inputs) < 2 or any(not item["url"].startswith("https://") for item in inputs):
+        return {"version": None, "ref": "", "url": None,
+                "error": unavailable.format(f"{repo} at {ref[:12]} does not describe its NVIDIA inputs")}
+    return {"version": version, "ref": ref, "url": f"https://codeload.github.com/{repo}/tar.gz/{ref}",
+            "nvidia": nv[1], "inputs": inputs}
+
+
 def alpine_root(arch):
     listing = fetch(f"{ALPINE}/latest-stable/releases/{arch}/latest-releases.yaml").decode()
     match = re.search(r"^  file: (alpine-minirootfs-([0-9.]+)-[^\s]+\.tar\.gz)$", listing, re.M)
@@ -293,6 +335,10 @@ def resolve(selected=None, *, generate_profiles=False):
             if "nvidia" not in drivers:
                 drivers["nvidia"] = nvidia_open()
             target["nvidia"] = drivers["nvidia"]
+        if target.get("gpu_unlock"):
+            if "gpu_unlock" not in drivers:
+                drivers["gpu_unlock"] = gpu_unlock()
+            target["gpu_unlock"] = drivers["gpu_unlock"]
         if "config" in target:
             target["config_url"] = raw("alpinelinux/aports", aports, f"main/linux-lts/{target['config']}")
         target["alpine"] = alpine[target["apk"]]

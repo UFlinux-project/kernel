@@ -31,6 +31,23 @@ if [ -d "$drivers" ] && find "$drivers" -maxdepth 1 -name 'nvidia*.ko*' | grep -
 else
     nvidia=
 fi
+# gpu-unlock is carved out of the driver's own firmware and is pointless without the driver, so it
+# shares the driver package: the module, the firmware it requests, the mkinitfs feature that ships
+# that firmware, and the licenses for both parts. The build installs all of it or none of it.
+if [ -n "$nvidia" ] && find "$drivers" -maxdepth 1 -name 'gpu_unlock.ko*' | grep -q .; then
+    mv "$drivers"/gpu_unlock* /out/driver-root/lib/modules/"$abi"/kernel/drivers/video/
+    mkdir -p /out/driver-root/lib/firmware /out/driver-root/etc/mkinitfs/features.d \
+        /out/driver-root/usr/share/licenses
+    mv /out/stage/lib/firmware/gpu-unlock /out/driver-root/lib/firmware/
+    mv /out/stage/etc/mkinitfs/features.d/gpu-unlock.modules \
+        /out/stage/etc/mkinitfs/features.d/gpu-unlock.files \
+        /out/driver-root/etc/mkinitfs/features.d/
+    mv /out/stage/usr/share/licenses/gpu-unlock /out/stage/usr/share/licenses/gpu-unlock-firmware \
+        /out/driver-root/usr/share/licenses/
+    unlock=1
+else
+    unlock=
+fi
 /out/apk-zstd mkpkg --xattrs=no --files /out/stage --compression zstd:9 --sign-key "$key" \
     --info "name:$package" --info "version:$release" --info "arch:$architecture" \
     --info "description:UFlinux kernel for $name" --info "license:GPL-2.0-only" \
@@ -46,9 +63,11 @@ fi
 if [ -n "$nvidia" ]; then
     driver_version=$(python3 -c 'import json,sys; print(json.load(open("/out/build.json"))["nvidia"]["version"])')
     test -n "$driver_version"
+    description="NVIDIA open GPU kernel modules for the UFlinux $name kernel"
+    [ -z "$unlock" ] || description="$description plus the gpu-unlock module and its firmware"
     /out/apk-zstd mkpkg --xattrs=no --files /out/driver-root --compression zstd:9 --sign-key "$key" \
         --info "name:$driver_package" --info "version:$driver_version-r$revision" --info "arch:$architecture" \
-        --info "description:NVIDIA open GPU kernel modules for the UFlinux $name kernel" \
+        --info "description:$description" \
         --info "license:MIT AND GPL-2.0-only" \
         --info "url:https://github.com/NVIDIA/open-gpu-kernel-modules" \
         --info "depends:kmod $modules_package=$release" \
@@ -114,6 +133,34 @@ if [ -n "$nvidia" ]; then
     done
     # depmod has to know about them, otherwise modprobe would never find the driver.
     grep -q '^kernel/drivers/video/nvidia.ko.zst:' "/guest/lib/modules/$abi/modules.dep"
+fi
+if [ -n "$unlock" ]; then
+    # gpu-unlock is built against this kernel too, so it has the same vermagic and signature.
+    unlock_module="/guest/lib/modules/$abi/kernel/drivers/video/gpu_unlock.ko.zst"
+    test -s "$unlock_module"
+    test "$(modinfo -F vermagic "$unlock_module" | cut -d ' ' -f1)" = "$abi"
+    [ -z "$signer" ] || test "$(modinfo -F signer "$unlock_module")" = "$signer"
+    grep -q '^kernel/drivers/video/gpu_unlock.ko.zst:' "/guest/lib/modules/$abi/modules.dep"
+    # The module requests its firmware under the driver release the build extracted it from, so the
+    # installed layout has to carry every generated file under that exact directory.
+    unlock_nv=$(python3 -c 'import json,sys; print(json.load(open("/out/build.json"))["gpu_unlock"]["nvidia"])')
+    firmware="/guest/lib/firmware/gpu-unlock/$unlock_nv"
+    count=$(python3 -c 'import json,sys; print(len(json.load(open("/out/build.json"))["gpu_unlock"]["firmware"]))')
+    test "$count" -gt 0
+    test "$(find "$firmware" -type f | wc -l)" = "$count"
+    test -s "/guest/usr/share/licenses/gpu-unlock/GPL-2.0.txt"
+    test -s "/guest/usr/share/licenses/gpu-unlock-firmware/NVIDIA-LICENSE"
+    # The module does declare its firmware, but mkinitfs only copies firmware for modules a feature
+    # pulled in, so the shipped drop-in is what gets the whole directory into an image. Building an
+    # image with the feature enabled is what proves it.
+    chroot /guest mkinitfs -q -C none -F "base ext4 virtio gpu-unlock" -o /tmp/gpu-unlock.cpio "$abi"
+    chroot /guest cpio -t -F /tmp/gpu-unlock.cpio >/out/gpu-unlock-initramfs 2>/dev/null
+    chroot /guest rm /tmp/gpu-unlock.cpio
+    # mkinitfs rewrites the paths it copies through lddtree, so the entries can show up under either
+    # /lib or the merged-usr /usr/lib.
+    grep -qxE "(usr/)?lib/modules/$abi/kernel/drivers/video/gpu_unlock\.ko\.zst" /out/gpu-unlock-initramfs
+    test "$(grep -cE "(usr/)?lib/firmware/gpu-unlock/$unlock_nv/" /out/gpu-unlock-initramfs)" = "$count"
+    rm -f /out/gpu-unlock-initramfs
 fi
 cp "/guest/boot/initramfs-uflinux-$name" /out/initramfs
 chmod 644 /out/initramfs

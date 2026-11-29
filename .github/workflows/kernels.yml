@@ -332,6 +332,8 @@ jobs:
           # here, where it happened, instead of leaving it to the publish job.
           driver_error=$(jq -r '.nvidia.error // empty' "work/$TARGET/build.json")
           [[ -z "$driver_error" ]] || echo "::warning::$driver_error"
+          unlock_error=$(jq -r '.gpu_unlock.error // empty' "work/$TARGET/build.json")
+          [[ -z "$unlock_error" ]] || echo "::warning::$unlock_error"
           if [[ "$REQUIRE_PROFILE" == true ]]; then
             jq -e '.pgo == true' "work/$TARGET/build.json"
           fi
@@ -619,6 +621,18 @@ jobs:
               else
                 echo "::error::The $target flavor has neither a driver package nor a recorded driver failure"
                 exit 1
+              fi
+              # gpu-unlock rides in the driver package, so it is only expected when that package
+              # exists. Its firmware is generated at build time, so a recorded release without any
+              # firmware file means the generation step silently produced nothing.
+              if [[ "$(jq -r --arg target "$target" '.[$target].gpu_unlock // false' targets.json)" == true &&
+                    ${#driver[@]} == 1 ]]; then
+                if jq -e '.gpu_unlock.error' "dist/build-$target.json" >/dev/null; then
+                  echo "::warning::$(jq -r '.gpu_unlock.error' "dist/build-$target.json")"
+                else
+                  jq -e '.gpu_unlock.version and .gpu_unlock.ref and
+                         (.gpu_unlock.firmware | length > 0)' "dist/build-$target.json" >/dev/null
+                fi
               fi
             fi
           done

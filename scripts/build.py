@@ -12,7 +12,7 @@ import shutil
 import subprocess
 
 import kernel_pgo
-from resolve import ROOT, fetch
+from resolve import ROOT, fetch, make_variables
 
 
 def run(*args, cwd=None, capture=False):
@@ -508,6 +508,134 @@ def nvidia_modules(kernel, obj, stage_dir, output, name, target, abi, jobs):
     return record
 
 
+def gpu_unlock_module(kernel, obj, stage_dir, output, name, target, abi, jobs, driver):
+    """Build the gpu-unlock module and generate the firmware it loads into the staged tree.
+
+    gpu-unlock unlocks the NVIDIA boards the open driver refuses to initialise outside the datacentre
+    SKUs. It is its own module, but it is only useful beside the driver and its firmware is carved out
+    of one pinned driver release, so it shares the driver package and is skipped whenever the driver
+    itself did not build.
+
+    The firmware is not in the source archive: it is extracted from NVIDIA's source tarball and .run
+    installer at build time, which is why those inputs and the result are cached under the output
+    directory. Nothing here is fatal, either: the module is an optional extra, so a failure costs only
+    the driver package and the reason is recorded in the build metadata.
+    """
+    info = target.get("gpu_unlock") or {}
+
+    def skipped(reason):
+        return {"version": None, "ref": "", "url": None, "sha256": None, "nvidia": None,
+                "firmware": [], "error": f"gpu-unlock is missing from {name}, since {reason}"}
+
+    if driver and driver.get("error"):
+        return skipped("the NVIDIA open kernel modules did not build")
+    url = info.get("url")
+    if not url:
+        return skipped(info.get("error") or "the flavor had no resolved gpu-unlock commit")
+    version = str(info.get("version", "")).strip()
+    driver_version = str(info.get("nvidia", "")).strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not re.fullmatch(r"\d+\.\d+\.\d+", driver_version):
+        raise SystemExit(f"{name}: unexpected gpu-unlock record {info!r}")
+    record = {"version": version, "ref": info.get("ref", ""), "url": url, "sha256": None,
+              "nvidia": driver_version, "firmware": []}
+    source = output / "gpu-unlock"
+    if source.exists():
+        shutil.rmtree(source)
+    source.mkdir(parents=True)
+    archive = output / "gpu-unlock.tar.gz"
+    cache = output / "gpu-unlock-cache"
+    inputs, assets = cache / "inputs", cache / "assets"
+    # The module asks for its firmware under the driver release it was generated from, so the
+    # firmware directory is named after that version rather than after gpu-unlock itself.
+    firmware = stage_dir / "lib/firmware/gpu-unlock"
+    licenses = stage_dir / "usr/share/licenses"
+    module_dir = stage_dir / "lib/modules" / abi / "kernel/drivers/video"
+    features = stage_dir / "etc/mkinitfs/features.d"
+    try:
+        get(url, archive)
+        digest = hashlib.sha256()
+        with archive.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        record["sha256"] = digest.hexdigest()
+        run("tar", "-xf", archive, "-C", source, "--strip-components=1", "--no-same-owner")
+        # Which files the extraction has to produce is upstream's list, not ours to duplicate.
+        makefile = make_variables((source / "Makefile").read_text())
+        listed = re.search(r"^FIRMWARE_FILES\s*:=\s*(.*)$", makefile, re.M)
+        firmware_files = listed[1].split() if listed else []
+        if not firmware_files:
+            raise RuntimeError("the gpu-unlock Makefile lists no firmware files")
+        inputs.mkdir(parents=True, exist_ok=True)
+        for entry in info.get("inputs") or []:
+            local = inputs / str(entry["filename"])
+            if not local.is_file():
+                get(entry["url"], local)
+        # Extraction reads a 344 MB installer, so only redo it when the cache is not what this
+        # commit and driver release would have produced.
+        stamp = cache / ".generated"
+        wanted = [assets / "NVIDIA-LICENSE"] + [assets / item for item in firmware_files]
+        if (not stamp.is_file() or stamp.read_text() != f"{record['ref']} {driver_version}"
+                or not all(item.is_file() for item in wanted)):
+            run("make", "-C", str(source), f"INPUTS={inputs}", f"ASSETS={assets}", "firmware")
+            for item in wanted:
+                if not item.is_file():
+                    raise RuntimeError(f"gpu-unlock generated no {item.name}")
+            stamp.write_text(f"{record['ref']} {driver_version}")
+        # The module's own Makefile is a wrapper around an installed kernel tree, which is what a
+        # dkms build has; here the kernel rules are invoked directly, with the flavor's toolchain,
+        # and its modules_install goes through them so the module is stripped, signed, compressed
+        # and covered by depmod exactly like the driver and the in-tree modules.
+        build = ["make", "-C", str(kernel), f"O={obj}", f"ARCH={target['arch']}", "LOCALVERSION=",
+                 "CC=clang", "LD=ld.lld", "OBJDUMP=llvm-objdump", "LLVM=1", "LLVM_IAS=1",
+                 f"M={source / 'kernel/gpu_unlock'}", jobs]
+        run(*build, "modules")
+        run(*build, "modules_install", f"INSTALL_MOD_PATH={stage_dir}", "INSTALL_MOD_STRIP=1",
+            "INSTALL_MOD_DIR=kernel/drivers/video")
+        if not list(module_dir.glob("gpu_unlock.ko*")):
+            raise RuntimeError("gpu-unlock installed no module")
+        (firmware / driver_version).mkdir(parents=True, exist_ok=True)
+        for item in firmware_files:
+            installed = firmware / driver_version / item
+            shutil.copy2(assets / item, installed)
+            os.chmod(installed, 0o644)
+        record["firmware"] = firmware_files
+        # mkinitfs has no nvidia feature, and it only copies firmware that belongs to a module some
+        # feature pulled in, so the firmware reaches an initramfs through a feature file of its own.
+        # Enabling the feature stays the administrator's choice, since the driver is usually loaded
+        # later.
+        features.mkdir(parents=True, exist_ok=True)
+        (features / "gpu-unlock.modules").write_text("kernel/drivers/video/gpu_unlock.ko*\n")
+        (features / "gpu-unlock.files").write_text("lib/firmware/gpu-unlock\n")
+        for directory, files in ((licenses / "gpu-unlock", sorted((source / "licenses").glob("*.txt"))),
+                                 (licenses / "gpu-unlock-firmware", [assets / "NVIDIA-LICENSE",
+                                                                     source / "firmware/NOTICE.md"])):
+            directory.mkdir(parents=True, exist_ok=True)
+            for item in files:
+                shutil.copy2(item, directory / item.name)
+                os.chmod(directory / item.name, 0o644)
+    except (subprocess.CalledProcessError, OSError, RuntimeError) as error:
+        reason = (f"exit status {error.returncode}" if isinstance(error, subprocess.CalledProcessError)
+                  else str(error))
+        record["error"] = (f"gpu-unlock {version} did not build against {abi}, so {name} publishes "
+                           f"without it ({reason})")
+        record["firmware"] = []
+        print(f"{name}: {record['error']}", flush=True)
+        # Ship nothing half-built: the driver package is only made when its modules are there, and
+        # firmware or feature files without the module would end up in the base kernel package.
+        if module_dir.is_dir():
+            for leftover in module_dir.glob("gpu_unlock.ko*"):
+                leftover.unlink(missing_ok=True)
+        shutil.rmtree(firmware, ignore_errors=True)
+        shutil.rmtree(licenses / "gpu-unlock", ignore_errors=True)
+        shutil.rmtree(licenses / "gpu-unlock-firmware", ignore_errors=True)
+        for feature in ("gpu-unlock.modules", "gpu-unlock.files"):
+            (features / feature).unlink(missing_ok=True)
+        run("depmod", "-ae", "-F", str(obj / "System.map"), "-b", str(stage_dir), abi)
+    finally:
+        archive.unlink(missing_ok=True)
+    return record
+
+
 def stage(kernel, obj, dest, name, target, kbuild, image, abi):
     boot = dest / "boot"
     boot.mkdir(parents=True)
@@ -743,6 +871,8 @@ def main():
     abi = run(*kbuild, "-s", "kernelrelease", capture=True).strip()
     stage(kernel, obj, output / "stage", name, target, kbuild, image, abi)
     driver = nvidia_modules(kernel, obj, output / "stage", output, name, target, abi, jobs) if target.get("nvidia_open") else None
+    unlock = (gpu_unlock_module(kernel, obj, output / "stage", output, name, target, abi, jobs, driver)
+              if target.get("gpu_unlock") else None)
     module_key = (settings.get("MODULE_SIG_KEY") or '""').strip('"')
     if settings.get("MODULE_SIG_ALL") == "y" and module_key:
         # Publish the certificate modules are signed against. The private key stays in the
@@ -772,6 +902,8 @@ def main():
         omissions["MGLRU"] = "No MGLRU boot-default support in the effective Kconfig"
     if driver and driver.get("error"):
         omissions["NVIDIA open driver"] = driver["error"]
+    if unlock and unlock.get("error"):
+        omissions["NVIDIA gpu-unlock"] = unlock["error"]
     metadata = {"target": name, "arch": target["apk"], "version": target["version"],
                 "source": target["ref"], "source_url": target["url"], "abi": abi, "patches": records,
                 "pgo": bool(pgo), "pgo_instrumented": args.profile_build, "bolt": bolt_applied, "omissions": omissions,
@@ -784,6 +916,8 @@ def main():
                 "pgo_sha256": pgo_data["sha256"] if pgo else None}
     if driver:
         metadata["nvidia"] = driver
+    if unlock:
+        metadata["gpu_unlock"] = unlock
     if args.bolt_baseline and x86:
         metadata["bolt_bug_entry_size"] = bug_entry_size
     write_build_metadata(output, name, metadata)
