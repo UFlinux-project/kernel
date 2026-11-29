@@ -1,0 +1,71 @@
+name: publish probe 2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FINGERPRINT: deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Replicate publish release creation
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          cleanup() {
+            gh api -X DELETE "$api/releases/$(gh api "$api/releases/tags/$1" --jq .id 2>/dev/null)" >/dev/null 2>&1 || true
+            gh api -X DELETE "$api/git/refs/tags/$1" >/dev/null 2>&1 || true
+          }
+
+          echo "=== V1: gh release create, --target \$GITHUB_SHA (exact publish form) ==="
+          tag="kernels-${FINGERPRINT:0:24}"
+          if out=$(gh release create "$tag" --draft --target "$GITHUB_SHA" \
+                    --title "probe" --notes "probe" 2>&1); then
+            echo "V1 OK: $out"
+          else
+            echo "V1 FAILED: $out"
+          fi
+          cleanup "$tag"
+
+          echo "=== V2: gh release create, no --target ==="
+          tag2="kernels-${FINGERPRINT:0:20}v2"
+          if out=$(gh release create "$tag2" --draft \
+                    --title "probe" --notes "probe" 2>&1); then
+            echo "V2 OK: $out"
+          else
+            echo "V2 FAILED: $out"
+          fi
+          cleanup "$tag2"
+
+          echo "=== V3: gh release create, --target HEAD (branch name) ==="
+          tag3="kernels-${FINGERPRINT:0:20}v3"
+          if out=$(gh release create "$tag3" --draft --target main \
+                    --title "probe" --notes "probe" 2>&1); then
+            echo "V3 OK: $out"
+          else
+            echo "V3 FAILED: $out"
+          fi
+          cleanup "$tag3"
+
+          echo "=== V4: gh api POST /releases with target_commitish=HEAD~1 sha ==="
+          old=$(git rev-parse HEAD~1 2>/dev/null || echo "$GITHUB_SHA")
+          tag4="kernels-${FINGERPRINT:0:20}v4"
+          if out=$(gh api -X POST "$api/releases" -f tag_name="$tag4" -F draft=true \
+                    -f target_commitish="$old" -f name=probe 2>&1); then
+            echo "V4 OK (target $old)"
+          else
+            echo "V4 FAILED (target $old): $out"
+          fi
+          cleanup "$tag4"
+
+          echo "=== V5: gh release view on a nonexistent kernels-* tag (exit code) ==="
+          gh release view "kernels-doesnotexist0000000000" --json isDraft --jq '.isDraft'; echo "exit=$?"
