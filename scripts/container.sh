@@ -84,7 +84,7 @@ major=$(jq -er --arg arch "$builder" '.toolchains[$arch].major' "$resolved")
 # Map the rolling mirror to the stable Alpine series chosen by the resolver.
 aports_ref=$(jq -er .aports "$resolved")
 series=$(jq -r '.alpine.x86_64.series' "$resolved")
-printf 'https://dl-cdn.alpinelinux.org/alpine/%s/main\nhttps://dl-cdn.alpinelinux.org/alpine/%s/community\n' "$series" "$series" >"$output/repositories"
+printf 'https://cdn.alpinelinux.org/%s/main\nhttps://cdn.alpinelinux.org/%s/community\n' "$series" "$series" >"$output/repositories"
 cp "$resolved" "$output/resolved.json"
 if [[ "$phase" != package ]]; then
     build_image=$(alpine_image "$resolved" "$builder")

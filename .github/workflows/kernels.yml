@@ -552,7 +552,7 @@ jobs:
           image=$(alpine_image work/resolved.json "$TARGET_ARCH")
           series=$(jq -r '.alpine.x86_64.series' work/resolved.json)
           docker run --rm -v "$PWD/work:/work:ro" -v "$PWD/scripts:/scripts:ro" "$image" sh -ec '
-            printf "https://dl-cdn.alpinelinux.org/alpine/%s/main\n" "$1" >/etc/apk/repositories
+            printf "https://cdn.alpinelinux.org/%s/main\n" "$1" >/etc/apk/repositories
             . /scripts/guest-root.sh
             install_guest_root "$2"
             for flavor in generic virt; do
@@ -657,7 +657,7 @@ jobs:
           aports_ref=$(jq -er .aports work/resolved.json)
           docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$PWD/work:/work" \
             "$(cat work/signing-image)" sh -ec '
-              printf "https://dl-cdn.alpinelinux.org/alpine/%s/main\n" "$1" >/etc/apk/repositories
+              printf "https://cdn.alpinelinux.org/%s/main\n" "$1" >/etc/apk/repositories
               sh /scripts/build-apk-zstd.sh "$2" "$1" /work/signing-tools
             ' sh "$series" "$aports_ref"
       - name: Sign and verify APKs
@@ -668,7 +668,7 @@ jobs:
           docker run --rm -e UFLINUX_APK_SIGNING_KEY -v "$PWD/dist:/dist" \
             -v "$PWD/work/signing-tools/apk-zstd:/apk-zstd:ro" \
             -v "$PWD/scripts/sign.py:/sign.py:ro" "$(cat work/signing-image)" sh -ec '
-              printf "https://dl-cdn.alpinelinux.org/alpine/%s/main\n" "$1" >/etc/apk/repositories
+              printf "https://cdn.alpinelinux.org/%s/main\n" "$1" >/etc/apk/repositories
               apk add --no-progress openssl python3
               UFLINUX_APK=/apk-zstd python3 /sign.py /dist
             ' sh "$series"

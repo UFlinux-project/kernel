@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-ALPINE = "https://dl-cdn.alpinelinux.org/alpine"
+ALPINE = "https://cdn.alpinelinux.org"
 API = "https://api.github.com"
 RAW = "https://raw.githubusercontent.com"
 PLATFORMS = {"x86_64": "amd64", "aarch64": "arm64", "riscv64": "riscv64"}
