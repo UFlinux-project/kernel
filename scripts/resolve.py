@@ -25,23 +25,28 @@ LLVM_APT_CODENAME = "resolute"
 
 
 def fetch(url, *, missing=False):
+    """Read a URL, riding out the throttling and flakes a matrix run hits on shared runners."""
     headers = {"User-Agent": "uflinux-kernel-builder"}
     token = os.getenv("GH_TOKEN")
     if token and urllib.parse.urlparse(url).hostname == "api.github.com":
         headers["Authorization"] = f"Bearer {token}"
-    for attempt in range(3):
+    for attempt in range(5):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as response:
                 return response.read()
         except urllib.error.HTTPError as error:
             if missing and error.code == 404:
                 return None
-            if error.code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+            if error.code not in (408, 429, 500, 502, 503, 504) or attempt == 4:
                 raise
+            # A throttle says how long to wait; anything else backs off on our own.
+            asked = error.headers.get("Retry-After")
+            delay = int(asked) if asked and asked.isdigit() else 2 ** attempt
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
-            if attempt == 2:
+            if attempt == 4:
                 raise
-        time.sleep(2 ** attempt)
+            delay = 2 ** attempt
+        time.sleep(min(delay, 60))
 
 
 def github(path, *, missing=False):

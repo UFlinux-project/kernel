@@ -43,6 +43,26 @@ def get(url, dest):
 COMPARE = re.compile(r"https://github\.com/([^/]+/[^/]+)/compare/([0-9a-f]{40})\.\.\.[0-9a-f]{40}\.diff")
 
 
+def block_files(patch):
+    """The diff of each file a patch changes, in order, as a path and its own diff block."""
+    files = []
+    for block in re.split(rb"(?m)^(?=diff --git a/)", patch):
+        header = re.match(rb"diff --git a/(\S+) b/(\S+)", block)
+        if header:
+            files.append((header.group(2).decode(), block))
+    return files
+
+
+def applies(kernel, block):
+    """Whether one file's diff still matches the tree, checked without touching it."""
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch) / "block.patch"
+        path.write_bytes(block)
+        quiet = subprocess.run(["git", "apply", "--check", str(path)], cwd=kernel,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return quiet.returncode == 0
+
+
 def patched_base(block, relative, preimage):
     """One file as the patch wants it: its pre-image with that file's own diff applied."""
     with tempfile.TemporaryDirectory() as scratch:
@@ -80,60 +100,66 @@ def union_merge(ours, base, theirs):
         return merged.stdout, True
 
 
-def merged_against(kernel, name, patch, url):
-    """Every file a patch changes, merged into the source it is being applied to.
+def merge_apply(kernel, name, patch, url):
+    """Apply a patch by merging the files whose context the source has moved past.
 
     A topic branch is pinned to a release tag, so one stable update that touches a context
-    line of the patch is enough for `git apply` to refuse the whole thing. The compare diff
-    names the revision it was made against, so fetching each file at that revision gives git
-    the pre-image it needs to merge the change into the newer source rather than match
-    context lines, and a union merge keeps both sides where the stable update and the patch
-    each add a line in the same place. Returns None when the patch is not a compare diff or
-    one of its files cannot be reconciled, which leaves the candidate unused exactly as a
-    patch that does not apply would.
+    line is enough for `git apply` to refuse the whole patch. Each file that no longer matches
+    is taken on its own instead: the compare diff names the revision it was made against, so
+    fetching that one file there gives git the pre-image it needs to merge the change into the
+    newer source rather than match context lines, and a union merge keeps both sides where the
+    stable update and the patch add a line in the same place. Every other file still applies
+    as it is, so a patch that drifted in one place costs one request rather than one per file.
+    Returns whether the patch is applied, which is false exactly where the patch simply does
+    not fit and the next candidate should be tried.
     """
     match = COMPARE.fullmatch(url)
     if not match:
-        return None
+        return False
     repo, base = match.groups()
-    merged, drifted, overlapped = {}, [], []
-    for block in re.split(rb"(?m)^(?=diff --git a/)", patch):
-        header = re.match(rb"diff --git a/(\S+) b/(\S+)", block)
-        if not header:
+    files = block_files(patch)
+    merged, overlapped = {}, []
+    for relative, block in files:
+        if applies(kernel, block):
             continue
-        relative = header.group(2).decode()
         # A deletion has no post-image to merge the tree's version of the file into.
         if b"\n+++ /dev/null\n" in block:
-            return None
+            return False
         preimage = b"" if b"\n--- /dev/null\n" in block else \
             fetch(f"{RAW}/{repo}/{base}/{relative}", missing=True)
         if preimage is None:
-            return None
+            return False
         theirs = patched_base(block, relative, preimage)
         if theirs is None:
             print(f"{name}: {relative} does not apply to its own base {repo}@{base[:12]}", flush=True)
-            return None
+            return False
         ours = (kernel / relative).read_bytes() if (kernel / relative).is_file() else None
         if ours is None or ours == preimage:
             merged[relative] = theirs
             continue
-        if theirs == preimage:
-            merged[relative] = ours
-            continue
         reconciled = union_merge(ours, preimage, theirs)
         if reconciled is None:
             print(f"{name}: {relative} cannot be merged against {repo}@{base[:12]}", flush=True)
-            return None
+            return False
         merged[relative], conflict = reconciled
-        drifted.append(relative)
         if conflict:
             overlapped.append(relative)
-    report = (f"{name}: merged against {repo}@{base[:12]}, which the source has moved on from "
-              f"in {len(drifted)} of {len(merged)} files")
-    if overlapped:
-        report += f", keeping both sides where they meet in {', '.join(overlapped)}"
+    with tempfile.TemporaryDirectory() as scratch:
+        for relative, block in files:
+            if relative in merged:
+                continue
+            path = Path(scratch) / "block.patch"
+            path.write_bytes(block)
+            run("git", "apply", str(path), cwd=kernel)
+        for relative, content in merged.items():
+            (kernel / relative).write_bytes(content)
+    report = f"{name}: merged against {repo}@{base[:12]}"
+    if merged:
+        report += (f", which the source has moved on from in {len(merged)} of {len(files)} files")
+        if overlapped:
+            report += f", keeping both sides where they meet in {', '.join(overlapped)}"
     print(report, flush=True)
-    return merged
+    return True
 
 
 def apply_candidates(kernel, name, urls, records, required=False):
@@ -150,14 +176,10 @@ def apply_candidates(kernel, name, urls, records, required=False):
             records[name] = {"source": url, "sha256": hashlib.sha256(patch).hexdigest()}
             return True
         print(f"{name}: {url}: {check.stderr.strip()}", flush=True)
-        merged = merged_against(kernel, name, patch, url)
-        if merged is None:
-            continue
-        for relative, content in merged.items():
-            (kernel / relative).write_bytes(content)
-        records[name] = {"source": url, "sha256": hashlib.sha256(patch).hexdigest(),
-                         "merged": True}
-        return True
+        if merge_apply(kernel, name, patch, url):
+            records[name] = {"source": url, "sha256": hashlib.sha256(patch).hexdigest(),
+                             "merged": True}
+            return True
     if required:
         raise SystemExit(f"{name}: no patch applies to this kernel")
     records[name] = {"omitted": "No compatible patch for this source"}
