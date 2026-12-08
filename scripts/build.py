@@ -10,9 +10,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 
 import kernel_pgo
-from resolve import ROOT, fetch, make_variables
+from resolve import RAW, ROOT, fetch, make_variables
 
 
 def run(*args, cwd=None, capture=False):
@@ -36,6 +37,105 @@ def get(url, dest):
         "--output", str(dest), url)
 
 
+# A GitHub compare diff names the one revision it was generated against, so the pre-image of
+# every file it changes is reachable by URL. A patch file kept in a repository does not say
+# what it was made against, so those candidates keep the plain apply path.
+COMPARE = re.compile(r"https://github\.com/([^/]+/[^/]+)/compare/([0-9a-f]{40})\.\.\.[0-9a-f]{40}\.diff")
+
+
+def patched_base(block, relative, preimage):
+    """One file as the patch wants it: its pre-image with that file's own diff applied."""
+    with tempfile.TemporaryDirectory() as scratch:
+        tree = Path(scratch)
+        if preimage:
+            (tree / relative).parent.mkdir(parents=True, exist_ok=True)
+            (tree / relative).write_bytes(preimage)
+        (tree / "block.patch").write_bytes(block)
+        applied = subprocess.run(["git", "apply", "block.patch"], cwd=tree, stderr=subprocess.DEVNULL)
+        if applied.returncode:
+            return None
+        return (tree / relative).read_bytes()
+
+
+def union_merge(ours, base, theirs):
+    """Both sides of a file combined, and whether the two sides touched the same lines.
+
+    The plain merge says where they overlap; the union merge then keeps both halves of every
+    region where they do, which is what a stable update that adds a line beside a patched
+    line calls for. None means the versions cannot be reconciled.
+    """
+    with tempfile.TemporaryDirectory() as scratch:
+        versions = []
+        for stage, content in (("ours", ours), ("base", base), ("theirs", theirs)):
+            path = Path(scratch) / stage
+            path.write_bytes(content)
+            versions.append(str(path))
+        clean = subprocess.run(["git", "merge-file", "-p", *versions], stdout=subprocess.PIPE)
+        if clean.returncode == 0:
+            return clean.stdout, False
+        merged = subprocess.run(["git", "merge-file", "-p", "--union", *versions],
+                                stdout=subprocess.PIPE)
+        if merged.returncode or any(line.startswith(b"<<<<<<<") for line in merged.stdout.splitlines()):
+            return None
+        return merged.stdout, True
+
+
+def merged_against(kernel, name, patch, url):
+    """Every file a patch changes, merged into the source it is being applied to.
+
+    A topic branch is pinned to a release tag, so one stable update that touches a context
+    line of the patch is enough for `git apply` to refuse the whole thing. The compare diff
+    names the revision it was made against, so fetching each file at that revision gives git
+    the pre-image it needs to merge the change into the newer source rather than match
+    context lines, and a union merge keeps both sides where the stable update and the patch
+    each add a line in the same place. Returns None when the patch is not a compare diff or
+    one of its files cannot be reconciled, which leaves the candidate unused exactly as a
+    patch that does not apply would.
+    """
+    match = COMPARE.fullmatch(url)
+    if not match:
+        return None
+    repo, base = match.groups()
+    merged, drifted, overlapped = {}, [], []
+    for block in re.split(rb"(?m)^(?=diff --git a/)", patch):
+        header = re.match(rb"diff --git a/(\S+) b/(\S+)", block)
+        if not header:
+            continue
+        relative = header.group(2).decode()
+        # A deletion has no post-image to merge the tree's version of the file into.
+        if b"\n+++ /dev/null\n" in block:
+            return None
+        preimage = b"" if b"\n--- /dev/null\n" in block else \
+            fetch(f"{RAW}/{repo}/{base}/{relative}", missing=True)
+        if preimage is None:
+            return None
+        theirs = patched_base(block, relative, preimage)
+        if theirs is None:
+            print(f"{name}: {relative} does not apply to its own base {repo}@{base[:12]}", flush=True)
+            return None
+        ours = (kernel / relative).read_bytes() if (kernel / relative).is_file() else None
+        if ours is None or ours == preimage:
+            merged[relative] = theirs
+            continue
+        if theirs == preimage:
+            merged[relative] = ours
+            continue
+        reconciled = union_merge(ours, preimage, theirs)
+        if reconciled is None:
+            print(f"{name}: {relative} cannot be merged against {repo}@{base[:12]}", flush=True)
+            return None
+        merged[relative], conflict = reconciled
+        drifted.append(relative)
+        if conflict:
+            overlapped.append(relative)
+    report = (f"{name}: merged against {repo}@{base[:12]}, which the source has moved on from "
+              f"in {len(drifted)} of {len(merged)} files")
+    if overlapped:
+        report += f", keeping both sides where they meet in {', '.join(overlapped)}"
+    print(report, flush=True)
+    return merged
+
+
 def apply_candidates(kernel, name, urls, records, required=False):
     for url in urls:
         patch = fetch(url, missing=True)
@@ -45,11 +145,18 @@ def apply_candidates(kernel, name, urls, records, required=False):
         path.write_bytes(patch)
         check = subprocess.run(["git", "apply", "--check", str(path)], cwd=kernel,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if check.returncode:
-            print(f"{name}: {url}: {check.stderr.strip()}", flush=True)
+        if check.returncode == 0:
+            run("git", "apply", str(path), cwd=kernel)
+            records[name] = {"source": url, "sha256": hashlib.sha256(patch).hexdigest()}
+            return True
+        print(f"{name}: {url}: {check.stderr.strip()}", flush=True)
+        merged = merged_against(kernel, name, patch, url)
+        if merged is None:
             continue
-        run("git", "apply", str(path), cwd=kernel)
-        records[name] = {"source": url, "sha256": hashlib.sha256(patch).hexdigest()}
+        for relative, content in merged.items():
+            (kernel / relative).write_bytes(content)
+        records[name] = {"source": url, "sha256": hashlib.sha256(patch).hexdigest(),
+                         "merged": True}
         return True
     if required:
         raise SystemExit(f"{name}: no patch applies to this kernel")
