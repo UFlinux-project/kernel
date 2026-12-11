@@ -45,10 +45,29 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     env:
       SITE_URL: https://kernel.uflinux.org
+      # The same content under the address GitHub gives the deployment. A custom domain is
+      # served from the moment the site is deployed but its certificate only arrives after
+      # GitHub has enrolled the domain, so this is what answers while that happens.
+      SITE_FALLBACK_URL: https://uflinux-project.github.io/kernel
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Point the site at its domain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A CNAME file is what a branch-deployed site reads; a site that a workflow deploys
+          # only serves it, so the domain has to be set through the API. Doing it here rather
+          # than once in the web interface means a site that is deleted and recreated, or a
+          # repository restored from a backup, comes back serving the same address, and the
+          # workflow token is the credential GitHub accepts for it.
+          domain=${SITE_URL#https://}
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .cname)" = "$domain" ]; then
+            printf 'already serving %s\n' "$domain"
+          else
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pages" -f cname="$domain" --jq .cname
+          fi
       - name: Choose the release
         id: release
         env:
@@ -58,7 +77,8 @@ jobs:
           if [ -z "$tag" ]; then tag=$(gh release view --json tagName --jq .tagName); fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           printf 'release %s\n' "$tag"
-          if [ "$(curl -fsS "$SITE_URL/release.txt" || true)" != "$tag" ]; then
+          served=$(curl -fsS "$SITE_URL/release.txt" || curl -fsS "$SITE_FALLBACK_URL/release.txt" || true)
+          if [ "$served" != "$tag" ]; then
             echo changed=true >> "$GITHUB_OUTPUT"
           else
             echo 'the site already serves it'
@@ -106,3 +126,44 @@ jobs:
       - name: Publish the site a second time
         if: steps.release.outputs.changed == 'true' && steps.deploy.outcome == 'failure'
         uses: actions/deploy-pages@v5
+      - name: Check that the site answers
+        if: steps.release.outputs.changed == 'true'
+        run: |
+          # The deployment says whether GitHub accepted the payload, not whether an installed
+          # system can read it, and the two differ in exactly the way that costs a release:
+          # an index that is missing, a domain whose certificate has not arrived. The fallback
+          # address serves the same bytes as soon as the deployment is live, so a site that
+          # only answers there is a domain still waiting for its certificate rather than a
+          # broken repository, and the run says which it is.
+          if served=$(curl -fsS "$SITE_URL/release.txt"); then
+            host="$SITE_URL"
+          else
+            host="$SITE_FALLBACK_URL"
+            echo "::warning::$SITE_URL does not answer yet; a custom domain's certificate is" \
+                 "issued after the first deployment. Content checked at $SITE_FALLBACK_URL."
+          fi
+          tag='${{ steps.release.outputs.tag }}'
+          test "$served" = "$tag" || { echo "the site serves $(cat <<<"$served"), expected $tag" >&2; exit 1; }
+          python3 - "$host" <<'PY'
+          import sys, urllib.request
+          from pathlib import Path
+          host = sys.argv[1]
+          site = Path('site')
+          checked = 0
+          for index in sorted(site.glob('*/*/Packages.adb')):
+              # The index is what apk reads first and what a truncated deployment would
+              # shorten, so it is compared byte for byte in length, and one package per
+              # architecture says the payload beside it arrived too.
+              package = next(p for p in index.parent.glob('*.apk') if '-modules-' in p.name)
+              for local in (index, package):
+                  url = host + '/' + str(local.relative_to(site))
+                  request = urllib.request.Request(url, method='HEAD')
+                  with urllib.request.urlopen(request) as response:
+                      served = int(response.headers['Content-Length'])
+                  assert served == local.stat().st_size, \
+                      f'{url}: serves {served} of {local.stat().st_size} bytes'
+                  checked += 1
+              print(f'{index.parent.name}: {checked} files verified so far')
+          assert checked, 'the site holds no architecture directories'
+          print(f'{checked} files served at the sizes this run wrote')
+          PY
