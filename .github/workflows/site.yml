@@ -7,9 +7,11 @@ name: UFlinux kernel repository
 # and it runs whenever kernels.yml has run, so the site follows the release.
 #
 # The site replaces itself on every kernel release rather than accumulating them, so it
-# stays the size of one release: about 620 MiB today. A Pages deployment of that takes
-# six and a half minutes, against the ten minutes deploy-pages waits by default, so the
-# timeout below is raised rather than left to a margin that a new flavour would cross.
+# stays the size of one release: about 620 MiB today, which is close to what one Pages
+# deployment moves. deploy-pages waits ten minutes for GitHub to sync the payload and
+# refuses any longer timeout, and a site's first deployment pays for provisioning the
+# site on top of the sync, so a timeout is followed by a second attempt: the artifact is
+# already uploaded and the site already exists, so the retry has only the sync to finish.
 
 on:
   workflow_run:
@@ -25,6 +27,8 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  # Only to remove this run's own stale Pages artifact, below.
+  actions: write
 
 concurrency:
   group: kernel-repository-site
@@ -76,6 +80,19 @@ jobs:
           python3 scripts/publish-site.py --release dist --out site --tag \
             '${{ steps.release.outputs.tag }}' --url "$SITE_URL" \
             --apk dist/apk-zstd-x86_64
+      - name: Clear a Pages artifact from an earlier attempt
+        if: steps.release.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Artifacts outlive the attempt that uploaded them, so re-running an attempt
+          # that had reached its deployment leaves two artifacts named github-pages on
+          # the run, and deploy-pages refuses to choose between them.
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+                       --jq '.artifacts[] | select(.name == "github-pages" and .expired == false) | .id'); do
+            printf 'removing Pages artifact %s from an earlier attempt\n' "$id"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+          done
       - name: Deploy
         if: steps.release.outputs.changed == 'true'
         uses: actions/upload-pages-artifact@v5
@@ -84,6 +101,8 @@ jobs:
       - name: Publish the site
         if: steps.release.outputs.changed == 'true'
         id: deploy
+        continue-on-error: true
         uses: actions/deploy-pages@v5
-        with:
-          timeout: 1500000
+      - name: Publish the site a second time
+        if: steps.release.outputs.changed == 'true' && steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v5

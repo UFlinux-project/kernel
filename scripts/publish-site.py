@@ -41,7 +41,9 @@ TARGETS = json.loads((PROJECT / "targets.json").read_text())
 PUBLIC_KEY = "uflinux-kernel.ec.pem.pub"
 # apk looks for a repository under the series directory its client belongs to, and
 # the kernels are built against one Alpine release, so the site has one. A client on
-# another series finds no index rather than packages built for the wrong libc.
+# another series finds no index rather than packages built for the wrong libc. The
+# distribution repository names this URL in its own config/kernels.json, so the two
+# move together when the kernels move to another Alpine release.
 SERIES = "v3.25"
 
 
