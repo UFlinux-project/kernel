@@ -40,7 +40,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     env:
-      SITE_URL: https://uflinux-project.github.io/kernel
+      SITE_URL: https://kernel.uflinux.org
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,7 +66,7 @@ jobs:
         run: |
           gh release download '${{ steps.release.outputs.tag }}' -R "$GITHUB_REPOSITORY" \
             -p '*.apk' -p SHA256SUMS -p apk-zstd-x86_64 -p uflinux-kernel.ec.pem.pub \
-            -p input-fingerprint.txt -d dist
+            -p input-fingerprint.txt -D dist
       - name: Convert, sign and index them
         if: steps.release.outputs.changed == 'true'
         env:
