@@ -1,0 +1,89 @@
+name: UFlinux kernel repository
+
+# The kernel release is a set of signed packages with no index, so apk cannot treat it
+# as a repository and an installed system cannot upgrade its kernel from it. This
+# workflow turns the newest release into a Pages site of the shape apk reads, one
+# directory per architecture holding its packages and a Packages.adb that names them,
+# and it runs whenever kernels.yml has run, so the site follows the release.
+#
+# The site replaces itself on every kernel release rather than accumulating them, so it
+# stays the size of one release: about 620 MiB today. A Pages deployment of that takes
+# six and a half minutes, against the ten minutes deploy-pages waits by default, so the
+# timeout below is raised rather than left to a margin that a new flavour would cross.
+
+on:
+  workflow_run:
+    workflows: [UFlinux kernels]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Kernel release to serve, defaulting to the newest
+        required: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: kernel-repository-site
+  cancel-in-progress: false
+
+jobs:
+  site:
+    # A scheduled kernels.yml run that found its release already published rebuilt
+    # nothing, and a site that already serves that release needs no new deployment.
+    if: github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-26.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      SITE_URL: https://uflinux-project.github.io/kernel
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Choose the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag='${{ inputs.tag }}'
+          if [ -z "$tag" ]; then tag=$(gh release view --json tagName --jq .tagName); fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          printf 'release %s\n' "$tag"
+          if [ "$(curl -fsS "$SITE_URL/release.txt" || true)" != "$tag" ]; then
+            echo changed=true >> "$GITHUB_OUTPUT"
+          else
+            echo 'the site already serves it'
+          fi
+      - name: Download the packages
+        if: steps.release.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download '${{ steps.release.outputs.tag }}' -R "$GITHUB_REPOSITORY" \
+            -p '*.apk' -p SHA256SUMS -p apk-zstd-x86_64 -p uflinux-kernel.ec.pem.pub \
+            -p input-fingerprint.txt -d dist
+      - name: Convert, sign and index them
+        if: steps.release.outputs.changed == 'true'
+        env:
+          UFLINUX_APK_SIGNING_KEY: ${{ secrets.UFLINUX_APK_SIGNING_KEY }}
+        run: |
+          chmod 755 dist/apk-zstd-x86_64
+          python3 scripts/publish-site.py --release dist --out site --tag \
+            '${{ steps.release.outputs.tag }}' --url "$SITE_URL" \
+            --apk dist/apk-zstd-x86_64
+      - name: Deploy
+        if: steps.release.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - name: Publish the site
+        if: steps.release.outputs.changed == 'true'
+        id: deploy
+        uses: actions/deploy-pages@v5
+        with:
+          timeout: 1500000
