@@ -225,9 +225,10 @@ def main():
             print(f"{arch:8} {SERIES} {len(staged)} packages "
                   f"{sum(p.stat().st_size for p in staged) / 2 ** 20:.0f} MiB")
         (out / ".nojekyll").touch()
-        # Pages reads the domain out of the artifact, which is what makes the site answer
-        # to it: the alternative is a setting in the repository's web interface that no
-        # review of this file would ever show.
+        # The domain is a setting on a site that a workflow deploys, and the artifact's CNAME
+        # file is served rather than read, so this names the domain where a reader of this
+        # repository can see it and where a site that is switched to branch deployment would
+        # find it. Settings, Pages is what makes the site answer to the name.
         (out / "CNAME").write_text(urlsplit(url).hostname + "\n")
         shutil.copyfile(public, out / PUBLIC_KEY)
         fingerprint = (release / "input-fingerprint.txt").read_text().strip()

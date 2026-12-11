@@ -58,15 +58,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # A CNAME file is what a branch-deployed site reads; a site that a workflow deploys
-          # only serves it, so the domain has to be set through the API. Doing it here rather
-          # than once in the web interface means a site that is deleted and recreated, or a
-          # repository restored from a backup, comes back serving the same address, and the
-          # workflow token is the credential GitHub accepts for it.
+          # only serves it, so the domain has to be a setting on the site. GitHub's REST API
+          # refuses to change it for a site that a workflow deploys, with or without admin
+          # rights, so the workflow tries the change, and then checks the address rather than
+          # the call: a site that already knows its domain needs nothing, and one that does
+          # not says what to set where.
           domain=${SITE_URL#https://}
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .cname)" = "$domain" ]; then
-            printf 'already serving %s\n' "$domain"
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .cname)" != "$domain" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pages" -f cname="$domain" >/dev/null || true
+          fi
+          if curl -fsS "$SITE_URL/release.txt" >/dev/null 2>&1; then
+            printf '%s serves the site\n' "$SITE_URL"
+          elif curl -fsSk "$SITE_URL/release.txt" >/dev/null 2>&1; then
+            # The domain is set and served from here, and only the certificate is behind.
+            echo "::warning::$SITE_URL answers with a certificate that is not yet valid for" \
+                 "it; GitHub issues one after a domain is set and after each deployment."
           else
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pages" -f cname="$domain" --jq .cname
+            echo "::error::$SITE_URL does not answer. The domain must CNAME" \
+                 "uflinux-project.github.io and be named under Settings, Pages, Custom domain."
+            exit 1
           fi
       - name: Choose the release
         id: release
