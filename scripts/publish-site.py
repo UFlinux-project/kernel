@@ -191,6 +191,9 @@ def main():
         raise SystemExit("Missing UFLINUX_APK_SIGNING_KEY")
     check_release(release)
     public = release / PUBLIC_KEY
+    # The index is built with an architecture directory as the working directory, so a
+    # tool given as a relative path would no longer be found by then.
+    apk = str(Path(args.apk).absolute()) if "/" in args.apk else args.apk
     total = 0
     lines = []
     with tempfile.TemporaryDirectory() as temp:
@@ -214,7 +217,7 @@ def main():
                 destination.chmod(0o644)
                 staged.append(destination)
                 total += destination.stat().st_size
-            sign(args.apk, key, root, directory, staged)
+            sign(apk, key, root, directory, staged)
             lines.append(f"<li><code>{arch}</code> — {len(staged)} packages, "
                          f"{', '.join(sorted(p.name for p in staged))}</li>")
             print(f"{arch:8} {SERIES} {len(staged)} packages "
