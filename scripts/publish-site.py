@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
+from urllib.parse import urlsplit
 
 PROJECT = Path(__file__).resolve().parents[1]
 TARGETS = json.loads((PROJECT / "targets.json").read_text())
@@ -219,6 +220,10 @@ def main():
             print(f"{arch:8} {SERIES} {len(staged)} packages "
                   f"{sum(p.stat().st_size for p in staged) / 2 ** 20:.0f} MiB")
         (out / ".nojekyll").touch()
+        # Pages reads the domain out of the artifact, which is what makes the site answer
+        # to it: the alternative is a setting in the repository's web interface that no
+        # review of this file would ever show.
+        (out / "CNAME").write_text(urlsplit(url).hostname + "\n")
         shutil.copyfile(public, out / PUBLIC_KEY)
         fingerprint = (release / "input-fingerprint.txt").read_text().strip()
         if "kernels-" + fingerprint[:24] != args.tag:
