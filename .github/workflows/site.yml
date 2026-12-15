@@ -1,179 +1,77 @@
-name: UFlinux kernel repository
-
-# The kernel release is a set of signed packages with no index, so apk cannot treat it
-# as a repository and an installed system cannot upgrade its kernel from it. This
-# workflow turns the newest release into a Pages site of the shape apk reads, one
-# directory per architecture holding its packages and a Packages.adb that names them,
-# and it runs whenever kernels.yml has run, so the site follows the release.
-#
-# The site replaces itself on every kernel release rather than accumulating them, so it
-# stays the size of one release: about 620 MiB today, which is close to what one Pages
-# deployment moves. deploy-pages waits ten minutes for GitHub to sync the payload and
-# refuses any longer timeout, and a site's first deployment pays for provisioning the
-# site on top of the sync, so a timeout is followed by a second attempt: the artifact is
-# already uploaded and the site already exists, so the retry has only the sync to finish.
-
+name: Publish UFlinux kernels
 on:
   workflow_run:
     workflows: [UFlinux kernels]
     types: [completed]
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Kernel release to serve, defaulting to the newest
-        required: false
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
-  # Only to remove this run's own stale Pages artifact, below.
-  actions: write
-
-concurrency:
-  group: kernel-repository-site
-  cancel-in-progress: false
 
 jobs:
-  site:
-    # A scheduled kernels.yml run that found its release already published rebuilt
-    # nothing, and a site that already serves that release needs no new deployment.
-    if: github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-26.04
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+  prepare:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event != 'pull_request'))
+    runs-on: ubuntu-24.04
+    outputs:
+      changed: ${{ steps.release.outputs.changed }}
+      tag: ${{ steps.release.outputs.tag }}
+      epoch: ${{ steps.release.outputs.epoch }}
     env:
-      SITE_URL: https://kernel.uflinux.org
-      # The same content under the address GitHub gives the deployment. A custom domain is
-      # served from the moment the site is deployed but its certificate only arrives after
-      # GitHub has enrolled the domain, so this is what answers while that happens.
-      SITE_FALLBACK_URL: https://uflinux-project.github.io/kernel
+      GH_TOKEN: ${{ github.token }}
+      BASE: ${{ vars.APK_REPOSITORY_URL }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Point the site at its domain
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - id: release
         run: |
-          # A CNAME file is what a branch-deployed site reads; a site that a workflow deploys
-          # only serves it, so the domain has to be a setting on the site. GitHub's REST API
-          # refuses to change it for a site that a workflow deploys, with or without admin
-          # rights, so the workflow tries the change, and then checks the address rather than
-          # the call: a site that already knows its domain needs nothing, and one that does
-          # not says what to set where.
-          domain=${SITE_URL#https://}
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .cname)" != "$domain" ]; then
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pages" -f cname="$domain" >/dev/null || true
-          fi
-          if curl -fsS "$SITE_URL/release.txt" >/dev/null 2>&1; then
-            printf '%s serves the site\n' "$SITE_URL"
-          elif curl -fsSk "$SITE_URL/release.txt" >/dev/null 2>&1; then
-            # The domain is set and served from here, and only the certificate is behind.
-            echo "::warning::$SITE_URL answers with a certificate that is not yet valid for" \
-                 "it; GitHub issues one after a domain is set and after each deployment."
-          else
-            echo "::error::$SITE_URL does not answer. The domain must CNAME" \
-                 "uflinux-project.github.io and be named under Settings, Pages, Custom domain."
-            exit 1
-          fi
-      - name: Choose the release
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag='${{ inputs.tag }}'
-          if [ -z "$tag" ]; then tag=$(gh release view --json tagName --jq .tagName); fi
+          set -eu
+          gh release view --json tagName,publishedAt > release.json
+          tag=$(jq -r .tagName release.json)
+          [[ "$tag" =~ ^kernels-[0-9a-f]{24}$ ]]
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          printf 'release %s\n' "$tag"
-          served=$(curl -fsS "$SITE_URL/release.txt" || curl -fsS "$SITE_FALLBACK_URL/release.txt" || true)
-          if [ "$served" != "$tag" ]; then
-            echo changed=true >> "$GITHUB_OUTPUT"
-          else
-            echo 'the site already serves it'
-          fi
-      - name: Download the packages
+          echo "epoch=$(date -d "$(jq -r .publishedAt release.json)" +%s)" >> "$GITHUB_OUTPUT"
+          current=$(curl -fsS --retry 3 "$BASE/release.txt")
+          if [ "$current" != "$tag" ]; then echo changed=true >> "$GITHUB_OUTPUT"; fi
+      - name: Download signed release
         if: steps.release.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
         run: |
-          gh release download '${{ steps.release.outputs.tag }}' -R "$GITHUB_REPOSITORY" \
-            -p '*.apk' -p SHA256SUMS -p apk-zstd-x86_64 -p uflinux-kernel.ec.pem.pub \
-            -p input-fingerprint.txt -D dist
-      - name: Convert, sign and index them
-        if: steps.release.outputs.changed == 'true'
-        env:
-          UFLINUX_APK_SIGNING_KEY: ${{ secrets.UFLINUX_APK_SIGNING_KEY }}
-        run: |
+          gh release download "$TAG" -p '*.apk' -p SHA256SUMS -p apk-zstd-x86_64 \
+            -p uflinux-kernel.ec.pem.pub -p input-fingerprint.txt -D dist
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[] | select(.name=="apk-zstd-x86_64") | .digest' \
+            | sed 's/^sha256://;s|$|  dist/apk-zstd-x86_64|' | sha256sum -c -
           chmod 755 dist/apk-zstd-x86_64
-          python3 scripts/publish-site.py --release dist --out site --tag \
-            '${{ steps.release.outputs.tag }}' --url "$SITE_URL" \
-            --apk dist/apk-zstd-x86_64
-      - name: Clear a Pages artifact from an earlier attempt
+      - name: Convert, sign and verify kernels
         if: steps.release.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Artifacts outlive the attempt that uploaded them, so re-running an attempt
-          # that had reached its deployment leaves two artifacts named github-pages on
-          # the run, and deploy-pages refuses to choose between them.
-          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
-                       --jq '.artifacts[] | select(.name == "github-pages" and .expired == false) | .id'); do
-            printf 'removing Pages artifact %s from an earlier attempt\n' "$id"
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
-          done
-      - name: Deploy
+          TAG: ${{ steps.release.outputs.tag }}
+          UFLINUX_APK_SIGNING_KEY: ${{ secrets.UFLINUX_APK_SIGNING_KEY }}
+        run: python3 scripts/publish-site.py --release dist --out site --tag "$TAG" --apk dist/apk-zstd-x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: steps.release.outputs.changed == 'true'
-        uses: actions/upload-pages-artifact@v5
         with:
+          name: repository-input
           path: site
-      - name: Publish the site
-        if: steps.release.outputs.changed == 'true'
-        id: deploy
-        continue-on-error: true
-        uses: actions/deploy-pages@v5
-      - name: Publish the site a second time
-        if: steps.release.outputs.changed == 'true' && steps.deploy.outcome == 'failure'
-        uses: actions/deploy-pages@v5
-      - name: Check that the site answers
-        if: steps.release.outputs.changed == 'true'
-        run: |
-          # The deployment says whether GitHub accepted the payload, not whether an installed
-          # system can read it, and the two differ in exactly the way that costs a release:
-          # an index that is missing, a domain whose certificate has not arrived. The fallback
-          # address serves the same bytes as soon as the deployment is live, so a site that
-          # only answers there is a domain still waiting for its certificate rather than a
-          # broken repository, and the run says which it is.
-          if served=$(curl -fsS "$SITE_URL/release.txt"); then
-            host="$SITE_URL"
-          else
-            host="$SITE_FALLBACK_URL"
-            echo "::warning::$SITE_URL does not answer yet; a custom domain's certificate is" \
-                 "issued after the first deployment. Content checked at $SITE_FALLBACK_URL."
-          fi
-          tag='${{ steps.release.outputs.tag }}'
-          test "$served" = "$tag" || { echo "the site serves $(cat <<<"$served"), expected $tag" >&2; exit 1; }
-          python3 - "$host" <<'PY'
-          import sys, urllib.request
-          from pathlib import Path
-          host = sys.argv[1]
-          site = Path('site')
-          checked = 0
-          for index in sorted(site.glob('*/*/Packages.adb')):
-              # The index is what apk reads first and what a truncated deployment would
-              # shorten, so it is compared byte for byte in length, and one package per
-              # architecture says the payload beside it arrived too.
-              package = next(p for p in index.parent.glob('*.apk') if '-modules-' in p.name)
-              for local in (index, package):
-                  url = host + '/' + str(local.relative_to(site))
-                  request = urllib.request.Request(url, method='HEAD')
-                  with urllib.request.urlopen(request) as response:
-                      served = int(response.headers['Content-Length'])
-                  assert served == local.stat().st_size, \
-                      f'{url}: serves {served} of {local.stat().st_size} bytes'
-                  checked += 1
-              print(f'{index.parent.name}: {checked} files verified so far')
-          assert checked, 'the site holds no architecture directories'
-          print(f'{checked} files served at the sizes this run wrote')
-          PY
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 2
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    uses: UFlinux-project/uflinux/.github/workflows/publish-apk.yml@929473f9398b7e2a6766c43ad84646a0d8c2a569
+    with:
+      publisher_sha: "929473f9398b7e2a6766c43ad84646a0d8c2a569"
+      epoch: ${{ needs.prepare.outputs.epoch }}
+      revision: ${{ needs.prepare.outputs.tag }}
+    secrets:
+      APK_SIGNING_PRIVATE_KEY: ${{ secrets.UFLINUX_APK_SIGNING_KEY }}
+      REPO_SFTP_PRIVATE_KEY: ${{ secrets.REPO_SFTP_PRIVATE_KEY }}

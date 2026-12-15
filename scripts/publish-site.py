@@ -28,13 +28,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import zlib
-from urllib.parse import urlsplit
 
 PROJECT = Path(__file__).resolve().parents[1]
 TARGETS = json.loads((PROJECT / "targets.json").read_text())
@@ -181,23 +179,24 @@ def main():
                         help="Directory holding one kernel release's files")
     parser.add_argument("--tag", required=True, help="The release's tag, as published")
     parser.add_argument("--out", required=True, type=Path, help="Site root to write")
-    parser.add_argument("--url", required=True, help="URL the site is served from")
     parser.add_argument("--apk", default="apk",
                         help="apk-tools 3 binary used to sign and index; the release's "
                              "apk-zstd-x86_64 is the one the workflow passes, since a "
                              "runner has no apk and Alpine's own cannot read Zstandard")
     args = parser.parse_args()
-    release, out, url = args.release.resolve(), args.out.resolve(), args.url.rstrip("/")
+    release, out = args.release.resolve(), args.out.resolve()
     secret = os.environ.pop("UFLINUX_APK_SIGNING_KEY", "").strip()
     if not secret:
         raise SystemExit("Missing UFLINUX_APK_SIGNING_KEY")
-    check_release(release)
+    listed = check_release(release)
+    for path in release.glob("*.apk"):
+        if path.name not in listed:
+            raise SystemExit(f"{path.name}: APK missing from the release checksum list")
     public = release / PUBLIC_KEY
     # The index is built with an architecture directory as the working directory, so a
     # tool given as a relative path would no longer be found by then.
     apk = str(Path(args.apk).absolute()) if "/" in args.apk else args.apk
     total = 0
-    lines = []
     with tempfile.TemporaryDirectory() as temp:
         key = Path(temp) / "uflinux-kernel.ec.pem"
         root = Path(temp) / "trust"
@@ -210,38 +209,23 @@ def main():
         if derived.read_bytes() != public.read_bytes():
             raise SystemExit("The signing key is not the key the release was signed with")
         for arch, packages in sorted(packages_by_arch(release).items()):
-            directory = out / SERIES / arch
+            directory = out / arch
             directory.mkdir(parents=True, exist_ok=True)
             staged = []
             for package in packages:
+                subprocess.run([apk, "-p", str(root), "verify", str(package)], check=True)
                 destination = directory / package.name
                 deflate_package(package, destination)
                 destination.chmod(0o644)
                 staged.append(destination)
                 total += destination.stat().st_size
             sign(apk, key, root, directory, staged)
-            lines.append(f"<li><code>{arch}</code> — {len(staged)} packages, "
-                         f"{', '.join(sorted(p.name for p in staged))}</li>")
             print(f"{arch:8} {SERIES} {len(staged)} packages "
                   f"{sum(p.stat().st_size for p in staged) / 2 ** 20:.0f} MiB")
-        (out / ".nojekyll").touch()
-        # The domain is a setting on a site that a workflow deploys, and the artifact's CNAME
-        # file is served rather than read, so this names the domain where a reader of this
-        # repository can see it and where a site that is switched to branch deployment would
-        # find it. Settings, Pages is what makes the site answer to the name.
-        (out / "CNAME").write_text(urlsplit(url).hostname + "\n")
-        shutil.copyfile(public, out / PUBLIC_KEY)
         fingerprint = (release / "input-fingerprint.txt").read_text().strip()
         if "kernels-" + fingerprint[:24] != args.tag:
             raise SystemExit("The release files are not the release the tag names")
         (out / "release.txt").write_text(args.tag + "\n")
-        (out / "index.html").write_text(
-            "<!doctype html><html lang=en><meta charset=utf-8><title>UFLinux kernel packages</title>"
-            "<h1>UFLinux kernel packages</h1><p>Kernel packages built by "
-            "<a href=https://github.com/UFlinux-project/kernel/releases>" + args.tag + "</a>. "
-            f"<p>Add one line to <code>/etc/apk/repositories</code>, on any architecture:</p>"
-            f"<pre>v3 {url}/{SERIES}</pre>"
-            "<p>It offers:</p><ul>" + "".join(lines) + "</ul>\n")
     print(f"site: {total / 2 ** 20:.0f} MiB of packages in {out}")
 
 

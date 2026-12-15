@@ -95,7 +95,22 @@ Set the repository Actions secret `UFLINUX_APK_SIGNING_KEY` to the PEM-encoded E
 
 Installation requires apk-tools 3 with Zstandard support. The release includes a statically linked `apk-zstd-<arch>` for Alpine installations whose system `apk` lacks Zstandard. After verifying its checksum against `SHA256SUMS`, make the binary executable and use it in place of `apk` for installing or upgrading these kernel APKs. The system package manager can stay installed. Verify the release public key against the UFlinux key you trust. Install that key in `/etc/apk/keys/uflinux-kernel.ec.pem.pub`, then install the APK with `apk add ./linux-uflinux-<target>-<version>-r<revision>.apk`. Alpine's mkinitfs trigger generates `/boot/initramfs-uflinux-<target>`. Point the bootloader at that initramfs and `/boot/vmlinuz-uflinux-<target>`. Generic and VM variants have distinct paths. Each APK also installs its kernel’s symbol map at `/boot/System.map-uflinux-<target>`. Keep the current boot entry available while testing a new kernel. Install the GPU and board firmware required by your hardware from your Alpine or UFlinux firmware packages.
 
-An installed system upgrades its kernel from a repository rather than from the release. `site.yml` runs `scripts/publish-site.py` over the newest release and publishes a Pages site of the shape apk reads: one directory per architecture, under the Alpine series the kernels were built for, each holding its packages and a signed `Packages.adb` that names them. Two things happen to a package on the way there. Its files become owned by `root`, because apk calls a package broken whose owner it cannot restore and `/boot` is the vfat ESP on a UEFI system, and the outer compression becomes Deflate, because Alpine's own apk-tools has no Zstandard support. Both change bytes the release signature covers, so the site re-signs with the release's own key, which a client already trusts through that `/etc/apk/keys` file. One line serves every architecture, and it is the whole of the client's configuration: `v3 https://kernel.uflinux.org/v3.25` in `/etc/apk/repositories`. The site carries one release at a time, the newest, and `release.txt` names it. Two settings are the repository's own rather than the workflow's: Pages, deployed by a workflow, and the custom domain, which GitHub will not let an API change for a site that a workflow deploys, so `kernel.uflinux.org` is named under Settings, Pages and points here by CNAME. `site.yml` checks the address on every run and says which of the two is missing.
+The `site.yml` workflow converts the newest release to Deflate, corrects the
+owner for files on the EFI partition and re-signs each APK before calling the
+shared SFTP publisher. The unified feed records the kernel tag in `release.txt`.
+
+UFLinux publishes applications, system packages, GPU drivers and kernels together.
+Keep the Alpine 3.25 main and community entries. On an existing 3.25 system,
+replace all previous UFLinux entries in `/etc/apk/repositories` and
+`/etc/apk/repositories.d/*.list` with this single line.
+
+```text
+v3 https://repo.uflinux.org/apk/v3.25/uflinux
+```
+
+Check the signing keys in `/etc/apk/keys` against the distribution source before
+running `doas apk update` and `doas apk upgrade`. The signed index for each
+architecture is `Packages.adb`. Old repository addresses have no redirects.
 
 - **Orange Pi RV2.** Use the vendor U-Boot and its existing boot script. Update a test boot entry to load the raw `vmlinuz-uflinux-orangepi-rv2`, matching initramfs, and `dtbs-uflinux-orangepi-rv2/ky/x1_orangepi-rv2.dtb`. Preserve the board’s existing console, root-device, and boot arguments.
 - **Dragon Q6A.** Use Radxa's UEFI firmware and a GRUB or extlinux test entry pointing to the matching kernel and initramfs. For device-tree boot, use `dtbs-uflinux-dragon-q6a/qcom/qcs6490-radxa-dragon-q6a.dtb`.
