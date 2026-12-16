@@ -348,7 +348,7 @@ def resolve(selected=None, *, generate_profiles=False):
             target["config_url"] = raw("alpinelinux/aports", aports, f"main/linux-lts/{target['config']}")
         target["alpine"] = alpine[target["apk"]]
         target["builder"] = "aarch64" if target["arch"] == "arm64" else "x86_64"
-    result = {"targets": targets, "alpine": alpine, "aports": aports,
+    result = {"apk_format": "v3-zstd9-ec384-2026", "targets": targets, "alpine": alpine, "aports": aports,
               "toolchains": {arch: toolchain(alpine[arch], arch) for arch in ("x86_64", "aarch64")}}
     if generate_profiles:
         result["llvm"] = llvm()

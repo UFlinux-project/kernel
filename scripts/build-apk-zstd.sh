@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 
+here=$(cd "$(dirname "$0")" && pwd)
 aports_ref=$1
 series=$2
 destination=$3
@@ -9,7 +10,7 @@ tmp=$(mktemp -d)
 trap 'rm -r "$tmp"' EXIT
 
 apk add --no-progress build-base curl meson linux-headers openssl-dev openssl-libs-static \
-    zlib-dev zlib-static zstd-dev zstd-static
+    zlib-dev zlib-static zstd-dev zstd-static clang23 llvm23 lld23 compiler-rt lua5.5 lua5.5-lzlib
 base="https://raw.githubusercontent.com/alpinelinux/aports/$aports_ref/main/apk-tools"
 download() {
     printf 'Fetching %s\n' "$1"
@@ -41,12 +42,9 @@ check_source repo-hash-sha1.patch
     tar xzf "$archive"
     cd "apk-tools-v$version"
     patch -p1 <../repo-hash-sha1.patch
-    VERSION="$version" meson setup output --buildtype=release --auto-features=disabled \
-        -Darch="$(apk --print-arch)" -Dzstd=enabled -Ddefault_library=static \
-        -Dprefer_static=true -Dc_link_args=-static
-    ninja -C output -j 4 src/apk
-    strip output/src/apk
+    test "$version" = 3.0.12
+    sh "$here/build-tools.sh" static
 )
 mkdir -p "$destination"
-install -m755 "$tmp/apk-tools-v$version/output/src/apk" "$destination/apk-zstd"
+install -m755 "$tmp/apk-tools-v$version/standalone/src/apk" "$destination/apk-zstd"
 tar -czf "$destination/source-apk-zstd.tar.gz" -C "$tmp" "$archive" repo-hash-sha1.patch APKBUILD

@@ -48,6 +48,10 @@ if [ -n "$nvidia" ] && find "$drivers" -maxdepth 1 -name 'gpu_unlock.ko*' | grep
 else
     unlock=
 fi
+# Resolve build-user ownership before the package is signed.
+for tree in /out/stage /out/modules-root /out/driver-root; do
+    [ ! -d "$tree" ] || chown -Rh root:root "$tree"
+done
 /out/apk-zstd mkpkg --xattrs=no --files /out/stage --compression zstd:9 --sign-key "$key" \
     --info "name:$package" --info "version:$release" --info "arch:$architecture" \
     --info "description:UFlinux kernel for $name" --info "license:GPL-2.0-only" \

@@ -571,6 +571,7 @@ jobs:
           ' sh "$series" "$TARGET_ARCH"
 
   publish:
+    environment: apk-signing
     needs: [resolve, build, coexist]
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.coexist.result == 'success' && needs.resolve.outputs.publish == 'true' }}
     runs-on: ubuntu-26.04
@@ -662,7 +663,7 @@ jobs:
             ' sh "$series" "$aports_ref"
       - name: Sign and verify APKs
         env:
-          UFLINUX_APK_SIGNING_KEY: ${{ secrets.UFLINUX_APK_SIGNING_KEY }}
+          UFLINUX_APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_PRIVATE_KEY }}
         run: |
           series=$(jq -r '.alpine.x86_64.series' work/resolved.json)
           docker run --rm -e UFLINUX_APK_SIGNING_KEY -v "$PWD/dist:/dist" \
