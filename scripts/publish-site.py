@@ -11,14 +11,6 @@ import tempfile
 PROJECT = Path(__file__).resolve().parents[1]
 TARGETS = json.loads((PROJECT / "targets.json").read_text())
 PUBLIC_KEY = "uflinux-2026.ec384.pub"
-# apk looks for a repository under the series directory its client belongs to, and
-# the kernels are built against one Alpine release, so the site has one. A client on
-# another series finds no index rather than packages built for the wrong libc. The
-# distribution repository names this URL in its own config/kernels.json, so the two
-# move together when the kernels move to another Alpine release.
-SERIES = "v3.25"
-
-
 def check_release(release):
     """Check the release's files against the checksums published with them.
 
@@ -31,7 +23,10 @@ def check_release(release):
     listed = {}
     for line in (release / "SHA256SUMS").read_text().splitlines():
         digest, _, name = line.partition("  ")
-        listed[name.strip()] = digest
+        name = name.strip()
+        if not name or Path(name).name != name or name in listed or len(digest) != 64:
+            raise ValueError("Invalid kernel release manifest entry")
+        listed[name] = digest
     for name, digest in listed.items():
         path = release / name
         if not path.is_file():
@@ -68,60 +63,14 @@ def main():
     parser.add_argument("--tag", required=True, help="The release's tag, as published")
     parser.add_argument("--out", required=True, type=Path, help="Site root to write")
     parser.add_argument("--apk", default="apk",
-                        help="apk-tools 3 binary used to sign and index; the release's "
+                        help="apk-tools 3 binary used for verification; the release's "
                              "apk-zstd-x86_64 is the one the workflow passes, since a "
                              "runner has no apk and Alpine's own cannot read Zstandard")
     args = parser.parse_args()
     release, out = args.release.resolve(), args.out.resolve()
-    listed = {}
-    for line in (release / "SHA256SUMS").read_text().splitlines():
-        digest, _, name = line.partition("  ")
-        listed[name.strip()] = digest
-    for name, digest in listed.items():
-        path = release / name
-        if not path.is_file():
-            continue
-        if hashlib.file_digest(path.open("rb"), "sha256").hexdigest() != digest:
-            raise SystemExit(f"{name}: digest differs from the release manifest")
-    for name in listed:
-        if name.endswith(".apk") and not (release / name).is_file():
-            raise SystemExit(f"{name}: the release publishes it, the download lacks it")
-    return listed
-
-
-def packages_by_arch(release):
-    """Group the release's packages by the architecture apk names them."""
-    groups = {}
-    for path in sorted(release.glob("linux-uflinux-*.apk")):
-        # Every package a target publishes starts with the target's name, including
-        # the driver package, which is versioned by the driver rather than by the
-        # kernel. No target name is a prefix of another, so the match is exact.
-        target = max((name for name in TARGETS if path.name.startswith(f"linux-uflinux-{name}-")),
-                     key=len, default=None)
-        if target is None:
-            raise SystemExit(f"{path.name}: names no configured kernel target")
-        groups.setdefault(TARGETS[target]["apk"], []).append(path)
-    if not groups:
-        raise SystemExit("The release carries no kernel packages")
-    return groups
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", required=True, type=Path,
-                        help="Directory holding one kernel release's files")
-    parser.add_argument("--tag", required=True, help="The release's tag, as published")
-    parser.add_argument("--out", required=True, type=Path, help="Site root to write")
-    parser.add_argument("--apk", default="apk",
-                        help="apk-tools 3 binary used to sign and index; the release's "
-                             "apk-zstd-x86_64 is the one the workflow passes, since a "
-                             "runner has no apk and Alpine's own cannot read Zstandard")
-    args = parser.parse_args()
-    release, out = args.release.resolve(), args.out.resolve()
-    secret = os.environ.pop("UFLINUX_APK_SIGNING_KEY", "").strip()
-    if not secret:
-        raise SystemExit("Missing UFLINUX_APK_SIGNING_KEY")
     listed = check_release(release)
+    if not {PUBLIC_KEY, "input-fingerprint.txt"} <= listed.keys():
+        raise ValueError("Incomplete kernel release manifest")
     for path in release.glob("*.apk"):
         if path.name not in listed:
             raise SystemExit(f"{path.name}: APK missing from the release checksum list")
@@ -139,7 +88,7 @@ def main():
             directory.mkdir(parents=True, exist_ok=True)
             for package in packages:
                 with package.open('rb') as f:
-                    if f.read(6) != b"ADBc\x02\x09":
+                    if f.read(10) != b"ADBc\x02\x09\x28\xb5\x2f\xfd":
                         raise ValueError("Expected APKv3 with Zstandard level 9")
                 subprocess.run([apk, "--keys-dir", temp, "verify", package], check=True)
                 shutil.copyfile(package, directory / package.name)

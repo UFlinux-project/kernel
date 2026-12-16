@@ -91,13 +91,13 @@ The module does nothing until you name the cards to unlock, so installing it cha
 
 ## Publish and install
 
-Set the repository Actions secret `UFLINUX_APK_SIGNING_KEY` to the PEM-encoded ECDSA P-384 (secp384r1) private key used for UFlinux APK signing. The default-branch publishing job uses it to replace the temporary build signatures and verify every APK. The published release includes the public key, Zstandard-compressed APKv3 packages, SHA-256 checksums, resolved inputs, build manifests, and configured kernel sources.
+Set the protected `apk-signing` environment secret `APK_SIGNING_PRIVATE_KEY` to the PEM-encoded ECDSA P-384 (secp384r1) private key used for UFlinux APK signing. The default-branch publishing job uses it to replace the temporary build signatures and verify every APK. The published release includes the public key, Zstandard-compressed APKv3 packages, SHA-256 checksums, resolved inputs, build manifests, and configured kernel sources.
 
-Installation requires apk-tools 3 with Zstandard support. The release includes a statically linked `apk-zstd-<arch>` for Alpine installations whose system `apk` lacks Zstandard. After verifying its checksum against `SHA256SUMS`, make the binary executable and use it in place of `apk` for installing or upgrading these kernel APKs. The system package manager can stay installed. Verify the release public key against the UFlinux key you trust. Install that key in `/etc/apk/keys/uflinux-kernel.ec.pem.pub`, then install the APK with `apk add ./linux-uflinux-<target>-<version>-r<revision>.apk`. Alpine's mkinitfs trigger generates `/boot/initramfs-uflinux-<target>`. Point the bootloader at that initramfs and `/boot/vmlinuz-uflinux-<target>`. Generic and VM variants have distinct paths. Each APK also installs its kernel’s symbol map at `/boot/System.map-uflinux-<target>`. Keep the current boot entry available while testing a new kernel. Install the GPU and board firmware required by your hardware from your Alpine or UFlinux firmware packages.
+After completing the [verified installation and upgrade guide](https://github.com/UFlinux-project/uflinux/blob/main/docs/apkv3.md), install the matching kernel with `apk add ./linux-uflinux-<target>-<version>-r<revision>.apk`. Alpine's mkinitfs trigger generates `/boot/initramfs-uflinux-<target>`. Point the bootloader at that initramfs and `/boot/vmlinuz-uflinux-<target>`. Generic and VM variants have distinct paths. Each APK also installs its kernel’s symbol map at `/boot/System.map-uflinux-<target>`. Keep the current boot entry available while testing a new kernel. Install the GPU and board firmware required by your hardware from your Alpine or UFlinux firmware packages.
 
-The `site.yml` workflow converts the newest release to Deflate, corrects the
-owner for files on the EFI partition and re-signs each APK before calling the
-shared SFTP publisher. The unified feed records the kernel tag in `release.txt`.
+The `site.yml` workflow verifies and forwards signed APKv3 packages unchanged to the shared SFTP publisher. The unified feed records the kernel tag in `release.txt`.
+
+Existing installations need the new P-384 key and Zstandard-enabled apk-tools. Follow the [verified installation and upgrade guide](https://github.com/UFlinux-project/uflinux/blob/main/docs/apkv3.md) before using this feed, or install a fresh image.
 
 UFLinux publishes applications, system packages, GPU drivers and kernels together.
 Keep the Alpine 3.25 main and community entries. On an existing 3.25 system,
