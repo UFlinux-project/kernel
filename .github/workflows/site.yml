@@ -66,11 +66,10 @@ jobs:
   publish:
     needs: prepare
     if: needs.prepare.outputs.changed == 'true' && vars.APK_V3_ACTIVE == 'true'
-    uses: UFlinux-project/uflinux/.github/workflows/publish-apk.yml@929473f9398b7e2a6766c43ad84646a0d8c2a569
+    uses: UFlinux-project/uflinux/.github/workflows/publish-apk.yml@f2eea495fb585d6ec024ec80ef7e5c68dd9f8ab1
     with:
-      publisher_sha: "929473f9398b7e2a6766c43ad84646a0d8c2a569"
+      publisher_sha: "f2eea495fb585d6ec024ec80ef7e5c68dd9f8ab1"
       epoch: ${{ needs.prepare.outputs.epoch }}
       revision: ${{ needs.prepare.outputs.tag }}
     secrets:
-      APK_SIGNING_PRIVATE_KEY: ${{ secrets.UFLINUX_APK_SIGNING_KEY }}
       REPO_SFTP_PRIVATE_KEY: ${{ secrets.REPO_SFTP_PRIVATE_KEY }}
