@@ -1,0 +1,77 @@
+From 974863360d745a899d230b6ca852f548ca51a0f0 Mon Sep 17 00:00:00 2001
+From: RV2 port <port@uflinux>
+Date: Fri, 18 Dec 2026 18:20:20 +0000
+Subject: [PATCH 08/26] RISC-V: dts: spacemit: describe the K1 2D engine and
+ video codec
+
+Two multimedia blocks are still missing from k1.dtsi: the 2D engine at
+0xc0100000 and the VeriSilicon video codec at 0xc0500000. The vendor tree drives both
+(x1.dtsi: v2d@c0100000, linlon-v5@c0500000) and the Orange Pi RV2 enables them, so
+describe them here too, with the register base, interrupt, clock and reset IDs
+carried over unchanged: the PLIC numbering and the apmu clock and reset indices are
+the same in the upstream spacemit,k1-syscon.h bindings.
+
+The vendor compatibles ("ky,v2d" and "arm china,linlon-v5") are private names, so
+the nodes use spacemit,k1-v2d and spacemit,k1-vpu instead. The vendor
+interconnects (dram_range*) and power-domains (X1_PMU_*) properties are left out:
+upstream has no interconnect provider for K1, and no power-domain provider either,
+which is also why the JPEG node added earlier relies on its resets alone.
+
+Both nodes stay disabled because there is no driver for them in this tree yet. The
+vendor v2d driver is a misc-device with a write() task ABI and dma-fence
+synchronisation, i.e. a GPU-flavoured userspace ABI rather than something that maps
+onto DRM or V4L2 as-is, and the vendor codec driver (drivers/media/platform/ky, the
+VeriSilicon "mvx" library plus a V4L2 frontend) is firmware based and uses APIs that
+do not exist upstream. Neither is dropped on the merits; both are kept out of tree
+for now, as written up in Documentation/admin-guide/media/spacemit-k1-codec.rst.
+Enabling the nodes without a driver would only add two probe deferrals.
+
+Upstream status: new, placeholders; bindings and drivers to be submitted with them.
+
+(cherry picked from commit 9049500f50ea5d5a9eaf6c00893066affae5bc2e)
+---
+ arch/riscv/boot/dts/spacemit/k1.dtsi | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/spacemit/k1.dtsi b/arch/riscv/boot/dts/spacemit/k1.dtsi
+index b7e2653c2..5972af1af 100644
+--- a/arch/riscv/boot/dts/spacemit/k1.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k1.dtsi
+@@ -447,6 +447,17 @@ soc {
+ 		dma-noncoherent;
+ 		ranges;
+ 
++		v2d: v2d@c0100000 {
++			compatible = "spacemit,k1-v2d";
++			reg = <0x0 0xc0100000 0x0 0x1000>;
++			interrupts = <86>;
++			clocks = <&syscon_apmu CLK_DPU_MCLK>,
++				 <&syscon_apmu CLK_V2D>;
++			clock-names = "io", "core";
++			resets = <&syscon_apmu RESET_V2D>;
++			status = "disabled";
++		};
++
+ 		jpeg: video-codec@c02f8000 {
+ 			compatible = "spacemit,k1-jpeg";
+ 			reg = <0x0 0xc02f8000 0x0 0x700>;
+@@ -465,6 +476,16 @@ jpeg: video-codec@c02f8000 {
+ 			status = "disabled";
+ 		};
+ 
++		vpu: video-codec@c0500000 {
++			compatible = "spacemit,k1-vpu";
++			reg = <0x0 0xc0500000 0x0 0x10000>;
++			interrupts = <74>;
++			clocks = <&syscon_apmu CLK_VPU>;
++			clock-names = "vpu";
++			resets = <&syscon_apmu RESET_VPU>;
++			status = "disabled";
++		};
++
+ 		syscon_rcpu: system-controller@c0880000 {
+ 			compatible = "spacemit,k1-syscon-rcpu";
+ 			reg = <0x0 0xc0880000 0x0 0x2048>;
+-- 
+2.47.3
+

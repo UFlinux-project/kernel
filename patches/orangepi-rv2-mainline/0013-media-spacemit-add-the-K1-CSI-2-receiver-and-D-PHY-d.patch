@@ -1,0 +1,5194 @@
+From b48945210fa88d2361c34532aa7441e8ff0827c3 Mon Sep 17 00:00:00 2001
+From: RV2 port <port@uflinux>
+Date: Fri, 18 Dec 2026 18:37:05 +0000
+Subject: [PATCH 13/26] media: spacemit: add the K1 CSI-2 receiver and D-PHY
+ driver
+
+Port the CSI-2 front end of the K1 camera pipeline: the MIPI D-PHY
+(csi/csiphy.c), the CSI-2 receiver and receiver combiner the vendor calls
+CCIC (csi/ccic_drv.c, csi/ccic_hwreg.c), its capture video node
+(csi/ccic_vdev.c) and the DPTC pipe timing controller (csi/dptc_drv.c).
+
+K1 has three instances.  Each one owns the first 0x140 bytes of its own
+register block as its D-PHY, which is why the two Devicetree nodes added
+later describe overlapping ranges on purpose.  CCIC decodes the virtual
+channels and data types arriving on that D-PHY and combines up to two of
+them into one stream for the video input block; the CSI-2-to-IDI routing
+table in ccic_drv.c is what does the combining, and the block exports
+ccic_ctrl_ops for the VI block to drive it.
+
+Nothing here has an upstream equivalent.  The Cadence CSI2RX driver covers
+a simpler IP that does not combine streams, and there is no upstream
+framework for a receiver that owns its own D-PHY registers, so the D-PHY is
+not registered as a phy provider: the CCIC driver binds it through the
+"spacemit,csiphy" phandle, as the vendor did.
+
+Two notes on the port itself.  The vendor of_match table carried a
+"zynq,x1-ccic" entry left over from the FPGA prototype the IP was
+developed on; it is dropped.  The D-PHY timing helper computes the HS-PREP
+and HS-TX-KICK-START bounds and then never programs them into a register,
+so the timing generator runs on its reset defaults; that is marked TODO
+rather than fixed, because the values the vendor intended are not
+recoverable from the tree.
+
+Upstream status: new, needs review against the media controller and
+csi2 bus framework conventions before submission.
+
+(cherry picked from commit c77b6cbb31ed8e54a74ef1d570b2ae4e2e915423)
+---
+ .../media/platform/spacemit/camera/Kconfig    |   13 +
+ .../media/platform/spacemit/camera/Makefile   |    4 +
+ .../platform/spacemit/camera/csi/ccic_drv.c   | 1293 +++++++++++++++
+ .../platform/spacemit/camera/csi/ccic_drv.h   |  225 +++
+ .../platform/spacemit/camera/csi/ccic_hwreg.c |  377 +++++
+ .../platform/spacemit/camera/csi/ccic_hwreg.h |  250 +++
+ .../platform/spacemit/camera/csi/ccic_vdev.c  | 1399 +++++++++++++++++
+ .../platform/spacemit/camera/csi/ccic_vdev.h  |  174 ++
+ .../platform/spacemit/camera/csi/csiphy.c     |  371 +++++
+ .../platform/spacemit/camera/csi/csiphy.h     |   25 +
+ .../platform/spacemit/camera/csi/dptc_drv.c   |  747 +++++++++
+ .../platform/spacemit/camera/csi/dptc_drv.h   |  110 ++
+ .../spacemit/camera/csi/dptc_pll_setting.h    |   56 +
+ 13 files changed, 5044 insertions(+)
+ create mode 100644 drivers/media/platform/spacemit/camera/csi/ccic_drv.c
+ create mode 100644 drivers/media/platform/spacemit/camera/csi/ccic_drv.h
+ create mode 100644 drivers/media/platform/spacemit/camera/csi/ccic_hwreg.c
+ create mode 100644 drivers/media/platform/spacemit/camera/csi/ccic_hwreg.h
+ create mode 100644 drivers/media/platform/spacemit/camera/csi/ccic_vdev.c
+ create mode 100644 drivers/media/platform/spacemit/camera/csi/ccic_vdev.h
+ create mode 100644 drivers/media/platform/spacemit/camera/csi/csiphy.c
+ create mode 100644 drivers/media/platform/spacemit/camera/csi/csiphy.h
+ create mode 100644 drivers/media/platform/spacemit/camera/csi/dptc_drv.c
+ create mode 100644 drivers/media/platform/spacemit/camera/csi/dptc_drv.h
+ create mode 100644 drivers/media/platform/spacemit/camera/csi/dptc_pll_setting.h
+
+diff --git a/drivers/media/platform/spacemit/camera/Kconfig b/drivers/media/platform/spacemit/camera/Kconfig
+index 94dd32b56..73a2e5980 100644
+--- a/drivers/media/platform/spacemit/camera/Kconfig
++++ b/drivers/media/platform/spacemit/camera/Kconfig
+@@ -32,4 +32,17 @@ config VIDEO_SPACEMIT_CAM_PLAT
+ 	  The top level v4l2_device and media_device that every other K1 camera
+ 	  block registers its subdev into.  Required by all the blocks below.
+ 
++config VIDEO_SPACEMIT_CCIC
++	tristate "CSI-2 D-PHY and CSI-2 receiver (spacemit,k1-csiphy, spacemit,k1-ccic)"
++	depends on VIDEO_SPACEMIT_CAM_PLAT
++	help
++	  The MIPI CSI-2 D-PHY and the CSI-2 receiver/receiver-combiner block
++	  the vendor calls CCIC, plus its DPTC (display/pipe timing
++	  controller).  Three instances on K1.
++
++	  There is no upstream driver for this receiver yet; the Cadence CSI2RX
++	  driver in drivers/media/platform/cadence/cdns-csi2rx.c covers a
++	  different, simpler IP that does not do the receiver combining this
++	  block does.  Say N unless you are working on this block.
++
+ endif # VIDEO_SPACEMIT_CAMERA
+diff --git a/drivers/media/platform/spacemit/camera/Makefile b/drivers/media/platform/spacemit/camera/Makefile
+index 492405975..e9f4bdfab 100644
+--- a/drivers/media/platform/spacemit/camera/Makefile
++++ b/drivers/media/platform/spacemit/camera/Makefile
+@@ -19,3 +19,7 @@ ccflags-y += -DCONFIG_ARCH_KY
+ 
+ obj-$(CONFIG_VIDEO_SPACEMIT_CAM_PLAT) += spacemit-cam-plat.o
+ spacemit-cam-plat-y += plat/cam_plat.o util/cam_dbg.o
++
++obj-$(CONFIG_VIDEO_SPACEMIT_CCIC) += spacemit-ccic.o
++spacemit-ccic-y += csi/ccic_hwreg.o csi/csiphy.o csi/ccic_drv.o \
++		   csi/dptc_drv.o csi/ccic_vdev.o
+diff --git a/drivers/media/platform/spacemit/camera/csi/ccic_drv.c b/drivers/media/platform/spacemit/camera/csi/ccic_drv.c
+new file mode 100644
+index 000000000..b31e5a4b0
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/csi/ccic_drv.c
+@@ -0,0 +1,1293 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Driver for KY X1 IPE MODULE
++ *
++ * Copyright(C) 2023 KY Micro Limited.
++ */
++#define DEBUG			/* for pr_debug() */
++
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/device.h>
++#include <linux/io.h>
++#include <linux/errno.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/interrupt.h>
++#include <media/v4l2-common.h>
++#include <media/v4l2-dev.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-dma-sg.h>
++#include <linux/media-bus-format.h>
++#include <linux/delay.h>
++#include <linux/clk.h>
++#include "ccic_drv.h"
++#include "ccic_hwreg.h"
++#include "csiphy.h"
++#include "ccic_vdev.h"
++
++#ifdef CONFIG_ARCH_ZYNQMP
++#include "dptc_drv.h"
++#include "dptc_pll_setting.h"
++#endif
++
++#define X1_CCIC_DRV_NAME "x1ccic"
++
++#define CAM_ALIGN(a, b)		({ \
++								unsigned int ___tmp1 = (a); \
++								unsigned int ___tmp2 = (b); \
++								unsigned int ___tmp3 = ___tmp1 % ___tmp2; \
++								___tmp1 /= ___tmp2; \
++								if (___tmp3) \
++									___tmp1++; \
++								___tmp1 *= ___tmp2; \
++								___tmp1; \
++							})
++static LIST_HEAD(ccic_devices);
++static DEFINE_MUTEX(list_lock);
++static void ccic_dma_bh_handler(struct ccic_dma_work_struct *ccic_dma_work);
++
++static void ccic_irqmask(struct ccic_ctrl *ctrl, int on)
++{
++	struct ccic_dev *ccic_dev = ctrl->ccic_dev;
++	u32 mask_val = ccic_dev->interrupt_mask_value;
++
++	if (on) {
++		ccic_reg_write(ccic_dev, REG_IRQSTAT, mask_val);
++		ccic_reg_set_bit(ccic_dev, REG_IRQMASK, mask_val);
++	} else {
++		ccic_reg_clear_bit(ccic_dev, REG_IRQMASK, mask_val);
++	}
++}
++
++#ifndef CONFIG_ARCH_ZYNQMP
++static int ccic_config_csi2(struct ccic_dev *ccic_dev, struct mipi_csi2 *csi,
++			    int enable)
++{
++	unsigned int dphy5_val = 0;
++	unsigned int ctrl0_val = 0;
++	int lanes = csi->dphy_desc.nr_lane;
++
++	if (!ccic_dev->csiphy)
++		return -EINVAL;
++
++	if (enable) {
++		csiphy_start(ccic_dev->csiphy, csi);
++		dphy5_val = CSI2_DPHY5_LANE_ENA(lanes);
++		dphy5_val = dphy5_val | (dphy5_val << CSI2_DPHY5_LANE_RESC_ENA_SHIFT);
++		ctrl0_val = ccic_reg_read(ccic_dev, REG_CSI2_CTRL0);
++		ctrl0_val &= ~(CSI2_C0_LANE_NUM_MASK);
++		ctrl0_val |= CSI2_C0_LANE_NUM(lanes);
++		ctrl0_val |= CSI2_C0_ENABLE;
++		ctrl0_val &= ~(CSI2_C0_VLEN_MASK);
++		ctrl0_val |= CSI2_C0_VLEN;
++		ccic_reg_write(ccic_dev, REG_CSI2_DPHY5, dphy5_val);
++		ccic_reg_write(ccic_dev, REG_CSI2_CTRL0, ctrl0_val);
++	} else {
++		csiphy_stop(ccic_dev->csiphy);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_ENABLE);	//csi off
++	}
++
++	return 0;
++}
++
++#else /* connected to DPTC daughter board */
++/*ipe_fpga_rstn_adr*/
++#define REG_CSI2_FPGA_RSTN	(0x1fc)
++static int ccic_config_csi2(struct ccic_dev *ccic_dev,
++			    struct mipi_csi2 *csi, int enable)
++{
++	unsigned int ctrl0_val = 0;
++	int lanes = 1;
++	unsigned int sensor_width = 0, sensor_height = 0;
++
++	if (!enable)
++		goto out;
++
++	ctrl0_val = ccic_reg_read(ccic_dev, REG_CSI2_CTRL0);
++	ctrl0_val &= ~(CSI2_C0_LANE_NUM_MASK);
++	ctrl0_val |= CSI2_C0_LANE_NUM(lanes);
++	ctrl0_val |= CSI2_C0_ENABLE;
++	ctrl0_val &= ~(CSI2_C0_VLEN_MASK);
++	ctrl0_val |= CSI2_C0_VLEN;
++	ccic_reg_write(ccic_dev, REG_CSI2_CTRL0, ctrl0_val);
++
++out:
++	if (!enable) {
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_ENABLE);	//csi off
++		DPTC_func3_close();
++	} else {
++		DPTC_func3_open();
++		/* csi_ccic_fpga_reset:bit[5:0] = 00 */
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_FPGA_RSTN, 0, 0x3f);
++		/* udelay(10); */
++		dptc_csi_reg_setting(16, sensor_width, sensor_height, lanes);
++		/*csi_ccic_fpga_release: bit[5:0] = b11 */
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_FPGA_RSTN, 0x3f, 0x3f);
++		/* udelay(10); */
++	}
++
++	return 0;
++}
++#endif
++
++static int ccic_config_csi2_dphy(struct ccic_ctrl *ctrl,
++				 struct mipi_csi2 *csi, int enable)
++{
++	int ret = 0;
++	struct ccic_dev *ccic_dev = ctrl->ccic_dev;
++
++	ret = ccic_config_csi2(ccic_dev, csi, enable);
++	if (ret)
++		dev_err(ccic_dev->dev, "csi2 config failed\n");
++
++	return ret;
++}
++
++static int ccic_config_csi2_vc_dt(struct ccic_ctrl *ctrl, int md, u8 vc0, u8 vc1, u8 dt0, u8 dt1)
++{
++	int ret = 0;
++	struct ccic_dev *ccic_dev = ctrl->ccic_dev;
++
++	switch (md) {
++	case CCIC_CSI2VC_NM:	/* Normal mode */
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_VCCTRL, CSI2_VCCTRL_DT_ENABLE);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_DT_FLT, CSI2_DT_FLT0_EN);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_DT_FLT, CSI2_DT_FLT1_EN);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL,
++				    CSI2_VCCTRL_MD_NORMAL, CSI2_VCCTRL_MD_MASK);
++		break;
++	case CCIC_CSI2VC_VC:	/* Virtual Channel mode */
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_VCCTRL, CSI2_VCCTRL_DT_ENABLE);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_DT_FLT, CSI2_DT_FLT0_EN);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_DT_FLT, CSI2_DT_FLT1_EN);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL,
++				    CSI2_VCCTRL_MD_VC, CSI2_VCCTRL_MD_MASK);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL, vc0 << 14,
++				    CSI2_VCCTRL_VC0_MASK);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL, vc1 << 22,
++				    CSI2_VCCTRL_VC1_MASK);
++		break;
++	case CCIC_CSI2VC_DT:	/* TODO: Data-Type Interleaving */
++		//ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL,
++		//		    CSI2_VCCTRL_MD_DT, CSI2_VCCTRL_MD_MASK);
++		pr_err("csi2 vc mode %d todo\n", md);
++		ret = -EINVAL;
++		break;
++	case CCIC_CSI2VC_VCDT:
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_VCCTRL, CSI2_VCCTRL_DT_ENABLE);
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_DT_FLT, CSI2_DT_FLT0_EN);
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_DT_FLT, CSI2_DT_FLT2_EN);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL, vc0 << 14,
++				    CSI2_VCCTRL_VC0_MASK);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL, vc1 << 22,
++				    CSI2_VCCTRL_VC1_MASK);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_DT_FLT, dt0 << CSI2_DT_FLT0_SHIFT,
++				    CSI2_DT_FLT0_MASK);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_DT_FLT, dt1 << CSI2_DT_FLT2_SHIFT,
++				    CSI2_DT_FLT2_MASK);
++		break;
++	default:
++		dev_err(ccic_dev->dev, "invalid csi2 vc mode %d\n", md);
++		ret = -EINVAL;
++	}
++
++	return ret;
++}
++
++/**
++ * ccic_config_idi_mux - DPCM/Repack Mux Select
++ *
++ * @ctrl: ccic controller
++ * @mux: ipe mux path
++ *
++ * Return: 0 on success, error code otherwise.
++ */
++static int ccic_config_idi_mux(struct ccic_ctrl *ctrl, int mux)
++{
++	int ret = 0;
++	struct ccic_dev *ccic_dev = ctrl->ccic_dev;
++
++	/*
++	 * IPE1-->
++	 * 0x0 Select "local" CSI2 main output
++	 * 0x1 Select "IPE2" CSI2 VC/DT output
++	 * 0x2 Select "IPE2" CSI2 main output
++	 * 0x3 Select "IPE3" CSI2 VC/DT output
++	 *
++	 * IPE3-->
++	 * 0x0 Select "local" CSI2 main output
++	 * 0x1 Select "IPE2" CSI2 VC/DT output
++	 * 0x2 Select "IPE2" CSI2 main output
++	 * 0x3 Select "IPE1" CSI2 VC/DT output
++	 */
++	switch (mux) {
++	case CCIC_IDI_MUX_LOCAL_MAIN:
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_CTRL2,
++				    CSI2_C2_MUX_SEL_LOCAL_MAIN, CSI2_C2_MUX_SEL_MASK);
++		break;
++	case CCIC_IDI_MUX_IPE2_VCDT:
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_CTRL2,
++				    CSI2_C2_MUX_SEL_IPE2_VCDT, CSI2_C2_MUX_SEL_MASK);
++		break;
++	case CCIC_IDI_MUX_IPE2_MAIN:
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_CTRL2,
++				    CSI2_C2_MUX_SEL_IPE2_MAIN, CSI2_C2_MUX_SEL_MASK);
++		break;
++	case CCIC_IDI_MUX_REMOTE_VCDT:
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_CTRL2,
++				    CSI2_C2_MUX_SEL_REMOTE_VCDT, CSI2_C2_MUX_SEL_MASK);
++		break;
++	default:
++		dev_err(ccic_dev->dev, "invalid idi mux %d\n", mux);
++		ret = -EINVAL;
++	}
++
++	return ret;
++}
++
++static int ccic_config_idi_sel(struct ccic_ctrl *ctrl, int sel)
++{
++	int ret = 0;
++	struct ccic_dev *ccic_dev = ctrl->ccic_dev;
++
++	switch (sel) {
++	case CCIC_IDI_SEL_NONE:
++		/* ccic_reg_clear_bit(ccic_dev, REG_IDI_CTRL, IDI_RELEASE_RESET); */
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_REPACK_RST);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_REPACK_ENA);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_DPCM_ENA);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_VCCTRL, CSI2_VCCTRL_MD_VC);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_CTRL2,
++				    CSI2_C2_MUX_SEL_LOCAL_MAIN, CSI2_C2_MUX_SEL_MASK);
++		break;
++	case CCIC_IDI_SEL_REPACK:
++		ccic_reg_write_mask(ccic_dev, REG_IDI_CTRL, IDI_SEL_DPCM_REPACK,
++				    IDI_SEL_MASK);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_IDI_MUX_SEL_DPCM);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_REPACK_RST);
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_REPACK_ENA);
++		break;
++	case CCIC_IDI_SEL_DPCM:
++		ccic_reg_write_mask(ccic_dev, REG_IDI_CTRL,
++				    IDI_SEL_DPCM_REPACK, IDI_SEL_MASK);
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_IDI_MUX_SEL_DPCM);
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_DPCM_ENA);
++		break;
++	case CCIC_IDI_SEL_PARALLEL:
++		ccic_reg_write_mask(ccic_dev, REG_IDI_CTRL,
++				    IDI_SEL_PARALLEL, IDI_SEL_MASK);
++		break;
++	default:
++		dev_err(ccic_dev->dev, "IDI source is error %d\n", sel);
++		ret = -EINVAL;
++	}
++
++	return ret;
++}
++
++static int __maybe_unused ccic_enable_csi2idi(struct ccic_ctrl *ctrl)
++{
++	struct ccic_dev *ccic_dev = ctrl->ccic_dev;
++
++	ccic_csi2idi_reset(ccic_dev, 0);
++
++	return 0;
++}
++
++static int __maybe_unused ccic_disable_csi2idi(struct ccic_ctrl *ctrl)
++{
++	struct ccic_dev *ccic_dev = ctrl->ccic_dev;
++
++	ccic_csi2idi_reset(ccic_dev, 1);
++
++	return 0;
++}
++
++#define ISP_BUS_CLK_FREQ (307200000)
++static int axi_set_clock_rates(struct clk *clock)
++{
++	long rate;
++	int ret;
++
++	rate = clk_round_rate(clock, ISP_BUS_CLK_FREQ);
++	if (rate < 0) {
++		pr_err("axi clk round rate failed: %ld\n", rate);
++		return -EINVAL;
++	}
++
++	ret = clk_set_rate(clock, rate);
++	if (ret < 0) {
++		pr_err("axi clk set rate failed: %d\n", ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int ccic_dma_clk_enable(struct ccic_dma *dma, int on)
++{
++	struct ccic_dev *ccic_dev = dma->ccic_dev;
++	struct device *dev = &ccic_dev->pdev->dev;
++	int ret;
++
++	if (on) {
++		ret = pm_runtime_get_sync(dev);
++		if (ret < 0)
++			return ret;
++
++		ret = clk_prepare_enable(ccic_dev->axi_clk);
++		if (ret < 0) {
++			pm_runtime_put_sync(dev);
++			return ret;
++		}
++		reset_control_deassert(ccic_dev->isp_ci_reset);
++
++		ret = axi_set_clock_rates(ccic_dev->axi_clk);
++		if (ret < 0) {
++			pm_runtime_put_sync(dev);
++			return ret;
++		}
++		reset_control_deassert(ccic_dev->isp_ci_reset);
++	} else {
++		clk_disable_unprepare(ccic_dev->axi_clk);
++		reset_control_assert(ccic_dev->isp_ci_reset);
++		pm_runtime_put_sync(dev);
++	}
++
++	return 0;
++}
++
++static int ccic_dma_enable(struct ccic_dma *dma_dev, int enable)
++{
++	struct ccic_dev *ccic_dev = dma_dev->ccic_dev;
++
++	if (enable) {
++		//ccic_reg_set_bit(ccic_dev, REG_IRQMASK, FRAMEIRQS);
++		ccic_dma_set_burst(ccic_dev);
++		/* 0x3c: enable ccic dma */
++		ccic_reg_set_bit(ccic_dev, REG_CTRL0, BIT(0));
++		ccic_reg_set_bit(ccic_dev, 0x40, BIT(31) | BIT(26));
++		ccic_reg_clear_bit(ccic_dev, 0x40, BIT(25));
++	} else {
++		//ccic_reg_clear_bit(ccic_dev, REG_IRQMASK, FRAMEIRQS);
++		/* 0x3c: disable ccic dma */
++		ccic_reg_clear_bit(ccic_dev, REG_CTRL0, BIT(0));
++	}
++
++	return 0;
++}
++
++static int ccic_dma_set_fmt(struct ccic_dma *dma_dev,
++							unsigned int width,
++							unsigned int height,
++							unsigned int pix_fmt)
++{
++	struct ccic_dev *ccic_dev = dma_dev->ccic_dev;
++	struct device *dev = ccic_dev->dev;
++	unsigned int data_fmt = C0_DF_BAYER, imgsz_w = 0, imgsz_h = 0;
++	unsigned int stride_y = 0, stride_uv = 0;
++
++	switch (pix_fmt) {
++	case MEDIA_BUS_FMT_UYVY8_2X8:
++		data_fmt = C0_DF_BAYER;
++		imgsz_w = width;
++		stride_y = 0;
++		imgsz_h = height;
++		stride_uv = 0;
++		break;
++	case MEDIA_BUS_FMT_SBGGR8_1X8:
++	case MEDIA_BUS_FMT_SGBRG8_1X8:
++	case MEDIA_BUS_FMT_SGRBG8_1X8:
++	case MEDIA_BUS_FMT_SRGGB8_1X8:
++		data_fmt = C0_DF_BAYER;
++		imgsz_w = width;
++		stride_y = 0;//CAM_ALIGN(imgsz_w, 8);
++		imgsz_h = height;
++		stride_uv = 0;
++		break;
++	case MEDIA_BUS_FMT_SBGGR10_1X10:
++	case MEDIA_BUS_FMT_SGBRG10_1X10:
++	case MEDIA_BUS_FMT_SGRBG10_1X10:
++	case MEDIA_BUS_FMT_SRGGB10_1X10:
++		data_fmt = C0_DF_BAYER;
++		imgsz_w = width * 5 / 4;
++		stride_y = 0;//CAM_ALIGN(imgsz_w, 8);
++		imgsz_h = height;
++		stride_uv = 0;
++		break;
++	case MEDIA_BUS_FMT_SBGGR12_1X12:
++	case MEDIA_BUS_FMT_SGBRG12_1X12:
++	case MEDIA_BUS_FMT_SGRBG12_1X12:
++	case MEDIA_BUS_FMT_SRGGB12_1X12:
++		data_fmt = C0_DF_BAYER;
++		imgsz_w = width * 3 / 2;
++		stride_y = 0;//CAM_ALIGN(imgsz_w, 8);
++		imgsz_h = height;
++		stride_uv = 0;
++		break;
++	default:
++		pr_err("%s failed: invalid pixfmt %d\n", __func__, pix_fmt);
++		return -1;
++	}
++
++	dev_info(dev, "stride_y=0x%x, width=%u\n", stride_y, width);
++	ccic_reg_write(ccic_dev, REG_IMGPITCH, stride_uv << 16 | stride_y);
++	ccic_reg_write(ccic_dev, REG_IMGSIZE, imgsz_h << 16 | imgsz_w);
++	ccic_reg_write(ccic_dev, REG_IMGOFFSET, 0x0);
++	ccic_reg_write_mask(ccic_dev, REG_CTRL0, data_fmt, C0_DF_MASK);
++	/* Make sure it knows we want to use hsync/vsync. */
++	ccic_reg_write_mask(ccic_dev, REG_CTRL0, C0_SIF_HVSYNC, C0_SIFM_MASK);
++	/* Need set following bit for auto-recovery */
++	ccic_reg_set_bit(ccic_dev, REG_CTRL0, C0_EOFFLUSH);
++
++	return 0;
++}
++
++static int ccic_dma_set_addr(struct ccic_dma *dma_dev,
++							unsigned long addr_y,
++							unsigned long addr_u,
++							unsigned long addr_v)
++{
++	struct ccic_dev *ccic_dev = dma_dev->ccic_dev;
++
++	ccic_reg_write(ccic_dev, 0x00, (u32)(addr_y & 0xffffffff));
++	ccic_reg_write(ccic_dev, 0x0c, (u32)(addr_u & 0xffffffff));
++	ccic_reg_write(ccic_dev, 0x18, (u32)(addr_v & 0xffffffff));
++
++	return 0;
++}
++
++static int ccic_dma_shadow_ready(struct ccic_dma *dma_dev)
++{
++	struct ccic_dev *ccic_dev = dma_dev->ccic_dev;
++	ccic_reg_set_bit(ccic_dev, REG_CTRL1, C1_SHADOW_RDY);
++
++	return 0;
++}
++
++static int ccic_dma_src_select(struct ccic_dma *dma_dev, int src, unsigned int main_ccic_id)
++{
++	struct ccic_dev *ccic_dev = dma_dev->ccic_dev;
++	return ccic_dma_src_sel(ccic_dev, src, main_ccic_id);
++}
++
++static void ccic_dma_dump_regs(struct ccic_dma *dma_dev)
++{
++	unsigned int reg_val = 0;
++	struct ccic_dev *ccic_dev = dma_dev->ccic_dev;
++
++	reg_val = ccic_reg_read(ccic_dev, 0x30);
++	printk(KERN_INFO "ccic%d [0x30]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x28);
++	printk(KERN_INFO "ccic%d [0x28]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x2c);
++	printk(KERN_INFO "ccic%d [0x2c]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x24);
++	printk(KERN_INFO "ccic%d [0x24]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x34);
++	printk(KERN_INFO "ccic%d [0x34]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x38);
++	printk(KERN_INFO "ccic%d [0x38]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x3c);
++	printk(KERN_INFO "ccic%d [0x3c]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x40);
++	printk(KERN_INFO "ccic%d [0x40]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x44);
++	printk(KERN_INFO "ccic%d [0x44]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x48);
++	printk(KERN_INFO "ccic%d [0x48]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x310);
++	printk(KERN_INFO "ccic%d [0x310]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x60);
++	printk(KERN_INFO "ccic%d [0x60]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x23c);
++	printk(KERN_INFO "ccic%d [0x23c]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x128);
++	printk(KERN_INFO "ccic%d [0x128]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x12c);
++	printk(KERN_INFO "ccic%d [0x12c]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x134);
++	printk(KERN_INFO "ccic%d [0x134]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x138);
++	printk(KERN_INFO "ccic%d [0x138]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x100);
++	printk(KERN_INFO "ccic%d [0x100]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x140);
++	printk(KERN_INFO "ccic%d [0x140]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x144);
++	printk(KERN_INFO "ccic%d [0x144]=0x%08x\n", ccic_dev->index, reg_val);
++	reg_val = ccic_reg_read(ccic_dev, 0x124);
++	printk(KERN_INFO "ccic%d [0x124]=0x%08x\n", ccic_dev->index, reg_val);
++}
++static struct ccic_dma_ops ccic_dma_ops = {
++	.set_fmt = ccic_dma_set_fmt,
++	.shadow_ready = ccic_dma_shadow_ready,
++	.set_addr = ccic_dma_set_addr,
++	.ccic_enable = ccic_dma_enable,
++	.clk_enable = ccic_dma_clk_enable,
++	.src_sel = ccic_dma_src_select,
++	.dump_regs = ccic_dma_dump_regs,
++};
++
++/*
++ * TBD: calculate the clk rate dynamically based on
++ * fps, resolution and other arguments.
++ */
++static int ccic_clk_set_rate(struct ccic_ctrl *ctrl_dev, int mode)
++{
++	unsigned long clk_val;
++	struct ccic_dev *ccic_dev = ctrl_dev->ccic_dev;
++
++#if defined(CONFIG_KY_ZEBU)
++	clk_val = clk_round_rate(ccic_dev->csi_clk, 1248000000);
++#else
++	clk_val = clk_round_rate(ccic_dev->csi_clk, 624000000);
++#endif
++
++	clk_set_rate(ccic_dev->csi_clk, clk_val);
++	pr_debug("cam clk[csi_func]: %ld\n", clk_val);
++
++	if (mode == SC2_MODE_ISP) {
++#if defined(CONFIG_KY_ZEBU)
++		clk_val = clk_round_rate(ccic_dev->clk4x, 1248000000);
++#else
++		clk_val = clk_round_rate(ccic_dev->csi_clk, 624000000);
++#endif
++
++		clk_set_rate(ccic_dev->clk4x, clk_val);
++		pr_debug("cam clk[ccic4x_func]: %ld\n", clk_val);
++	}
++
++	return 0;
++}
++
++static int ccic_clk_enable(struct ccic_ctrl *ctrl, int en)
++{
++	int ret = 0;
++	struct ccic_dev *ccic_dev = ctrl->ccic_dev;
++
++	if (en) {
++		ret = pm_runtime_get_sync(&ccic_dev->pdev->dev);
++		if (ret < 0) {
++			pr_err("rpm get failed\n");
++			return ret;
++		}
++		pm_stay_awake(&ccic_dev->pdev->dev);
++
++		clk_prepare_enable(ccic_dev->dpu_clk);
++		reset_control_deassert(ccic_dev->mclk_reset);
++
++		//clk_prepare_enable(ccic_dev->ahb_clk);
++		reset_control_deassert(ccic_dev->ahb_reset);
++		clk_prepare_enable(ccic_dev->clk4x);
++		reset_control_deassert(ccic_dev->ccic_4x_reset);
++		clk_prepare_enable(ccic_dev->csi_clk);
++		reset_control_deassert(ccic_dev->csi_reset);
++
++		ret = ccic_clk_set_rate(ctrl, SC2_MODE_ISP);
++		if (ret < 0) {
++			pm_runtime_put_sync(&ccic_dev->pdev->dev);
++			return ret;
++		}
++
++	} else {
++		clk_disable_unprepare(ccic_dev->csi_clk);
++		reset_control_assert(ccic_dev->csi_reset);
++
++		clk_disable_unprepare(ccic_dev->clk4x);
++		reset_control_assert(ccic_dev->ccic_4x_reset);
++
++		clk_disable_unprepare(ccic_dev->dpu_clk);
++		reset_control_assert(ccic_dev->mclk_reset);
++
++		//clk_disable_unprepare(ccic_dev->ahb_clk);
++		reset_control_assert(ccic_dev->ahb_reset);
++		pm_relax(&ccic_dev->pdev->dev);
++		pm_runtime_put_sync(&ccic_dev->pdev->dev);
++	}
++
++	pr_debug("ccic%d clock %s", ccic_dev->index, en ? "enabled" : "disabled");
++
++	return ret;
++}
++
++static int ccic_config_csi2_mbus(struct ccic_ctrl *ctrl, int md, u8 vc0, u8 vc1, u8 dt0, u8 dt1,
++			  int lanes)
++{
++	int ret;
++	struct ccic_dev *ccic_dev = ctrl->ccic_dev;
++	struct mipi_csi2 csi2para;
++
++	ret = ccic_config_csi2_vc_dt(ctrl, md, vc0, vc1, dt0, dt1);
++	if (ret)
++		return ret;
++
++	csi2para.calc_dphy = 0;
++	csi2para.dphy[0] = 0x00000001;
++	csi2para.dphy[1] = 0xa2848888;
++	csi2para.dphy[2] = 0x0000201a;	//0x0000201a: 1.0G ~ 1.5G
++	csi2para.dphy[3] = 0x000000ff;
++	csi2para.dphy[4] = 0x1001;
++	csi2para.dphy_desc.nr_lane = lanes;
++	ret = ccic_config_csi2_dphy(ctrl, &csi2para, !!lanes);
++	if (ret)
++		return ret;
++
++	pr_debug("ccic%d csi2 %s", ccic_dev->index, lanes ? "enabled" : "disabled");
++
++	return ret;
++}
++
++static int ccic_config_csi2idi_mux(struct ccic_ctrl *ctrl, int chnl, int idi, int en)
++{
++	struct ccic_dev *csi2idi = NULL;
++	struct ccic_dev *tmp;
++	int csi2idi_idx;
++
++	if (idi == CCIC_CSI2IDI0) {
++		csi2idi_idx = 0;
++	} else if (idi == CCIC_CSI2IDI1) {
++		csi2idi_idx = 2;
++	} else {
++		pr_err("%s: invalid idi index %d\n", __func__, idi);
++		return -EINVAL;
++	}
++
++	list_for_each_entry(tmp, &ccic_devices, list) {
++		if (tmp->index == csi2idi_idx) {
++			csi2idi = tmp;
++			break;
++		}
++	}
++
++	if (!csi2idi) {
++		pr_err("%s: ccic%d not found\n", __func__, csi2idi_idx);
++		return -ENODEV;
++	}
++
++	if (!en) {
++		ccic_csi2idi_reset(csi2idi, 1);
++		return 0;
++	}
++
++	ccic_config_idi_sel(csi2idi->ctrl, CCIC_IDI_SEL_REPACK);
++	if (ctrl->ccic_dev->index == csi2idi->index) {
++		ccic_config_idi_mux(csi2idi->ctrl, CCIC_IDI_MUX_LOCAL_MAIN);
++	} else if (ctrl->ccic_dev->index == 1) {
++		if (chnl == CCIC_CSI2VC_MAIN)
++			ccic_config_idi_mux(csi2idi->ctrl, CCIC_IDI_MUX_IPE2_MAIN);
++		else
++			ccic_config_idi_mux(csi2idi->ctrl, CCIC_IDI_MUX_IPE2_VCDT);
++	} else {
++		ccic_config_idi_mux(csi2idi->ctrl, CCIC_IDI_MUX_REMOTE_VCDT);
++	}
++
++	ccic_csi2idi_reset(csi2idi, 0);
++	return 0;
++}
++
++static int ccic_reset_csi2idi(struct ccic_ctrl *ctrl, int idi, int rst)
++{
++	struct ccic_dev *csi2idi = NULL;
++	struct ccic_dev *tmp;
++	int csi2idi_idx;
++
++	if (idi == 0) {
++		csi2idi_idx = 0;
++	} else if (idi == 1) {
++		csi2idi_idx = 2;
++	} else {
++		pr_err("%s: invalid idi index %d\n", __func__, idi);
++		return -EINVAL;
++	}
++
++	list_for_each_entry(tmp, &ccic_devices, list) {
++		if (tmp->index == csi2idi_idx) {
++			csi2idi = tmp;
++			break;
++		}
++	}
++
++	if (!csi2idi) {
++		pr_err("%s: ccic%d not found\n", __func__, csi2idi_idx);
++		return -ENODEV;
++	}
++
++	ccic_csi2idi_reset(csi2idi, rst);
++	return 0;
++}
++
++static struct ccic_ctrl_ops ccic_ctrl_ops = {
++	.irq_mask = ccic_irqmask,
++	.clk_enable = ccic_clk_enable,
++	.config_csi2_mbus = ccic_config_csi2_mbus,
++	.config_csi2idi_mux = ccic_config_csi2idi_mux,
++	.reset_csi2idi = ccic_reset_csi2idi,
++};
++
++static int ccic_init_clk(struct ccic_dev *dev)
++{
++#ifdef CONFIG_ARCH_KY
++	dev->axi_clk = devm_clk_get(&dev->pdev->dev, "isp_axi");
++	if (IS_ERR(dev->axi_clk))
++		return PTR_ERR(dev->axi_clk);
++/*
++	dev->ahb_clk = devm_clk_get(&dev->pdev->dev, "isp_ahb");
++	if (IS_ERR(dev->ahb_clk))
++		return PTR_ERR(dev->ahb_clk);
++*/
++	dev->ahb_reset = devm_reset_control_get_optional_shared(&dev->pdev->dev, "isp_ahb_reset");
++	if (IS_ERR_OR_NULL(dev->ahb_reset))
++		return PTR_ERR(dev->ahb_reset);
++
++	dev->csi_reset = devm_reset_control_get_optional_shared(&dev->pdev->dev, "csi_reset");
++	if (IS_ERR_OR_NULL(dev->csi_reset))
++		return PTR_ERR(dev->csi_reset);
++
++	dev->ccic_4x_reset = devm_reset_control_get_optional_shared(&dev->pdev->dev, "ccic_4x_reset");
++	if (IS_ERR_OR_NULL(dev->ccic_4x_reset))
++		return PTR_ERR(dev->ccic_4x_reset);
++
++	dev->isp_ci_reset = devm_reset_control_get_optional_shared(&dev->pdev->dev, "isp_ci_reset");
++	if (IS_ERR_OR_NULL(dev->isp_ci_reset))
++		return PTR_ERR(dev->isp_ci_reset);
++
++	dev->mclk_reset = devm_reset_control_get_optional_shared(&dev->pdev->dev, "mclk_reset");
++	if (IS_ERR_OR_NULL(dev->mclk_reset))
++		return PTR_ERR(dev->mclk_reset);
++
++	dev->csi_clk = devm_clk_get(&dev->pdev->dev, "csi_func");
++	if (IS_ERR(dev->csi_clk))
++		return PTR_ERR(dev->csi_clk);
++	dev->dpu_clk = devm_clk_get(&dev->pdev->dev, "dpu_mclk");
++	if (IS_ERR(dev->dpu_clk))
++		return PTR_ERR(dev->dpu_clk);
++
++	dev->clk4x = devm_clk_get(&dev->pdev->dev, "ccic_func");
++	return PTR_ERR_OR_ZERO(dev->clk4x);
++#else
++	return 0;
++#endif
++}
++
++static int ccic_device_register(struct ccic_dev *ccic_dev)
++{
++	struct ccic_dev *other;
++
++	mutex_lock(&list_lock);
++	list_for_each_entry(other, &ccic_devices, list) {
++		if (other->index == ccic_dev->index) {
++			dev_warn(ccic_dev->dev, "ccic%d already registered\n",
++				 ccic_dev->index);
++			mutex_unlock(&list_lock);
++			return -EBUSY;
++		}
++	}
++
++	list_add_tail(&ccic_dev->list, &ccic_devices);
++	mutex_unlock(&list_lock);
++	return 0;
++}
++
++static int ccic_device_unregister(struct ccic_dev *ccic_dev)
++{
++	mutex_lock(&list_lock);
++	list_del(&ccic_dev->list);
++	mutex_unlock(&list_lock);
++	return 0;
++}
++
++int ccic_dphy_hssettle_set(unsigned int ccic_id, unsigned int dphy_freg)
++{
++	u32 reg_settle = 0x00002b00;
++	struct ccic_dev *ccic_dev = NULL;
++	struct ccic_dev *tmp;
++
++	if (dphy_freg < 80)	//dphy_clock uint: MHZ
++		return -EINVAL;
++	// RX_Tsettle > TX_HSprepare; reg uint: (1 / (dphy_clock / 2))
++	reg_settle =
++	    (HS_PREP_ZERO_MIN + HS_PREP_MAX) * dphy_freg / (2 * 2 * 1000) + (6 / 2);
++	reg_settle = reg_settle << CSI2_DPHY3_HS_SETTLE_SHIFT;
++
++	mutex_lock(&list_lock);
++	list_for_each_entry(tmp, &ccic_devices, list) {
++		if (tmp->index == ccic_id) {
++			ccic_dev = tmp;
++			break;
++		}
++	}
++	if (!ccic_dev) {
++		pr_err("ccic%d not found", ccic_id);
++		return -ENODEV;
++	}
++	ccic_reg_write(ccic_dev, REG_CSI2_DPHY3, reg_settle);
++	mutex_unlock(&list_lock);
++
++	return 0;
++}
++
++EXPORT_SYMBOL_GPL(ccic_dphy_hssettle_set);
++
++int ccic_ctrl_get(struct ccic_ctrl **ctrl_host, int id,
++		  irqreturn_t(*handler) (struct ccic_ctrl *, u32))
++{
++	struct ccic_dev *ccic_dev = NULL;
++	struct ccic_dev *tmp;
++	struct ccic_ctrl *ctrl = NULL;
++
++	list_for_each_entry(tmp, &ccic_devices, list) {
++		if (tmp->index == id) {
++			ccic_dev = tmp;
++			break;
++		}
++	}
++	if (!ccic_dev) {
++		pr_err("ccic%d not found", id);
++		return -ENODEV;
++	}
++
++	ctrl = ccic_dev->ctrl;
++	ctrl->handler = handler;
++	*ctrl_host = ctrl;
++	pr_debug("acquire ccic%d ctrl dev succeed\n", id);
++
++	return 0;
++}
++
++EXPORT_SYMBOL(ccic_ctrl_get);
++
++int ccic_dma_get(struct ccic_dma **ccic_dma, int id)
++{
++	struct ccic_dev *ccic_dev = NULL;
++	struct ccic_dev *tmp = NULL;
++	struct ccic_dma *dma = NULL;
++
++	list_for_each_entry(tmp, &ccic_devices, list) {
++		if (tmp->index == id) {
++			ccic_dev = tmp;
++			break;
++		}
++	}
++	if (!ccic_dev) {
++		pr_err("ccic%d not found", id);
++		return -ENODEV;
++	}
++
++	dma = ccic_dev->dma;
++	*ccic_dma = dma;
++	pr_debug("acquire ccic%d dma dev succeed\n", id);
++
++	return 0;
++}
++EXPORT_SYMBOL(ccic_dma_get);
++static void ipe_error_irq_handler(struct ccic_dev *ccic, u32 ipestatus, u32 csi2status)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 20);
++
++	if (__ratelimit(&rs)) {
++		pr_err("CCIC%d: interrupt status 0x%08x, csi2 status 0x%08x\n",
++		       ccic->index, ipestatus, csi2status);
++	} else {
++		/* aovid soft lockup due to high frequency interrupt */
++		ccic_reg_clear_bit(ccic, REG_IRQMASK, CSI2PHYERRS);
++		pr_err("CCIC%d: too many interrupt errors, mask\n", ccic->index);
++	}
++}
++
++static int ccic_put_dma_work(struct ccic_dma_context *dma_ctx,
++                            struct ccic_dma_work_struct *ccic_dma_work)
++{
++    unsigned long flags = 0;
++
++    spin_lock_irqsave(&dma_ctx->slock, flags);
++    list_del_init(&ccic_dma_work->busy_list_entry);
++    list_add(&ccic_dma_work->idle_list_entry, &dma_ctx->dma_work_idle_list);
++    spin_unlock_irqrestore(&dma_ctx->slock, flags);
++
++    return 0;
++}
++
++static int ccic_get_dma_work(struct ccic_dma_context *dma_ctx,
++							struct ccic_dma_work_struct **ccic_dma_work)
++{
++	unsigned long flags = 0;
++
++	spin_lock_irqsave(&dma_ctx->slock, flags);
++	*ccic_dma_work = list_first_entry_or_null(&dma_ctx->dma_work_idle_list, struct ccic_dma_work_struct, idle_list_entry);
++	if (NULL == *ccic_dma_work) {
++		spin_unlock_irqrestore(&dma_ctx->slock, flags);
++		return -1;
++	}
++	list_del_init(&((*ccic_dma_work)->idle_list_entry));
++	list_add(&((*ccic_dma_work)->busy_list_entry), &dma_ctx->dma_work_busy_list);
++	spin_unlock_irqrestore(&dma_ctx->slock, flags);
++
++	return 0;
++}
++
++static void ccic_dma_bh_handler(struct ccic_dma_work_struct *ccic_dma_work)
++{
++	struct spm_ccic_vnode *ac_vnode = ccic_dma_work->ac_vnode;
++	struct device *dev = ac_vnode->ccic_dev->dev;
++	struct ccic_dma_context *dma_ctx = &ac_vnode->dma_ctx;
++	struct spm_ccic_vbuffer *n = NULL, *pos = NULL;
++	//unsigned int irq_status = ccic_dma_work->irq_status;
++	LIST_HEAD(export_list);
++	unsigned long flags = 0;
++
++	//spin_lock(&ac_vnode->waitq_head.lock);
++	spin_lock_irqsave(&ac_vnode->waitq_head.lock, flags);
++	ac_vnode->in_tasklet = 1;
++	if (ac_vnode->in_streamoff || !ac_vnode->is_streaming) {
++		wake_up_locked(&ac_vnode->waitq_head);
++		spin_unlock(&ac_vnode->waitq_head.lock);
++		goto dma_tasklet_finish;
++	}
++	wake_up_locked(&ac_vnode->waitq_head);
++//	spin_unlock(&ac_vnode->waitq_head.lock);
++	spin_unlock_irqrestore(&ac_vnode->waitq_head.lock, flags);
++
++	spin_lock_irqsave(&ac_vnode->slock, flags);
++	list_for_each_entry_safe(pos, n, &ac_vnode->busy_list, list_entry) {
++		if (pos->flags & (AC_BUF_FLAG_HW_ERR | AC_BUF_FLAG_SW_ERR | AC_BUF_FLAG_DONE_TOUCH)) {
++			list_del_init(&(pos->list_entry));
++			atomic_dec(&ac_vnode->busy_buf_cnt);
++			list_add_tail(&(pos->list_entry), &export_list);
++		}
++	}
++	spin_unlock_irqrestore(&ac_vnode->slock, flags);
++	list_for_each_entry_safe(pos, n, &export_list, list_entry) {
++		if (!(pos->flags & AC_BUF_FLAG_SOF_TOUCH)) {
++			dev_warn(dev, "%s export buf index=%u frameid=%u without sof touch\n", ac_vnode->name, pos->vb2_v4l2_buf.vb2_buf.index, pos->vb2_v4l2_buf.sequence);
++		}
++		if (pos->flags & AC_BUF_FLAG_HW_ERR) {
++			//pos->vb2_v4l2_buf.flags |= V4L2_BUF_FLAG_ERROR_HW;
++			dev_warn(dev, "%s export buf index=%u frameid=%u with hw error\n", ac_vnode->name, pos->vb2_v4l2_buf.vb2_buf.index, pos->vb2_v4l2_buf.sequence);
++			spm_cvdev_export_ccic_vbuffer(pos, 1);
++			ac_vnode->hw_err_frm++;
++		} else if (pos->flags & AC_BUF_FLAG_SW_ERR) {
++			//pos->vb2_v4l2_buf.flags |= V4L2_BUF_FLAG_ERROR_SW;
++			dev_warn(dev, "%s export buf index=%u frameid=%u with sw error\n", ac_vnode->name, pos->vb2_v4l2_buf.vb2_buf.index, pos->vb2_v4l2_buf.sequence);
++			spm_cvdev_export_ccic_vbuffer(pos, 1);
++			ac_vnode->sw_err_frm++;
++		} else if (pos->flags & AC_BUF_FLAG_DONE_TOUCH) {
++			spm_cvdev_export_ccic_vbuffer(pos, 0);
++			ac_vnode->ok_frm++;
++		}
++	}
++dma_tasklet_finish:
++	if (ac_vnode) {
++		spin_lock_irqsave(&ac_vnode->waitq_head.lock, flags);
++		//spin_lock(&ac_vnode->waitq_head.lock);
++		ac_vnode->in_tasklet = 0;
++		wake_up_locked(&ac_vnode->waitq_head);
++		//spin_unlock(&ac_vnode->waitq_head.lock);
++		spin_unlock_irqrestore(&ac_vnode->waitq_head.lock, flags);
++	}
++	ccic_put_dma_work(dma_ctx, ccic_dma_work);
++}
++
++static void ccic_dma_tasklet_handler(unsigned long param)
++{
++	struct ccic_dma_work_struct *ccic_dma_work = (struct ccic_dma_work_struct*)param;
++	ccic_dma_bh_handler(ccic_dma_work);
++}
++static irqreturn_t x1_ccic_isr(int irq, void *data)
++{
++	struct ccic_dev *ccic_dev = data;
++	struct spm_ccic_vnode *ac_vnode = (struct spm_ccic_vnode*)ccic_dev->vnode;
++	struct ccic_dma_context *dma_ctx = &ac_vnode->dma_ctx;
++	struct spm_ccic_vbuffer *pos = NULL, *ac_vb = NULL;
++	struct ccic_dma_work_struct *ccic_dma_work = NULL;
++	struct ccic_dma *ccic_dma = ac_vnode->ccic_dev->dma;
++	struct device *dev = ac_vnode->ccic_dev->dev;
++	uint32_t irqs = 0, csi2status = 0, tmp = 0;
++	int ret = 0;
++
++	irqs = ccic_reg_read(ccic_dev, REG_IRQSTAT);
++	if (!(irqs & ~IRQ_IDI_PRO_LINE))
++		return IRQ_NONE;
++
++	csi2status = ccic_reg_read(ccic_dev, 0x108);
++	ccic_reg_write(ccic_dev, REG_IRQSTAT, irqs & ~IRQ_IDI_PRO_LINE);
++
++	if (irqs & CSI2PHYERRS)
++		ipe_error_irq_handler(ccic_dev, irqs, csi2status);
++
++	if (irqs & IRQ_DMA_PRO_LINE)
++		pr_debug("CCIC%d: IRQ_DMA_PRO_LINE\n", ccic_dev->index);
++
++	//if (irqs & IRQ_IDI_PRO_LINE)
++	//	pr_debug("CCIC%d: IRQ_IDI_PRO_LINE\n", ccic_dev->index);
++
++	if (irqs & IRQ_CSI2IDI_FLUSH)
++		pr_debug("CCIC%d: IRQ_CSI2IDI_FLUSH\n", ccic_dev->index);
++
++	if (irqs & IRQ_CSI2IDI_HBLK2HSYNC)
++		pr_debug("CCIC%d: IRQ_CSI2IDI_HBLK2HSYNC\n", ccic_dev->index);
++
++	if (irqs & IRQ_DPHY_RX_CLKULPS_ACTIVE)
++		pr_debug("CCIC%d: IRQ_DPHY_RX_CLKULPS_ACTIVE\n", ccic_dev->index);
++
++	if (irqs & IRQ_DPHY_RX_CLKULPS)
++		pr_debug("CCIC%d: IRQ_DPHY_RX_CLKULPS\n", ccic_dev->index);
++
++	if (irqs & IRQ_DPHY_LN_ULPS_ACTIVE)
++		pr_debug("CCIC%d: IRQ_DPHY_LN_ULPS_ACTIVE\n", ccic_dev->index);
++
++	//if (irqs & IRQ_DMA_SOF) {
++	//	dev_dbg(dev, "CCIC%d: IRQ_DMA_SOF\n", ccic_dev->index);
++	//}
++	if (irqs & IRQ_DMA_SOF || irqs & IRQ_SHADOW_NOT_RDY) {
++		ac_vnode->frame_id++;
++		ac_vnode->total_frm++;
++	}
++	spin_lock(&ac_vnode->waitq_head.lock);
++	ac_vnode->in_irq = 1;
++	if (ac_vnode->in_streamoff) {
++		ac_vnode->in_irq = 0;
++		wake_up_locked(&ac_vnode->waitq_head);
++		spin_unlock(&ac_vnode->waitq_head.lock);
++		return IRQ_HANDLED;
++	}
++	spin_unlock(&ac_vnode->waitq_head.lock);
++	if (ac_vnode->is_streaming && (irqs & FRAMEIRQS)) {
++		//if (irqs & IRQ_CSI_SOF) {
++		if (irqs & IRQ_DMA_SOF || irqs & IRQ_SHADOW_NOT_RDY) {
++			spm_cvdev_dq_idle_vbuffer(ac_vnode, &ac_vb);
++			if (ac_vb) {
++				spm_cvdev_q_busy_vbuffer(ac_vnode, ac_vb);
++				ccic_update_dma_addr(ac_vnode, ac_vb, 0);
++				ccic_dma->ops->shadow_ready(ccic_dma);
++			}
++		}
++		tmp = irqs;
++		spin_lock(&(ac_vnode->slock));
++		list_for_each_entry(pos, &(ac_vnode->busy_list), list_entry) {
++			if (!tmp)
++				break;
++			if (tmp & (IRQ_DMA_OVERFLOW | IRQ_DMA_NOT_DONE)) {
++				if (!(pos->flags & AC_BUF_FLAG_SOF_TOUCH)) {
++					dev_info(dev, "CCIC%d: dma err(0x%08x) without sof, drop it\n", ccic_dev->index, tmp);
++					tmp &= ~(IRQ_DMA_OVERFLOW | IRQ_DMA_NOT_DONE);
++				} else if (!(pos->flags & AC_BUF_FLAG_HW_ERR)) {
++					pos->flags |= AC_BUF_FLAG_HW_ERR;
++					dev_info(dev, "CCIC%d: dma err(0x%08x)\n", ccic_dev->index, tmp);
++					tmp &= ~(IRQ_DMA_OVERFLOW | IRQ_DMA_NOT_DONE);
++				}
++			}
++			if (tmp & IRQ_DMA_EOF) {
++				if (!(pos->flags & AC_BUF_FLAG_SOF_TOUCH)) {
++					dev_info(dev, "CCIC%d: dma done without sof, drop it\n", ccic_dev->index);
++					tmp &= ~IRQ_DMA_EOF;
++				} else if (!(pos->flags & AC_BUF_FLAG_DONE_TOUCH)) {
++					pos->flags |= AC_BUF_FLAG_DONE_TOUCH;
++					pos->vb2_v4l2_buf.sequence = ac_vnode->frame_id - 1;
++					pos->vb2_v4l2_buf.vb2_buf.timestamp = ktime_get_ns();
++					tmp &= ~IRQ_DMA_EOF;
++					//dev_info(dev, "CCIC%d: dma done\n", ccic_dev->index);
++				}
++			}
++			if (tmp & IRQ_DMA_SOF) {
++				if (pos->flags & AC_BUF_FLAG_SOF_TOUCH) {
++					if (!(pos->flags & (AC_BUF_FLAG_DONE_TOUCH | AC_BUF_FLAG_HW_ERR | AC_BUF_FLAG_SW_ERR))) {
++						dev_warn(dev, "CCIC%d: next sof arrived without dma done or err\n", ccic_dev->index);
++						pos->flags |= AC_BUF_FLAG_SW_ERR;
++					}
++				} else {
++					pos->flags |= (AC_BUF_FLAG_SOF_TOUCH | AC_BUF_FLAG_TIMESTAMPED);
++					tmp &= ~IRQ_DMA_SOF;
++				}
++			}
++		}
++		spin_unlock(&(ac_vnode->slock));
++		ret = ccic_get_dma_work(dma_ctx, &ccic_dma_work);
++		if (ret) {
++			dev_warn(dev, "CCIC%d: dma work idle list was null\n", ccic_dev->index);
++		} else {
++			ccic_dma_work->irq_status = irqs;
++			tasklet_schedule(&(ccic_dma_work->dma_tasklet));
++		}
++	}
++	spin_lock(&ac_vnode->waitq_head.lock);
++	ac_vnode->in_irq = 0;
++	wake_up_locked(&ac_vnode->waitq_head);
++	spin_unlock(&ac_vnode->waitq_head.lock);
++	return IRQ_HANDLED;
++}
++
++static int x1_ccic_probe(struct platform_device *pdev)
++{
++	struct device_node *np = pdev->dev.of_node;
++	struct ccic_dev *ccic_dev;
++	struct ccic_ctrl *ccic_ctrl;
++	struct ccic_dma *ccic_dma;
++	struct device *dev = &pdev->dev;
++	char buf[32];
++	int ret;
++
++	ret = of_property_read_u32(np, "cell-index", &pdev->id);
++	if (ret < 0) {
++		dev_err(&pdev->dev, "failed to get alias id, errno %d\n", ret);
++		return ret;
++	}
++
++	ccic_dev = devm_kzalloc(&pdev->dev, sizeof(*ccic_dev), GFP_KERNEL);
++	if (!ccic_dev) {
++		dev_err(&pdev->dev, "camera: Could not allocate ccic dev\n");
++		return -ENOMEM;
++	}
++
++	ccic_ctrl = devm_kzalloc(&pdev->dev, sizeof(*ccic_ctrl), GFP_KERNEL);
++	if (!ccic_ctrl) {
++		dev_err(&pdev->dev, "camera: Could not allocate ctrl dev\n");
++		return -ENOMEM;
++	}
++
++	ccic_dma = devm_kzalloc(&pdev->dev, sizeof(*ccic_dma), GFP_KERNEL);
++	if (!ccic_dma) {
++		dev_err(&pdev->dev, "camera: Could not allocate dma dev\n");
++		return -ENOMEM;
++	}
++
++	/* get mem */
++	ccic_dev->mem = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ccic-regs");
++	if (!ccic_dev->mem) {
++		dev_err(&pdev->dev, "no mem resource");
++		return -ENODEV;
++	}
++	ccic_dev->base = devm_ioremap(&pdev->dev, ccic_dev->mem->start,
++				      resource_size(ccic_dev->mem));
++	if (IS_ERR(ccic_dev->base)) {
++		dev_err(&pdev->dev, "fail to remap iomem\n");
++		return PTR_ERR(ccic_dev->base);
++	}
++
++	/* get irqs */
++	ccic_dev->irq = platform_get_irq_byname(pdev, "ipe-irq");
++	if (ccic_dev->irq < 0) {
++		dev_err(&pdev->dev, "no irq resource");
++		return -ENODEV;
++	}
++
++	ret = devm_request_irq(&pdev->dev, ccic_dev->irq, x1_ccic_isr,
++			       IRQF_SHARED, X1_CCIC_DRV_NAME, ccic_dev);
++	if (ret) {
++		dev_err(&pdev->dev, "fail to request irq\n");
++		return ret;
++	}
++
++	/* ccic device and ctrl init */
++	ccic_ctrl->ccic_dev = ccic_dev;
++	ccic_ctrl->index = pdev->id;
++	ccic_ctrl->ops = &ccic_ctrl_ops;
++	atomic_set(&ccic_ctrl->usr_cnt, 0);
++
++	ccic_dma->ccic_dev = ccic_dev;
++	ccic_dma->ops = &ccic_dma_ops;
++
++	ccic_dev->csiphy = csiphy_lookup_by_phandle(&pdev->dev, "spacemit,csiphy");
++	if (!ccic_dev->csiphy) {
++		dev_err(&pdev->dev, "fail to acquire csiphy\n");
++		return -EPROBE_DEFER;
++	}
++
++	ccic_dev->index = pdev->id;
++	ccic_dev->pdev = pdev;
++	ccic_dev->dev = &pdev->dev;
++	ccic_dev->ctrl = ccic_ctrl;
++	ccic_dev->dma = ccic_dma;
++	ccic_dev->interrupt_mask_value = CSI2PHYERRS | FRAMEIRQS;
++	dev_set_drvdata(dev, ccic_dev);
++
++	/* enable runtime pm */
++	pm_runtime_enable(&pdev->dev);
++
++	ccic_init_clk(ccic_dev);
++
++	ccic_device_register(ccic_dev);
++
++	dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(33));
++	ret = v4l2_device_register(&pdev->dev, &ccic_dev->v4l2_dev);
++	if (ret) {
++		dev_err(&pdev->dev, "failed to register v4l2 dev\n");
++		return ret;
++	}
++	snprintf(buf, 32, "CCIC%d", ccic_ctrl->index);
++	ccic_dev->vnode = spm_cvdev_create_vnode(buf, ccic_dev->index,
++											&ccic_dev->v4l2_dev,
++											&pdev->dev,
++											ccic_dev,
++											ccic_dma_tasklet_handler,
++											0);
++	if (NULL == ccic_dev->vnode) {
++		dev_err(&pdev->dev, "failed to create ccic vnode\n");
++		return -EPROBE_DEFER;
++	}
++	pr_info("%s probed in %s", dev_name(&pdev->dev), __func__);
++
++	return ret;
++}
++
++static void x1_ccic_remove(struct platform_device *pdev)
++{
++	struct ccic_dev *ccic_dev;
++	__maybe_unused struct ccic_dma *dma;
++
++	ccic_dev = dev_get_drvdata(&pdev->dev);
++	dma = ccic_dev->dma;
++
++	spm_cvdev_destroy_vnode((struct spm_ccic_vnode*)ccic_dev->vnode);
++	v4l2_device_unregister(&ccic_dev->v4l2_dev);
++	ccic_device_unregister(ccic_dev);
++
++	/* disable runtime pm */
++	pm_runtime_disable(&pdev->dev);
++
++}
++
++static const struct of_device_id x1_ccic_dt_match[] = {
++	{.compatible = "spacemit,k1-ccic",.data = NULL },
++	{ },
++};
++
++MODULE_DEVICE_TABLE(of, x1_ccic_dt_match);
++
++static struct platform_driver x1_ccic_driver = {
++	.driver = {
++		.name = X1_CCIC_DRV_NAME,
++		.of_match_table = of_match_ptr(x1_ccic_dt_match),
++	},
++	.probe = x1_ccic_probe,
++	.remove = x1_ccic_remove,
++};
++
++static int __init x1_ccic_driver_init(void)
++{
++	int ret;
++
++	ret = ccic_csiphy_register();
++	if (ret < 0)
++		return ret;
++
++	ret = platform_driver_register(&x1_ccic_driver);
++	if (ret < 0)
++		ccic_csiphy_unregister();
++
++	return ret;
++}
++
++static void __exit x1_ccic_driver_exit(void)
++{
++	platform_driver_unregister(&x1_ccic_driver);
++	ccic_csiphy_unregister();
++}
++
++module_init(x1_ccic_driver_init);
++module_exit(x1_ccic_driver_exit);
++/* module_platform_driver(x1_ccic_driver); */
++
++MODULE_DESCRIPTION("SpacemiT K1 CSI-2 receiver/combiner");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/spacemit/camera/csi/ccic_drv.h b/drivers/media/platform/spacemit/camera/csi/ccic_drv.h
+new file mode 100644
+index 000000000..e51c53eaf
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/csi/ccic_drv.h
+@@ -0,0 +1,225 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * x1_ipe.h - Driver for ccic
++ *
++ * Copyright (C) 2023 KY Micro Limited
++ */
++
++#ifndef __X1_IPE_H
++#define __X1_IPE_H
++#include "linux/types.h"
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/of_device.h>
++#include <linux/interrupt.h>
++#include <media/v4l2-device.h>
++#include <media/videobuf2-v4l2.h>
++#include <linux/reset.h>
++
++#define	SC2_MODE_CCIC	1
++#define	SC2_MODE_ISP	2
++
++#define MHZ		1000000
++/*
++ * the min/max is for calcuting DPHY, the unit is ns.
++ */
++#define D_TERMEN_MAX	(35)
++#define HS_PREP_MIN		(40)
++#define HS_PREP_MAX		(85)
++#define HS_PREP_ZERO_MIN	(145)
++#define NS_TO_PS(nsec)	((nsec) * 1000)
++
++/* MIPI related */
++/* Sensor MIPI behavior descriptor, sensor driver should pass it to controller
++ * driver, and let controller driver decide how to config its PHY registers */
++struct csi_dphy_desc {
++	u32 clk_mul;
++	u32 clk_div;		/* clock_lane_freq = input_clock * clk_mul / clk_div */
++	u32 clk_freq;
++	u32 cl_prepare;		/* cl_* describes clock lane timing in the unit of ns */
++	u32 cl_zero;
++	u32 hs_prepare;		/* hs_* describes data LP to HS transition timing */
++	u32 hs_zero;		/* in the unit of clock lane period(DDR period) */
++	u32 nr_lane;		/* When set to 0, S/W will try to figure out a value */
++};
++
++struct mipi_csi2 {
++	int dphy_type;		/* 0: DPHY on chip, 1: DPTC off chip */
++	u32 dphy[5];		/* DPHY:  CSI2_DPHY1, CSI2_DPHY2, CSI2_DPHY3, CSI2_DPHY5, CSI2_DPHY6 */
++	int calc_dphy;
++	struct csi_dphy_desc dphy_desc;
++	int enable_dpcm;
++};
++
++#define HS_SETTLE_POS_MAX (100)
++struct csi_dphy_calc {
++	char name[16];
++	int hs_termen_pos;
++	int hs_settle_pos;	/* 0~100 */
++};
++
++struct csi_dphy_reg {
++	u16 cl_termen;
++	u16 cl_settle;
++	u16 cl_miss;
++	u16 hs_termen;
++	u16 hs_settle;
++	u16 hs_rx_to;
++	u16 lane;		/* When set to 0, S/W will try to figure out a value */
++	u16 vc;			/* Virtual channel */
++	u16 dt1;		/* Data type 1: For video or main data type */
++	u16 dt2;		/* Data type 2: For thumbnail or auxiliry data type */
++};
++
++struct ccic_ctrl {
++	int index;
++	atomic_t usr_cnt;
++	struct mipi_csi2 csi;
++	struct ccic_dev *ccic_dev;
++	struct ccic_ctrl_ops *ops;
++	irqreturn_t(*handler) (struct ccic_ctrl *, u32);
++};
++
++enum ccic_idi {
++	CCIC_CSI2IDI0 = 0,
++	CCIC_CSI2IDI1,
++};
++
++enum ccic_idi_sel {
++	CCIC_IDI_SEL_NONE = 0,
++	CCIC_IDI_SEL_DPCM,
++	CCIC_IDI_SEL_REPACK,
++	CCIC_IDI_SEL_PARALLEL,
++	CCIC_IDI_SEL_AHB,
++	CCIC_IDI_RELEASE_RESET,
++};
++
++enum ccic_idi_mux {
++	CCIC_IDI_MUX_LOCAL_MAIN = 0,
++	CCIC_IDI_MUX_IPE2_VCDT,
++	CCIC_IDI_MUX_IPE2_MAIN,
++	CCIC_IDI_MUX_REMOTE_VCDT,
++};
++
++enum ccic_csi2vc_mode {
++	CCIC_CSI2VC_NM = 0,
++	CCIC_CSI2VC_VC,
++	CCIC_CSI2VC_DT,
++	CCIC_CSI2VC_VCDT,
++};
++
++enum ccic_csi2vc_chnl {
++	CCIC_CSI2VC_MAIN = 0,
++	CCIC_CSI2VC_SUB,
++};
++
++struct ccic_ctrl_ops {
++	void (*irq_mask)(struct ccic_ctrl *ctrl, int on);
++	int (*clk_enable)(struct ccic_ctrl *ctrl, int en);
++	int (*config_csi2_mbus)(struct ccic_ctrl *ctrl, int md, u8 vc0, u8 vc1, u8 dt0, u8 dt1, int lanes);
++	int (*config_csi2idi_mux)(struct ccic_ctrl *ctrl, int chnl, int idi, int en);
++	int (*reset_csi2idi)(struct ccic_ctrl *ctrl, int idi, int rst);
++};
++
++struct ccic_dma {
++	int index;
++	struct ccic_dev *ccic_dev;
++	struct mutex ops_mutex;
++	spinlock_t dev_lock;
++
++	struct ccic_dma_ops *ops;
++};
++
++enum ccic_dma_sel {
++	CCIC_DMA_SEL_LOCAL_MAIN = 0,
++	CCIC_DMA_SEL_LOCAL_VCDT,
++	CCIC_DMA_SEL_REMOTE_MAIN,
++	CCIC_DMA_SEL_REMOTE_VCDT,
++};
++
++struct ccic_dma_ops {
++    int (*set_fmt)(struct ccic_dma *dma_dev,
++				unsigned int width,
++				unsigned int height,
++				unsigned int pix_fmt);
++    int (*shadow_ready)(struct ccic_dma *dma_dev);
++    int (*set_addr)(struct ccic_dma *dma_dev, unsigned long addr_y, unsigned long addr_u, unsigned long addr_v);
++    int (*ccic_enable)(struct ccic_dma *dma_dev, int enable);
++    int (*clk_enable)(struct ccic_dma *dma_dev, int enable);
++	int (*src_sel)(struct ccic_dma *dma_dev, int src, unsigned int main_ccic_id);
++	void (*dump_regs)(struct ccic_dma *dma_dev);
++};
++
++struct ccic_dev {
++	int index;
++	struct device *dev;
++	struct platform_device *pdev;
++	struct list_head list;
++	int irq;
++	struct resource *mem;
++	void __iomem *base;
++	struct clk *csi_clk;
++	struct clk *clk4x;
++	//struct clk *ahb_clk;
++	struct clk *axi_clk;
++	struct clk *dpu_clk;
++	struct reset_control *ahb_reset;
++	struct reset_control *csi_reset;
++	struct reset_control *ccic_4x_reset;
++	struct reset_control *isp_ci_reset;
++	struct reset_control *mclk_reset;
++
++	int dma_burst;
++	spinlock_t ccic_lock;	/* protect the struct members and HW */
++	u32 interrupt_mask_value;
++
++	/* object for ccic csi part */
++	struct ccic_ctrl *ctrl;
++	/* object for ccic dma part */
++	struct ccic_dma *dma;
++	/* object for csiphy part */
++	struct csiphy_device *csiphy;
++	struct v4l2_device	v4l2_dev;
++	void *vnode;
++};
++
++/*
++ * Device register I/O
++ */
++static inline u32 ccic_reg_read(struct ccic_dev *ccic_dev, unsigned int reg)
++{
++	return ioread32(ccic_dev->base + reg);
++}
++
++static inline void ccic_reg_write(struct ccic_dev *ccic_dev, unsigned int reg, u32 val)
++{
++	iowrite32(val, ccic_dev->base + reg);
++}
++
++static inline void ccic_reg_write_mask(struct ccic_dev *ccic_dev,
++				       unsigned int reg, u32 val, u32 mask)
++{
++	u32 v = ccic_reg_read(ccic_dev, reg);
++
++	v = (v & ~mask) | (val & mask);
++	ccic_reg_write(ccic_dev, reg, v);
++}
++
++static inline void ccic_reg_set_bit(struct ccic_dev *ccic_dev,
++				    unsigned int reg, u32 val)
++{
++	ccic_reg_write_mask(ccic_dev, reg, val, val);
++}
++
++static inline void ccic_reg_clear_bit(struct ccic_dev *ccic_dev,
++				      unsigned int reg, u32 val)
++{
++	ccic_reg_write_mask(ccic_dev, reg, 0, val);
++}
++
++int ccic_ctrl_get(struct ccic_ctrl **ctrl_host, int id,
++		  irqreturn_t(*handler) (struct ccic_ctrl *, u32));
++int ccic_dma_get(struct ccic_dma **ccic_dma, int id);
++int ccic_dphy_hssettle_set(unsigned int ccic_id, unsigned int dphy_freg);
++#endif
+diff --git a/drivers/media/platform/spacemit/camera/csi/ccic_hwreg.c b/drivers/media/platform/spacemit/camera/csi/ccic_hwreg.c
+new file mode 100644
+index 000000000..2b5b9889c
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/csi/ccic_hwreg.c
+@@ -0,0 +1,377 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * KY ccic driver
++ *
++ * Copyright(C) 2023 KY Micro Limited.
++ */
++
++#include <media/v4l2-dev.h>
++#include "ccic_drv.h"
++#include "ccic_hwreg.h"
++
++int ccic_csi2_config_dphy(struct ccic_dev *ccic_dev, int lanes, int enable)
++{
++	unsigned int dphy2_val = 0xa2848888;
++	unsigned int dphy3_val = 0x00001500;
++	/* unsigned int dphy4_val = 0x00000000; */
++	unsigned int dphy5_val = 0x000000ff;	/* 4lanes */
++	unsigned int dphy6_val = 0x1001;
++
++	if (!enable) {
++		ccic_reg_write(ccic_dev, REG_CSI2_DPHY5, 0x00);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_DPHY1, CSI2_DHPY1_ANA_PU);	/* analog power off */
++		return 0;
++	}
++
++	if (lanes < 1 || lanes > 4)
++		return -EINVAL;
++
++	dphy5_val = CSI2_DPHY5_LANE_ENA(lanes);
++	dphy5_val = dphy5_val | (dphy5_val << CSI2_DPHY5_LANE_RESC_ENA_SHIFT);
++
++	ccic_reg_write(ccic_dev, REG_CSI2_DPHY2, dphy2_val);
++	ccic_reg_write(ccic_dev, REG_CSI2_DPHY3, dphy3_val);
++	/* ccic_reg_write(ccic_dev, REG_CSI2_DPHY4, dphy4_val); */
++	ccic_reg_write(ccic_dev, REG_CSI2_DPHY5, dphy5_val);
++	ccic_reg_write(ccic_dev, REG_CSI2_DPHY6, dphy6_val);
++
++	/* analog power on */
++	ccic_reg_set_bit(ccic_dev, REG_CSI2_DPHY1, CSI2_DHPY1_ANA_PU);
++
++	return 0;
++}
++
++int ccic_csi2_lanes_enable(struct ccic_dev *ccic_dev, int lanes)
++{
++	unsigned int ctrl0_val = 0;
++
++	if (lanes < 0 || lanes > 4)
++		return -EINVAL;
++
++	if (!lanes) {		/* Disable MIPI CSI2 Interface */
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_ENABLE);	//csi off
++		return 0;
++	}
++
++	ctrl0_val = ccic_reg_read(ccic_dev, REG_CSI2_CTRL0);
++	ctrl0_val &= ~(CSI2_C0_LANE_NUM_MASK);
++	ctrl0_val |= CSI2_C0_LANE_NUM(lanes);
++	ctrl0_val |= CSI2_C0_ENABLE;
++	ctrl0_val &= ~(CSI2_C0_VLEN_MASK);
++	ctrl0_val |= CSI2_C0_VLEN;
++
++	ccic_reg_write(ccic_dev, REG_CSI2_CTRL0, ctrl0_val);
++
++	return 0;
++}
++#if 0
++int ccic_csi2_vc_ctrl(struct ccic_dev *ccic_dev, int md, u8 vc0, u8 vc1)
++{
++	int ret = 0;
++
++	switch (md) {
++	case CCIC_CSI2VC_NM:	/* Normal mode */
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL,
++				    CSI2_VCCTRL_MD_NORMAL, CSI2_VCCTRL_MD_MASK);
++		break;
++	case CCIC_CSI2VC_VC:	/* Virtual Channel mode */
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL,
++				    CSI2_VCCTRL_MD_VC, CSI2_VCCTRL_MD_MASK);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL, vc0 << 14,
++				    CSI2_VCCTRL_VC0_MASK);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL, vc1 << 22,
++				    CSI2_VCCTRL_VC1_MASK);
++		break;
++	case CCIC_CSI2VC_DT:	/* TODO: Data-Type Interleaving */
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_VCCTRL,
++				    CSI2_VCCTRL_MD_DT, CSI2_VCCTRL_MD_MASK);
++		pr_err("csi2 vc mode %d todo\n", md);
++		break;
++	default:
++		pr_err("%s: invalid csi2 vc mode %d\n", __func__, md);
++		ret = -EINVAL;
++	}
++
++	return ret;
++}
++#endif
++int ccic_dma_src_sel(struct ccic_dev *ccic_dev, int sel, unsigned int main_ccic_id)
++{
++	switch (sel) {
++	case CCIC_DMA_SEL_LOCAL_MAIN:
++	case CCIC_DMA_SEL_LOCAL_VCDT:
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL0,
++				   CSI2_C0_EXT_TIM_ENA);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_VCDT_SEL);
++		/* FIXME: no need */
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_ENABLE);
++		break;
++	case CCIC_DMA_SEL_REMOTE_VCDT:
++		if (ccic_dev->index == 0) {
++			if (main_ccic_id == 2) {
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_EXT_TIM_ENA);
++				ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_VCDT_SEL);
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_ENABLE);
++			} else {
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_EXT_TIM_ENA);
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_VCDT_SEL);
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_ENABLE);
++			}
++		} else if (ccic_dev->index == 1) {
++			if (main_ccic_id == 2) {
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_EXT_TIM_ENA);
++				ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_VCDT_SEL);
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_ENABLE);
++			} else {
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_EXT_TIM_ENA);
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_VCDT_SEL);
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_ENABLE);
++			}
++		} else {
++			if (main_ccic_id == 0) {
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_EXT_TIM_ENA);
++				ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_VCDT_SEL);
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_ENABLE);
++			} else {
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_EXT_TIM_ENA);
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_VCDT_SEL);
++				/* When EXT_TIM_ENA is enabled, this field must be enabled too. */
++				ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL0, CSI2_C0_ENABLE);
++			}
++		}
++		break;
++	case CCIC_DMA_SEL_REMOTE_MAIN:
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++int ccic_dma_set_out_format(struct ccic_dev *ccic_dev, u32 pixfmt, u32 width,
++			    u32 height)
++{
++	u16 pitch_y, pitch_uv, imgsz_h, imgsz_w;
++	u32 data_fmt;
++
++	switch (pixfmt) {
++	case V4L2_PIX_FMT_SBGGR8:
++	case V4L2_PIX_FMT_SGBRG8:
++	case V4L2_PIX_FMT_SGRBG8:
++	case V4L2_PIX_FMT_SRGGB8:
++		pitch_y = width;
++		pitch_uv = 0;
++		imgsz_w = pitch_y;
++		imgsz_h = height;
++		data_fmt = C0_DF_BAYER;
++		break;
++	case V4L2_PIX_FMT_SBGGR10P:
++	case V4L2_PIX_FMT_SGBRG10P:
++	case V4L2_PIX_FMT_SGRBG10P:
++	case V4L2_PIX_FMT_SRGGB10P:
++		pitch_y = width * 5 / 4;
++		pitch_uv = 0;
++		imgsz_w = pitch_y;
++		imgsz_h = height;
++		data_fmt = C0_DF_BAYER;
++		break;
++	case V4L2_PIX_FMT_SBGGR12P:
++	case V4L2_PIX_FMT_SGBRG12P:
++	case V4L2_PIX_FMT_SGRBG12P:
++	case V4L2_PIX_FMT_SRGGB12P:
++		pitch_y = width * 3 / 2;
++		pitch_uv = 0;
++		imgsz_w = pitch_y;
++		imgsz_h = height;
++		data_fmt = C0_DF_BAYER;
++		break;
++	default:
++		pr_err("%s failed: invalid pixfmt %d\n", __func__, pixfmt);
++		return -1;
++	}
++
++	ccic_reg_write(ccic_dev, REG_IMGPITCH, pitch_uv << 16 | pitch_y);
++	ccic_reg_write(ccic_dev, REG_IMGSIZE, imgsz_h << 16 | imgsz_w);
++	ccic_reg_write(ccic_dev, REG_IMGOFFSET, 0x0);
++
++	ccic_reg_write_mask(ccic_dev, REG_CTRL0, data_fmt, C0_DF_MASK);
++	/* Make sure it knows we want to use hsync/vsync. */
++	ccic_reg_write_mask(ccic_dev, REG_CTRL0, C0_SIF_HVSYNC, C0_SIFM_MASK);
++	/* Need set following bit for auto-recovery */
++	ccic_reg_set_bit(ccic_dev, REG_CTRL0, C0_EOFFLUSH);
++
++	return 0;
++}
++
++int ccic_dma_set_burst(struct ccic_dev *ccic_dev)
++{
++	u32 dma_burst;
++
++	/* setup the DMA burst */
++	switch (ccic_dev->dma_burst) {
++	case 128:
++		dma_burst = C1_DMAB128;
++		break;
++	case 256:
++		dma_burst = C1_DMAB256;
++		break;
++	default:
++		dma_burst = C1_DMAB64;
++		break;
++	}
++	ccic_reg_write_mask(ccic_dev, REG_CTRL1, dma_burst, C1_DMAB_MASK);
++	ccic_reg_set_bit(ccic_dev, REG_CTRL1, C1_DMAB_LENSEL);
++
++	/* ccic_reg_set_bit(ccic_dev, REG_CTRL2, C2_LGCY_LNNUM); */
++	/* ccic_reg_set_bit(ccic_dev, REG_CTRL2, C2_LGCY_HBLANK); */
++	return 0;
++}
++
++__maybe_unused static void ccic_dma_enable(struct ccic_dev *ccic_dev, int en)
++{
++	if (en) {
++		ccic_reg_set_bit(ccic_dev, REG_IRQMASK, FRAMEIRQS);
++		/* 0x3c: enable ccic dma */
++		ccic_reg_set_bit(ccic_dev, REG_CTRL0, BIT(0));
++	} else {
++		ccic_reg_clear_bit(ccic_dev, REG_IRQMASK, FRAMEIRQS);
++		/* 0x3c: disable ccic dma */
++		ccic_reg_clear_bit(ccic_dev, REG_CTRL0, BIT(0));
++	}
++}
++
++int ccic_csi2idi_src_sel(struct ccic_dev *ccic_dev, int sel)
++{
++	switch (sel) {
++	case CCIC_IDI_SEL_NONE:
++		/* ccic_reg_clear_bit(ccic_dev, REG_IDI_CTRL, IDI_RELEASE_RESET); */
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_REPACK_RST);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_REPACK_ENA);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_DPCM_ENA);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_VCCTRL, CSI2_VCCTRL_MD_VC);
++		ccic_reg_write_mask(ccic_dev, REG_CSI2_CTRL2,
++				    CSI2_C2_MUX_SEL_LOCAL_MAIN, CSI2_C2_MUX_SEL_MASK);
++		break;
++	case CCIC_IDI_SEL_REPACK:
++		ccic_reg_write_mask(ccic_dev, REG_IDI_CTRL, IDI_SEL_DPCM_REPACK, IDI_SEL_MASK);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_IDI_MUX_SEL_DPCM);
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_REPACK_RST);
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_REPACK_ENA);
++		break;
++	case CCIC_IDI_SEL_DPCM:
++		ccic_reg_write_mask(ccic_dev, REG_IDI_CTRL, IDI_SEL_DPCM_REPACK, IDI_SEL_MASK);
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_IDI_MUX_SEL_DPCM);
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_DPCM_ENA);
++		break;
++	case CCIC_IDI_SEL_PARALLEL:
++		ccic_reg_write_mask(ccic_dev, REG_IDI_CTRL, IDI_SEL_PARALLEL, IDI_SEL_MASK);
++		break;
++	default:
++		pr_err("%s: IDI source is error %d\n", __func__, sel);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++void ccic_csi2idi_reset(struct ccic_dev *ccic_dev, int reset)
++{
++	if (reset) {
++		ccic_reg_clear_bit(ccic_dev, REG_IDI_CTRL, IDI_RELEASE_RESET);
++		/* assert reset to Repack module */
++		ccic_reg_set_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_REPACK_RST);
++	} else {
++		ccic_reg_set_bit(ccic_dev, REG_IDI_CTRL, IDI_RELEASE_RESET);
++		/* Deassert reset to Repack module */
++		ccic_reg_clear_bit(ccic_dev, REG_CSI2_CTRL2, CSI2_C2_REPACK_RST);
++	}
++}
++
++/* dump register in order to debug */
++void ccic_hw_dump_regs(struct ccic_dev *ccic_dev)
++{
++	unsigned int ret;
++
++	pr_info("CCIC%d regs dump:\n", ccic_dev->index);
++	/*
++	 * CCIC IRQ REG
++	 */
++	ret = ccic_reg_read(ccic_dev, REG_IRQSTAT);
++	pr_info("CCIC: REG_IRQSTAT[0x%02x] is 0x%08x\n", REG_IRQSTAT, ret);
++	ret = ccic_reg_read(ccic_dev, REG_IRQSTATRAW);
++	pr_info("CCIC: REG_IRQSTATRAW[0x%02x] is 0x%08x\n", REG_IRQSTATRAW, ret);
++	ret = ccic_reg_read(ccic_dev, REG_IRQMASK);
++	pr_info("CCIC: REG_IRQMASK[0x%02x] is 0x%08x\n\n", REG_IRQMASK, ret);
++
++	/*
++	 * CCIC IMG REG
++	 */
++	ret = ccic_reg_read(ccic_dev, REG_IMGPITCH);
++	pr_info("CCIC: REG_IMGPITCH[0x%02x] is 0x%08x\n", REG_IMGPITCH, ret);
++	ret = ccic_reg_read(ccic_dev, REG_IMGSIZE);
++	pr_info("CCIC: REG_IMGSIZE[0x%02x] is 0x%08x\n", REG_IMGSIZE, ret);
++	ret = ccic_reg_read(ccic_dev, REG_IMGOFFSET);
++	pr_info("CCIC: REG_IMGOFFSET[0x%02x] is 0x%08x\n\n", REG_IMGOFFSET, ret);
++
++	/*
++	 * CCIC CTRL REG
++	 */
++	ret = ccic_reg_read(ccic_dev, REG_CTRL0);
++	pr_info("CCIC: REG_CTRL0[0x%02x] is 0x%08x\n", REG_CTRL0, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CTRL1);
++	pr_info("CCIC: REG_CTRL1[0x%02x] is 0x%08x\n", REG_CTRL1, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CTRL2);
++	pr_info("CCIC: REG_CTRL2[0x%02x] is 0x%08x\n", REG_CTRL2, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CTRL3);
++	pr_info("CCIC: REG_CTRL3[0x%02x] is 0x%08x\n", REG_CTRL3, ret);
++	ret = ccic_reg_read(ccic_dev, REG_IDI_CTRL);
++	pr_info("CCIC: REG_IDI_CTRL[0x%02x] is 0x%08x\n\n", REG_IDI_CTRL, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CSI2_VCCTRL);
++	pr_info("CCIC: REG_CSI2_VCCTRL[0x%02x] is 0x%08x\n\n", REG_CSI2_VCCTRL, ret);
++	ret = ccic_reg_read(ccic_dev, REG_LNNUM);
++	pr_info("CCIC: REG_LNNUM[0x%02x] is 0x%08x\n", REG_LNNUM, ret);
++	ret = ccic_reg_read(ccic_dev, REG_FRAME_CNT);
++	pr_info("CCIC: REG_FRAME_CNT[0x%02x] is 0x%08x\n", REG_FRAME_CNT, ret);
++
++	/*
++	 * CCIC CSI2 REG
++	 */
++	ret = ccic_reg_read(ccic_dev, REG_CSI2_DPHY1);
++	pr_info("CCIC: REG_CSI2_DPHY1[0x%02x] is 0x%08x\n", REG_CSI2_DPHY1, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CSI2_DPHY2);
++	pr_info("CCIC: REG_CSI2_DPHY2[0x%02x] is 0x%08x\n", REG_CSI2_DPHY2, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CSI2_DPHY3);
++	pr_info("CCIC: REG_CSI2_DPHY3[0x%02x] is 0x%08x\n", REG_CSI2_DPHY3, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CSI2_DPHY4);
++	pr_info("CCIC: REG_CSI2_DPHY4[0x%02x] is 0x%08x\n", REG_CSI2_DPHY4, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CSI2_DPHY5);
++	pr_info("CCIC: REG_CSI2_DPHY5[0x%02x] is 0x%08x\n", REG_CSI2_DPHY5, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CSI2_DPHY6);
++	pr_info("CCIC: REG_CSI2_DPHY6[0x%02x] is 0x%08x\n", REG_CSI2_DPHY6, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CSI2_CTRL0);
++	pr_info("CCIC: REG_CSI2_CTRL0[0x%02x] is 0x%08x\n\n", REG_CSI2_CTRL0, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CSI2_CTRL2);
++	pr_info("CCIC: REG_CSI2_CTRL2[0x%02x] is 0x%08x\n\n", REG_CSI2_CTRL2, ret);
++	ret = ccic_reg_read(ccic_dev, REG_CSI2_CTRL3);
++	pr_info("CCIC: REG_CSI2_CTRL3[0x%02x] is 0x%08x\n\n", REG_CSI2_CTRL3, ret);
++
++	/*
++	 * CCIC YUV REG
++	 */
++	ret = ccic_reg_read(ccic_dev, REG_Y0BAR);
++	pr_info("CCIC: REG_Y0BAR[0x%02x] 0x%08x\n", REG_Y0BAR, ret);
++	ret = ccic_reg_read(ccic_dev, REG_U0BAR);
++	pr_info("CCIC: REG_U0BAR[0x%02x] 0x%08x\n", REG_U0BAR, ret);
++	ret = ccic_reg_read(ccic_dev, REG_V0BAR);
++	pr_info("CCIC: REG_V0BAR[0x%02x] 0x%08x\n\n", REG_V0BAR, ret);
++
++#if 0
++	/*
++	 * CCIC APMU REG
++	 */
++	ret = __raw_readl(get_apmu_base_va() + REG_CLK_CCIC_RES);
++	pr_info("CCIC: APMU_CCIC_RES[0x%02x] is 0x%08x\n", REG_CLK_CCIC_RES, ret);
++	ret = __raw_readl(get_apmu_base_va() + REG_CLK_CCIC2_RES);
++	pr_info("CCIC: APMU_CCIC2_RES[0x%02x] is 0x%08x\n", REG_CLK_CCIC2_RES, ret);
++#endif
++}
+diff --git a/drivers/media/platform/spacemit/camera/csi/ccic_hwreg.h b/drivers/media/platform/spacemit/camera/csi/ccic_hwreg.h
+new file mode 100644
+index 000000000..783dd4eec
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/csi/ccic_hwreg.h
+@@ -0,0 +1,250 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * ccic_hwreg.h - hw register for ccic
++ *
++ * Copyright (C) 2023 KY Micro Limited
++ */
++
++#ifndef __CCIC_HWREG_H__
++#define __CCIC_HWREG_H__
++
++#ifndef BIT
++#define BIT(nr)			(1 << (nr))
++#endif
++#define REG_Y0BAR	0x00
++#define REG_U0BAR	0x0c
++#define REG_V0BAR	0x18
++
++#define	REG_IMGPITCH	0x24	/* Image pitch register */
++#define	IMGP_YP_SHFT	0	/* Y pitch params */
++#define	IMGP_YP_MASK	0x00003fff	/* Y pitch field */
++#define	IMGP_UVP_SHFT	16	/* UV pitch (planar) */
++#define	IMGP_UVP_MASK	0x3fff0000
++
++#define	REG_IRQSTATRAW	0x28	/* RAW IRQ Status */
++#define	REG_IRQMASK		0x2c	/* IRQ mask - same bits as IRQSTAT */
++#define	REG_IRQSTAT		0x30	/* IRQ status / clear */
++#define	IRQ_DMA_EOF					(BIT(0))	/* DMA EOF IRQ */
++#define	IRQ_DMA_SOF					(BIT(1))	/* DMA SOF IRQ */
++#define	IRQ_CSI_EOF					(BIT(2))	/* CSI EOF IRQ */
++#define	IRQ_CSI_SOF					(BIT(3))	/* CSI SOF IRQ */
++#define	IRQ_DMA_NOT_DONE			(BIT(4))	/* DMA not done at frame start IRQ */
++#define	IRQ_SHADOW_NOT_RDY			(BIT(5))	/* Shadow bit not ready at frame start IRQ */
++#define	IRQ_DMA_OVERFLOW			(BIT(6))	/* FIFO full IRQ */
++#define	IRQ_DMA_PRO_LINE			(BIT(7))	/* CCIC Programmable Line IRQ */
++#define	IRQ_IDI_PRO_LINE			(BIT(8))	/* IDI Programmable Line IRQ */
++#define	IRQ_CSI2IDI_FLUSH			(BIT(9))	/* CSI2IDI DATA FLUSH IRQ */
++#define	IRQ_CSI2IDI_HBLK2HSYNC		(BIT(10))	/* HBLK_TO_HSYNC IRQ, CSI2IDI module detects Hblank to Hsync gap too small */
++#define	IRQ_DMA_WR_ERR				(BIT(11))	/* AXI Write Error IRQ */
++#define	IRQ_DPHY_RX_CLKULPS_ACTIVE	(BIT(12))	/* DPHY Rx CLKULPS Active IRQ */
++#define	IRQ_DPHY_RX_CLKULPS			(BIT(13))	/* DPHY Rx CLKULPS IRQ */
++#define	IRQ_DPHY_LN_ULPS_ACTIVE		(BIT(14))	/* DPHY Lane ULPS Active IRQ */
++#define	IRQ_DPHY_LN_ERR_CTL			(BIT(15))	/* DPHY Lane Error Control IRQ */
++#define	IRQ_DPHY_LN_TX_SYNC_ERR		(BIT(16))	/* DPHY Lane Start of Transmission Sync Error IRQ */
++#define	IRQ_DPHY_LN_TX_ERR			(BIT(17))	/* DPHY Lane Start of Transmission Error IRQ */
++#define	IRQ_DPHY_LN_RX_ERR			(BIT(18))	/* DPHY receiver Line Error IRQ */
++#define	IRQ_DPCM_REPACK_ERR			(BIT(19))	/* DPCM/Repack IRQ */
++
++#define	IRQ_CSI2PACKET_ERR			(BIT(23))
++#define	IRQ_CSI2CRC_ERR				(BIT(24))
++#define	IRQ_CSI2ECC2BIT_ERR			(BIT(25))
++#define	IRQ_CSI2PATIRY_ERR			(BIT(26))
++#define	IRQ_CSI2ECCCORRECTABLE_ERR	(BIT(27))
++#define	IRQ_CSI2LANEFIFOOVERRUN_ERR	(BIT(28))
++#define	IRQ_CSI2PARSE_ERR			(BIT(29))
++#define	IRQ_CSI2GENSHORTPACKVALID	(BIT(30))
++#define	IRQ_CSI2GENSHORTPACK_ERR	(BIT(31))
++// #define              FRAMEIRQS       (IRQ_CSI_SOF | IRQ_CSI_EOF  | IRQ_DMA_SOF | IRQ_DMA_EOF | IRQ_DMA_OVERFLOW | IRQ_DMA_NOT_DONE | IRQ_SHADOW_NOT_RDY)
++#define	FRAMEIRQS		(IRQ_DMA_SOF | IRQ_DMA_EOF | IRQ_DMA_OVERFLOW | IRQ_DMA_NOT_DONE | IRQ_SHADOW_NOT_RDY)
++#define	CSI2PHYERRS		(0xFF0B0000)
++#define	ALLIRQS			(FRAMEIRQS | CSI2PHYERRS | IRQ_CSI2IDI_HBLK2HSYNC)
++
++#define	REG_IMGSIZE		0x34	/* Image size */
++#define	IMGSZ_V_MASK	0x1fff0000
++#define	IMGSZ_V_SHIFT	16
++#define	IMGSZ_H_MASK	0x00003fff
++#define	IMGSZ_H_SHIFT	0
++
++#define	REG_IMGOFFSET	0x38	/* IMage offset */
++
++#define REG_CTRL0		0x3c	/* Control 0 */
++#define	C0_ENABLE		0x00000001	/* Makes the whole thing go */
++/* Mask for all the format bits */
++#define	C0_DF_MASK		0x08dffffc
++/* RGB ordering */
++#define	C0_RGB4_RGBX	0x00000000
++#define	C0_RGB4_XRGB	0x00000004
++#define	C0_RGB4_BGRX	0x00000008
++#define	C0_RGB4_XBGR	0x0000000c
++#define	C0_RGB5_RGGB	0x00000000
++#define	C0_RGB5_GRBG	0x00000004
++#define	C0_RGB5_GBRG	0x00000008
++#define	C0_RGB5_BGGR	0x0000000c
++/* YUV4222 to 420 Semi-Planar Enable */
++#define	C0_YUV420SP		0x00000010
++/* Spec has two fields for DIN and DOUT, but they must match, so
++   combine them here. */
++#define	C0_DF_YUV		0x00000000	/* Data is YUV */
++#define	C0_DF_RGB		0x000000a0	/* Data is RGB */
++#define	C0_DF_BAYER		0x00000140	/* Data is Bayer */
++/* 8-8-8 must be missing from the below - ask */
++#define	C0_RGBF_565		0x00000000
++#define	C0_RGBF_444		0x00000800
++#define	C0_RGB_BGR		0x00001000	/* Blue comes first */
++#define	C0_YUV_PLANAR	0x00000000	/* YUV 422 planar format */
++#define	C0_YUV_PACKED	0x00008000	/* YUV 422 packed format */
++#define	C0_YUV_420PL	0x0000a000	/* YUV 420 planar format */
++/* Think that 420 packed must be 111 - ask */
++#define	C0_YUVE_YUYV	0x00000000	/* Y1CbY0Cr */
++#define	C0_YUVE_YVYU	0x00010000	/* Y1CrY0Cb */
++#define	C0_YUVE_VYUY	0x00020000	/* CrY1CbY0 */
++#define	C0_YUVE_UYVY	0x00030000	/* CbY1CrY0 */
++#define	C0_YUVE_XYUV	0x00000000	/* 420: .YUV */
++#define	C0_YUVE_XYVU	0x00010000	/* 420: .YVU */
++#define	C0_YUVE_XUVY	0x00020000	/* 420: .UVY */
++#define	C0_YUVE_XVUY	0x00030000	/* 420: .VUY */
++/* Bayer bits 18,19 if needed */
++#define	C0_HPOL_LOW		0x01000000	/* HSYNC polarity active low */
++#define	C0_VPOL_LOW		0x02000000	/* VSYNC polarity active low */
++#define	C0_VCLK_LOW		0x04000000	/* VCLK on falling edge */
++#define	C0_420SP_UVSWAP	0x08000000	/* YUV420SP U/V Swap */
++#define	C0_SIFM_MASK	0xc0000000	/* SIF mode bits */
++#define	C0_SIF_HVSYNC	0x00000000	/* Use H/VSYNC */
++#define	C0_SOF_NOSYNC	0x40000000	/* Use inband active signaling */
++#define	C0_EOF_VSYNC	0x00400000	/* Generate EOF by VSYNC */
++#define	C0_VEDGE_CTRL	0x00800000	/* Detecting falling edge of VSYNC */
++/* bit 21: fifo overrun auto-recovery */
++#define	C0_EOFFLUSH		0x00200000
++/* bit 27 YUV420SP_UV_SWAP */
++#define	C0_YUV420SP_UV_SWAP	0x08000000
++
++#define	REG_CTRL1		0x40	/* Control 1 */
++#define	C1_SENCLKGATE	0x00000001	/* Sensor Clock Gate */
++#define	C1_RESVZ		0x0001fffe
++#define	C1_DMAB_LENSEL	0x00020000	/* set 1, coupled CCICx */
++#define	C1_444ALPHA		0x00f00000	/* Alpha field in RGB444 */
++#define	C1_ALPHA_SHFT	20
++#define	C1_AWCACHE		0x00100000	/* set 1. coupled CCICx */
++#define	C1_DMAB64		0x00000000	/* 64-byte DMA burst */
++#define	C1_DMAB128		0x02000000	/* 128-byte DMA burst */
++#define	C1_DMAB256		0x04000000	/* 256-byte DMA burst */
++#define	C1_DMAB_MASK	0x06000000
++#define	C1_SHADOW_RDY	0x08000000	/* set it 1 when BAR is set */
++#define	C1_PWRDWN		0x10000000	/* Power down */
++#define	C1_DMAPOSTED	0x40000000	/* DMA Posted Select */
++
++#define	REG_CTRL2		0x44	/* Control 2 */
++/* recommend set 1 to disable legacy calc DMA line num */
++#define	C2_LGCY_LNNUM	0x80000000
++/* recommend set 1 to disaable legacy CSI2 hblank */
++#define	C2_LGCY_HBLANK	0x40000000
++
++#define	REG_CTRL3		0x48	/* Control 2 */
++
++#define	REG_LNNUM		0x60	/* Lines num DMA filled */
++
++#define	CLK_DIV_MASK	0x0000ffff	/* Upper bits RW "reserved" */
++#define	REG_FRAME_CNT	0x23C
++
++/* MIPI */
++#define REG_CSI2_CTRL0	0x100
++#define	CSI2_C0_ENABLE	0x01
++#define	CSI2_C0_LANE_NUM(n)		(((n)-1) << 1)
++#define	CSI2_C0_LANE_NUM_MASK	0x06
++#define	CSI2_C0_EXT_TIM_ENA		(0x1 << 3)
++#define	CSI2_C0_VLEN			(0x4 << 4)
++#define	CSI2_C0_VLEN_MASK		(0xf << 4)
++#define	CSI2_C0_VCDT_SEL		(0x1 << 13)
++#define	REG_CSI2_VCCTRL	0x114
++#define	CSI2_VCCTRL_MD_MASK		(0x3 << 0)
++#define	CSI2_VCCTRL_MD_NORMAL	(0x0 << 0)
++#define	CSI2_VCCTRL_MD_VC		(0x1 << 0)
++#define	CSI2_VCCTRL_MD_DT		(0x2 << 0)
++#define	CSI2_VCCTRL_VC0_MASK	(0x3 << 14)
++#define	CSI2_VCCTRL_DT1_MASK	(0x3 << 16)
++#define	CSI2_VCCTRL_VC1_MASK	(0x3 << 22)
++#define	CSI2_VCCTRL_DT_ENABLE	(0x1 << 24)
++#define REG_CSI2_DT_FLT			0x11c
++#define	CSI2_DT_FLT0_MASK		(BIT(0)|BIT(1)|BIT(2)|BIT(3)|BIT(4)|BIT(5))
++#define CSI2_DT_FLT0_SHIFT		(0)
++#define	CSI2_DT_FLT0_EN			(BIT(6))
++#define	CSI2_DT_FLT1_MASK		(BIT(8)|BIT(9)|BIT(10)|BIT(11)|BIT(12)|BIT(13))
++#define CSI2_DT_FLT1_SHIFT		(8)
++#define	CSI2_DT_FLT1_EN			(BIT(14))
++#define	CSI2_DT_FLT2_MASK		(BIT(16)|BIT(17)|BIT(18)|BIT(19)|BIT(20)|BIT(21))
++#define CSI2_DT_FLT2_SHIFT		(16)
++#define	CSI2_DT_FLT2_EN			(BIT(22))
++#define REG_CSI2_DPHY1	0x124
++#define	CSI2_DHPY1_ANA_PU		(0x1 << 0)
++#define	CSI2_DHPY1_BIF_EN		(0x1 << 1)
++#define REG_CSI2_DPHY2	0x128
++#define	CSI2_DPHY2_SEL_IREF(n)		((n & 0x03) << 30)
++#define	CSI2_DPHY2_VTH_LPRX_H(n)	((n & 0x07) << 27)
++#define	CSI2_DPHY2_VTH_LPRX_L(n)	((n & 0x07) << 24)
++#define	CSI2_DPHY2_CK_ENA	0x00800000
++#define	CSI2_DPHY2_CK_DELAY(n)		((n & 0x07) << 20)
++#define	CSI2_DPHY2_LPRX_CTL	0x00080000
++#define	CSI2_DPHY2_HSRX_TERM(n)		((n & 0x07) << 16)
++#define	CSI2_DPHY2_CH2_ENA	0x00008000
++#define	CSI2_DPHY2_CH2_DELAY(n)		((n & 0x07) << 12)
++#define	CSI2_DPHY2_CH3_ENA	0x00000800
++#define	CSI2_DPHY2_CH3_DELAY(n)		((n & 0x07) << 8)
++#define	CSI2_DPHY2_CH0_ENA	0x00000080
++#define	CSI2_DPHY2_CH0_DELAY(n)		((n & 0x07) << 4)
++#define	CSI2_DPHY2_CH1_ENA	0x00000008
++#define	CSI2_DPHY2_CH1_DELAY(n)		((n & 0x07) << 0)
++#define REG_CSI2_DPHY3		0x12c
++#define	CSI2_DPHY3_HS_SETTLE_SHIFT	8
++#define REG_CSI2_DPHY4		0x130
++#define	CSI2_DHPY4_BIF_EN	(0x1 << 23)
++#define	CSI2_DPHY4_CHK_ENA	0x00000040
++#define	CSI2_DPHY4_ERR_OUT_SEL		0x00000020
++#define	CSI2_DPHY4_ERR_CLEAR		0x00000010
++#define	CSI2_DPHY4_LANE_SEL(n)		((n & 0x03) << 2)
++#define	CSI2_DPHY4_PATTERN_SEL(n)	((n & 0x03) << 0)
++#define	REG_CSI2_DPHY5		0x134
++#define	CSI2_DPHY5_LANE_RESC_ENA_SHIFT	4
++#define	CSI2_DPHY5_LANE_ENA(n)		((1 << (n)) - 1)
++#define	REG_CSI2_DPHY6		0x138
++#define	CSI2_DPHY6_CK_SETTLE_SHIFT	8
++#define	REG_CSI2_CTRL2		0x140
++#define	CSI2_C2_MUX_SEL_MASK		0x06000000
++#define	CSI2_C2_MUX_SEL_LOCAL_MAIN	0x00000000
++#define	CSI2_C2_MUX_SEL_IPE2_VCDT	0x02000000
++#define	CSI2_C2_MUX_SEL_IPE2_MAIN	0x04000000
++#define	CSI2_C2_MUX_SEL_REMOTE_VCDT	0x06000000
++#define	CSI2_C2_IDI_MUX_SEL_DPCM	0x01000000
++#define	CSI2_C2_REPACK_RST			0x00200000
++#define	CSI2_C2_REPACK_ENA			0x00010000
++#define	CSI2_C2_DPCM_ENA			0x00000001
++#define REG_CSI2_CTRL3		0x144
++/* IDI */
++#define REG_IDI_CTRL		0x310
++#define	IDI_SEL_MASK		0x06
++#define	IDI_SEL_DPCM_REPACK	0x00
++#define	IDI_SEL_PARALLEL	0x02
++#define	IDI_SEL_AHB			0x04
++#define	IDI_RELEASE_RESET	0x01
++
++#define REG_IDI_TRIG_LINE_NUM	0x330
++#define REG_CSI_LANE_STATE_DBG	0x334
++
++/* APMU */
++#define REG_CLK_CCIC_RES	0x50
++#define REG_CLK_CCIC2_RES	0x24
++
++#define CF_SINGLE_BUF	0
++#define CF_FRAME_SOF0	1
++#define CF_FRAME_OVERFLOW	2
++
++int ccic_csi2_config_dphy(struct ccic_dev *ccic_dev, int lanes, int enable);
++int ccic_csi2_lanes_enable(struct ccic_dev *ccic_dev, int lanes);
++//int ccic_csi2_vc_ctrl(struct ccic_dev *ccic_dev, int md, u8 vc0, u8 vc1);
++int ccic_dma_src_sel(struct ccic_dev *ccic_dev, int sel, unsigned int main_ccic_id);
++int ccic_dma_set_out_format(struct ccic_dev *ccic_dev, u32 pixfmt, u32 width, u32 height);
++int ccic_dma_set_burst(struct ccic_dev *ccic_dev);
++//void ccic_dma_enable(struct ccic_dev *ccic_dev, int en);
++int ccic_csi2idi_src_sel(struct ccic_dev *ccic_dev, int sel);
++void ccic_csi2idi_reset(struct ccic_dev *ccic_dev, int reset);
++void ccic_hw_dump_regs(struct ccic_dev *ccic_dev);
++#endif
+diff --git a/drivers/media/platform/spacemit/camera/csi/ccic_vdev.c b/drivers/media/platform/spacemit/camera/csi/ccic_vdev.c
+new file mode 100644
+index 000000000..c721e690c
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/csi/ccic_vdev.c
+@@ -0,0 +1,1399 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * vdev.c - video divece functions
++ *
++ * Copyright(C) 2019 SPM Micro Limited
++ */
++#include <media/v4l2-dev.h>
++#include <media/media-entity.h>
++#include <media/media-device.h>
++#include <media/v4l2-subdev.h>
++#include <media/videobuf2-v4l2.h>
++#include <media/v4l2-ioctl.h>
++#include <linux/media-bus-format.h>
++#include <linux/compat.h>
++#include "../spacemit-camera-vendor-abi.h"
++#include <media/videobuf2-core.h>
++#include <media/videobuf2-dma-contig.h>
++#include <linux/pm_runtime.h>
++#include <linux/pm_qos.h>
++#include "ccic_vdev.h"
++
++#define pr_dbg(format, ...)
++
++static struct {
++	__u32 pixelformat;
++	__u8 num_planes;
++	__u32 pixel_width_align;
++	__u32 pixel_height_align;
++	__u32 plane_bytes_align[VIDEO_MAX_PLANES];
++	struct {
++		__u32 num;
++		__u32 den;
++	}plane_bpp[VIDEO_MAX_PLANES];
++	struct {
++		__u32 num;
++		__u32 den;
++	}height_subsampling[VIDEO_MAX_PLANES];
++} spm_ccic_formats_table[] = {
++	/* bayer raw8 */
++	{
++		.pixelformat = V4L2_PIX_FMT_SBGGR8,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 8,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	{
++		.pixelformat = V4L2_PIX_FMT_SGBRG8,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 8,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	{
++		.pixelformat = V4L2_PIX_FMT_SGRBG8,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 8,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	{
++		.pixelformat = V4L2_PIX_FMT_SRGGB8,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 8,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	/* bayer raw10 */
++	{
++		.pixelformat = V4L2_PIX_FMT_SBGGR10P,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 10,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	{
++		.pixelformat = V4L2_PIX_FMT_SGBRG10P,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 10,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	{
++		.pixelformat = V4L2_PIX_FMT_SGRBG10P,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 10,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	{
++		.pixelformat = V4L2_PIX_FMT_SRGGB10P,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 10,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	/* bayer raw12 */
++	{
++		.pixelformat = V4L2_PIX_FMT_SBGGR12P,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 12,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	{
++		.pixelformat = V4L2_PIX_FMT_SGBRG12P,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 12,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	{
++		.pixelformat = V4L2_PIX_FMT_SGRBG12P,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 12,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	{
++		.pixelformat = V4L2_PIX_FMT_SRGGB12P,
++		.num_planes = 1,
++		.pixel_width_align = 1,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 12,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	/* yuv */
++	/* YUYV YUV422 */
++	{
++		.pixelformat = V4L2_PIX_FMT_YUYV,
++		.num_planes = 1,
++		.pixel_width_align = 2,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 16,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++	/* YVYU YUV422 */
++	{
++		.pixelformat = V4L2_PIX_FMT_YVYU,
++		.num_planes = 1,
++		.pixel_width_align = 2,
++		.plane_bytes_align = {
++			[0] = 1,
++		},
++		.plane_bpp = {
++			[0] = {
++				.num = 16,
++				.den = 1,
++			},
++		},
++		.height_subsampling = {
++			[0] = {
++				.num = 1,
++				.den = 1,
++			},
++		},
++	},
++};
++
++static int spm_cvdev_lookup_formats_table(struct v4l2_format *f, int *bit_depth)
++{
++	struct v4l2_pix_format_mplane *pix_fmt = &f->fmt.pix_mp;
++	int loop = 0;
++
++	for (loop = 0; loop < ARRAY_SIZE(spm_ccic_formats_table); loop++) {
++		if (spm_ccic_formats_table[loop].pixelformat == pix_fmt->pixelformat) {
++			*bit_depth = spm_ccic_formats_table[loop].plane_bpp[0].num;
++			break;
++		}
++	}
++	if (loop >= ARRAY_SIZE(spm_ccic_formats_table))
++		return -1;
++
++	return 0;
++}
++
++void spm_cvdev_fill_v4l2_format(struct v4l2_format *f)
++{
++	int loop = 0, plane = 0;
++	unsigned int width = 0, height = 0, stride = 0;
++	struct v4l2_plane_pix_format *plane_fmt = NULL;
++
++	for (loop = 0; loop < ARRAY_SIZE(spm_ccic_formats_table); loop++) {
++		if (f->fmt.pix_mp.pixelformat == spm_ccic_formats_table[loop].pixelformat) {
++			width = CAM_ALIGN(f->fmt.pix_mp.width, spm_ccic_formats_table[loop].pixel_width_align);
++			if (0 == spm_ccic_formats_table[loop].pixel_height_align)
++				spm_ccic_formats_table[loop].pixel_height_align = 1;
++			height = CAM_ALIGN(f->fmt.pix_mp.height, spm_ccic_formats_table[loop].pixel_height_align);
++			pr_dbg("%s width=%u, width_align=%u",__func__ ,width, spm_ccic_formats_table[loop].pixel_width_align);
++			f->fmt.pix_mp.num_planes = spm_ccic_formats_table[loop].num_planes;
++			for (plane = 0; plane < f->fmt.pix_mp.num_planes; plane++) {
++				plane_fmt = &f->fmt.pix_mp.plane_fmt[plane];
++				stride = CAM_ALIGN((width * spm_ccic_formats_table[loop].plane_bpp[plane].num) / (spm_ccic_formats_table[loop].plane_bpp[plane].den * 8),
++								spm_ccic_formats_table[loop].plane_bytes_align[plane]);
++				plane_fmt->sizeimage =
++					height * stride * spm_ccic_formats_table[loop].height_subsampling[plane].num / spm_ccic_formats_table[loop].height_subsampling[plane].den;
++				plane_fmt->bytesperline = stride;
++				pr_dbg("plane%d stride=%u", plane, stride);
++			}
++			break;
++		}
++	}
++}
++
++static int spm_cvdev_queue_setup(struct vb2_queue *q,
++								unsigned int *num_buffers,
++								unsigned int *num_planes,
++								unsigned int sizes[],
++								struct device *alloc_devs[])
++{
++	struct spm_ccic_vnode *ac_vnode = container_of(q, struct spm_ccic_vnode, buf_queue);
++	int loop = 0;
++
++	if (num_buffers && num_planes) {
++		*num_planes = ac_vnode->cur_fmt.fmt.pix_mp.num_planes;
++		pr_dbg("%s num_buffers=%d num_planes=%d ", __func__, *num_buffers, *num_planes);
++		for (loop = 0; loop < *num_planes; loop++) {
++			sizes[loop] = ac_vnode->cur_fmt.fmt.pix_mp.plane_fmt[loop].sizeimage;
++			pr_dbg("plane%d size=%u ", loop, sizes[loop]);
++		}
++	}
++	else {
++		pr_err("%s NULL num_buffers or num_planes\n", __func__);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++
++
++static int spm_cvdev_buf_init(struct vb2_buffer *vb)
++{
++	struct spm_ccic_vbuffer *ac_vb = to_ccic_vbuffer(vb);
++
++	INIT_LIST_HEAD(&ac_vb->list_entry);
++	ac_vb->reset_flag = 0;
++	return 0;
++}
++
++static int spm_cvdev_buf_prepare(struct vb2_buffer *vb)
++{
++	struct spm_ccic_vbuffer *ac_vb = to_ccic_vbuffer(vb);
++	struct spm_ccic_vnode *ac_vnode = container_of(vb->vb2_queue, struct spm_ccic_vnode, buf_queue);
++
++	ac_vb->flags = 0;
++	memset(ac_vb->reserved, 0, AC_BUF_RESERVED_DATA_LEN);
++	//ac_vb->vb2_v4l2_buf.flags &= ~V4L2_BUF_FLAG_IGNOR;
++	ac_vb->vb2_v4l2_buf.flags = 0;
++	ac_vb->ac_vnode = ac_vnode;
++	return 0;
++}
++
++static void spm_cvdev_buf_finish(struct vb2_buffer *vb)
++{
++}
++
++static void spm_cvdev_buf_cleanup(struct vb2_buffer *vb)
++{
++
++}
++
++static int spm_cvdev_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct spm_ccic_vnode *ac_vnode = container_of(q, struct spm_ccic_vnode, buf_queue);
++	struct ccic_ctrl *ccic_ctrl = ac_vnode->ccic_dev->ctrl;
++	struct ccic_dma *ccic_dma = ac_vnode->ccic_dev->dma;
++	struct device *dev = ac_vnode->ccic_dev->dev;
++	struct spm_ccic_vbuffer *ac_vb = NULL;
++	int ret = 0, csi2idi = 0;
++
++	pr_dbg("%s(%s)", __func__, ac_vnode->name);
++	ac_vnode->total_frm = 0;
++	ac_vnode->sw_err_frm = 0;
++	ac_vnode->hw_err_frm = 0;
++	ac_vnode->ok_frm = 0;
++	ac_vnode->frame_id = 0;
++
++	if (ac_vnode->ccic_dev->index == 0) {
++		csi2idi = CCIC_CSI2IDI0;
++	} else {
++		csi2idi = CCIC_CSI2IDI1;
++	}
++	ret = ccic_ctrl->ops->config_csi2idi_mux(ccic_ctrl, ac_vnode->csi2vc, csi2idi, 1);
++	if (ret) {
++		dev_err(dev, "%s config mux(enable) failed ret=%d\n", __func__, ret);
++		return ret;
++	}
++	if (ac_vnode->ccic_mode == CCIC_MODE_NM) {
++		ret = ccic_ctrl->ops->config_csi2_mbus(ccic_ctrl, CCIC_CSI2VC_NM, 0, 0, 0, 0, ac_vnode->lane_num);
++	} else if (ac_vnode->ccic_mode == CCIC_MODE_VC) {
++		ret = ccic_ctrl->ops->config_csi2_mbus(ccic_ctrl, CCIC_CSI2VC_VC, ac_vnode->main_vc, ac_vnode->sub_vc, 0, 0, ac_vnode->lane_num);
++	} else {
++		ret = ccic_ctrl->ops->config_csi2_mbus(ccic_ctrl, CCIC_CSI2VC_VCDT,
++											ac_vnode->main_vc, ac_vnode->sub_vc,
++											ac_vnode->main_dt, ac_vnode->sub_dt, ac_vnode->lane_num);
++	}
++	if (ret) {
++		dev_err(dev, "%s config mbus(enable) lane=%d failed ret=%d\n", __func__,
++				ac_vnode->lane_num, ret);
++		return ret;
++	}
++	ccic_dma->ops->src_sel(ccic_dma, ac_vnode->src_sel, ac_vnode->main_ccic_id);
++	ccic_dma->ops->ccic_enable(ccic_dma, 1);
++	ccic_ctrl->ops->irq_mask(ccic_ctrl, 1);
++	ret = spm_cvdev_dq_idle_vbuffer(ac_vnode, &ac_vb);
++	if (ret) {
++		dev_info(dev, "%s no initial buffer available\n", __func__);
++	} else {
++		spm_cvdev_q_busy_vbuffer(ac_vnode, ac_vb);
++	}
++	if (ac_vb) {
++		ccic_update_dma_addr(ac_vnode, ac_vb, 0);
++		ccic_dma->ops->shadow_ready(ccic_dma);
++	}
++	ac_vnode->is_streaming = 1;
++	return 0;
++}
++
++static void spm_cvdev_stop_streaming(struct vb2_queue *q)
++{
++	struct spm_ccic_vnode *ac_vnode = container_of(q, struct spm_ccic_vnode, buf_queue);
++	struct ccic_ctrl *ccic_ctrl = ac_vnode->ccic_dev->ctrl;
++	struct ccic_dma *ccic_dma = ac_vnode->ccic_dev->dma;
++	int csi2idi = 0;
++	unsigned long flags = 0;
++	//int ret = 0;
++
++	pr_dbg("%s(%s) enter", __func__, ac_vnode->name);
++
++	pr_notice("%s total_frm(%u) sw_err_frm(%u) hw_err_frm(%u) ok_frm(%u)\n",
++			ac_vnode->name, ac_vnode->total_frm, ac_vnode->sw_err_frm, ac_vnode->hw_err_frm, ac_vnode->ok_frm);
++	if (ac_vnode->ccic_dev->index == 0) {
++		csi2idi = CCIC_CSI2IDI0;
++	} else {
++		csi2idi = CCIC_CSI2IDI1;
++	}
++	spin_lock_irqsave(&(ac_vnode->waitq_head.lock), flags);
++	wait_event_interruptible_locked_irq(ac_vnode->waitq_head,
++										!ac_vnode->in_irq && !ac_vnode->in_tasklet);
++	ac_vnode->in_streamoff = 1;
++	spin_unlock_irqrestore(&(ac_vnode->waitq_head.lock), flags);
++	ccic_ctrl->ops->irq_mask(ccic_ctrl, 0);
++	//if (ac_vnode->ccic_mode == CCIC_MODE_NM) {
++		ccic_ctrl->ops->config_csi2_mbus(ccic_ctrl, CCIC_CSI2VC_NM, 0, 0, 0, 0, 0);
++	//} else {
++	//	ccic_ctrl->ops->config_csi2_mbus(ccic_ctrl, CCIC_CSI2VC_VC, ac_vnode->main_vc, ac_vnode->sub_vc, 0);
++	//}
++	ccic_ctrl->ops->config_csi2idi_mux(ccic_ctrl, ac_vnode->csi2vc, csi2idi, 0);
++	ccic_dma->ops->ccic_enable(ccic_dma, 0);
++	ac_vnode->is_streaming = 0;
++	spin_lock_irqsave(&(ac_vnode->waitq_head.lock), flags);
++	ac_vnode->in_streamoff = 0;
++	spin_unlock_irqrestore(&(ac_vnode->waitq_head.lock), flags);
++	pr_dbg("%s(%s) leave", __func__, ac_vnode->name);
++}
++
++static void spm_cvdev_buf_queue(struct vb2_buffer *vb)
++{
++	unsigned long flags = 0;
++	struct spm_ccic_vbuffer *ac_vb = to_ccic_vbuffer(vb);
++	struct vb2_queue *buf_queue = vb->vb2_queue;
++	struct spm_ccic_vnode *ac_vnode = container_of(buf_queue, struct spm_ccic_vnode, buf_queue);
++	//struct ccic_dma *ccic_dma = ac_vnode->ccic_dev->dma;
++	//unsigned int v4l2_buf_flags = ac_vnode->v4l2_buf_flags[vb->index];
++
++	spin_lock_irqsave(&ac_vnode->slock, flags);
++	atomic_inc(&ac_vnode->queued_buf_cnt);
++	list_add_tail(&ac_vb->list_entry, &ac_vnode->queued_list);
++	//if (ac_vnode->is_streaming) {
++	//	if (__spm_cvdev_busy_list_empty(ac_vnode)) {
++	//		__spm_cvdev_dq_idle_vbuffer(ac_vnode, &ac_vb);
++	//		if (ac_vb) {
++	//			__spm_cvdev_q_busy_vbuffer(ac_vnode, ac_vb);
++	//			ccic_update_dma_addr(ac_vnode, ac_vb, 0);
++	//			ccic_dma->ops->shadow_ready(ccic_dma);
++	//		}
++	//	}
++	//}
++	spin_unlock_irqrestore(&ac_vnode->slock, flags);
++}
++
++static struct vb2_ops spm_ccic_vb2_ops = {
++	.queue_setup = spm_cvdev_queue_setup,
++	/*
++	 * TODO: vb2 dropped the wait_prepare()/wait_finish() callbacks in
++	 * favour of the core unlocking q->lock around a blocking wait.  This
++	 * driver does not set q->lock (it open-codes vidioc_qbuf/dqbuf and
++	 * takes sc_vnode->mlock itself), so the driver lock is now held across
++	 * the DQBUF sleep.  Rework the node locking onto q->lock in stage 2.
++	 */
++	.buf_init = spm_cvdev_buf_init,
++	.buf_prepare = spm_cvdev_buf_prepare,
++	.buf_finish = spm_cvdev_buf_finish,
++	.buf_cleanup = spm_cvdev_buf_cleanup,
++	.start_streaming = spm_cvdev_start_streaming,
++	.stop_streaming = spm_cvdev_stop_streaming,
++	.buf_queue = spm_cvdev_buf_queue,
++};
++
++static void spm_cvdev_cancel_all_buffers(struct spm_ccic_vnode *ac_vnode)
++{
++	unsigned long flags = 0;
++	struct spm_ccic_vbuffer *pos = NULL, *n = NULL;
++	struct vb2_buffer *vb2_buf = NULL;
++
++	spin_lock_irqsave(&ac_vnode->slock, flags);
++	list_for_each_entry_safe(pos, n, &ac_vnode->queued_list, list_entry) {
++		vb2_buf = &(pos->vb2_v4l2_buf.vb2_buf);
++		vb2_buffer_done(vb2_buf, VB2_BUF_STATE_ERROR);
++		list_del_init(&pos->list_entry);
++		atomic_dec(&ac_vnode->queued_buf_cnt);
++	}
++	list_for_each_entry_safe(pos, n, &ac_vnode->busy_list, list_entry) {
++		vb2_buf = &(pos->vb2_v4l2_buf.vb2_buf);
++		vb2_buffer_done(vb2_buf, VB2_BUF_STATE_ERROR);
++		list_del_init(&pos->list_entry);
++		atomic_dec(&ac_vnode->busy_buf_cnt);
++	}
++	spin_unlock_irqrestore(&ac_vnode->slock, flags);
++}
++
++static int spm_cvdev_vidioc_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *b)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	int ret = 0;
++
++	mutex_lock(&ac_vnode->mlock);
++	ret = vb2_reqbufs(&ac_vnode->buf_queue, b);
++	mutex_unlock(&ac_vnode->mlock);
++	return ret;
++}
++
++static int spm_cvdev_vidioc_querybuf(struct file *file, void *fh, struct v4l2_buffer *b)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	int ret = 0;
++
++	mutex_lock(&ac_vnode->mlock);
++	ret = vb2_querybuf(&ac_vnode->buf_queue, b);
++	mutex_unlock(&ac_vnode->mlock);
++	return ret;
++}
++
++static int spm_cvdev_vidioc_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	int ret = 0;
++	unsigned int i = 0;
++
++	ac_vnode->v4l2_buf_flags[b->index] = b->flags;
++	if (!b->m.planes) {
++		return -EINVAL;
++	}
++	for (i = 0; i < b->length; i++) {
++		ac_vnode->planes_offset[b->index][i] = b->m.planes[i].data_offset;
++	}
++	mutex_lock(&ac_vnode->mlock);
++	ret = vb2_qbuf(&ac_vnode->buf_queue, vnode->v4l2_dev->mdev, b);
++	mutex_unlock(&ac_vnode->mlock);
++	return ret;
++}
++
++static int spm_cvdev_vidioc_expbuf(struct file *file, void *fh, struct v4l2_exportbuffer *e)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	int ret = 0;
++
++	mutex_lock(&ac_vnode->mlock);
++#ifndef MODULE
++	ret = vb2_expbuf(&ac_vnode->buf_queue, e);
++#endif
++	mutex_unlock(&ac_vnode->mlock);
++	return ret;
++}
++
++static int spm_cvdev_vidioc_dqbuf(struct file *file, void *fh, struct v4l2_buffer *b)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	int ret = 0;
++
++	mutex_lock(&ac_vnode->mlock);
++	ret = vb2_dqbuf(&ac_vnode->buf_queue, b, file->f_flags & O_NONBLOCK);
++	mutex_unlock(&ac_vnode->mlock);
++	return ret;
++}
++
++static int spm_cvdev_vidioc_create_bufs(struct file *file, void *fh, struct v4l2_create_buffers *b)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	int ret = 0;
++
++	mutex_lock(&ac_vnode->mlock);
++#ifndef MODULE
++	ret = vb2_create_bufs(&ac_vnode->buf_queue, b);
++#endif
++	mutex_unlock(&ac_vnode->mlock);
++	return ret;
++}
++
++static int spm_cvdev_vidioc_prepare_buf(struct file *file, void *fh, struct v4l2_buffer *b)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	int ret = 0;
++
++	mutex_lock(&ac_vnode->mlock);
++	ret = vb2_prepare_buf(&ac_vnode->buf_queue, vnode->v4l2_dev->mdev, b);
++	mutex_unlock(&ac_vnode->mlock);
++	return ret;
++}
++
++static int spm_cvdev_vidioc_streamon(struct file *file, void *fn, enum v4l2_buf_type i)
++{
++	int ret = 0;
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	mutex_lock(&ac_vnode->mlock);
++	ret = vb2_streamon(&ac_vnode->buf_queue, i);
++	mutex_unlock(&ac_vnode->mlock);
++	return ret;
++}
++
++static int spm_cvdev_vidioc_streamoff(struct file *file, void *fn, enum v4l2_buf_type i)
++{
++	int ret = 0;
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	unsigned long flags = 0;
++
++	pr_dbg("%s(%s) enter", __func__, ac_vnode->name);
++	pr_dbg("%s(%s) queued_buf_cnt=%d busy_buf_cnt=%d.", __func__, ac_vnode->name, atomic_read(&ac_vnode->queued_buf_cnt), atomic_read(&ac_vnode->busy_buf_cnt));
++	spin_lock_irqsave(&ac_vnode->waitq_head.lock, flags);
++	wait_event_interruptible_locked_irq(ac_vnode->waitq_head, !ac_vnode->in_tasklet && !ac_vnode->in_irq);
++	ac_vnode->in_streamoff = 1;
++	spin_unlock_irqrestore(&ac_vnode->waitq_head.lock, flags);
++	pr_dbg("%s tasklet clean", ac_vnode->name);
++	mutex_lock(&ac_vnode->mlock);
++	pr_dbg("%s cancel all buffers", ac_vnode->name);
++	spm_cvdev_cancel_all_buffers(ac_vnode);
++	pr_dbg("%s streamoff", ac_vnode->name);
++	ret = vb2_streamoff(&ac_vnode->buf_queue, i);
++	mutex_unlock(&ac_vnode->mlock);
++	spin_lock_irqsave(&ac_vnode->waitq_head.lock, flags);
++	ac_vnode->in_streamoff = 0;
++	spin_unlock_irqrestore(&ac_vnode->waitq_head.lock, flags);
++	pr_dbg("%s(%s) leave", __func__, ac_vnode->name);
++	return ret;
++}
++
++static int spm_cvdev_vidioc_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++
++	strscpy(cap->driver, ac_vnode->name, 16);
++	cap->capabilities = V4L2_CAP_DEVICE_CAPS | V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
++	cap->device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
++	return 0;
++}
++
++/*
++ * static int spm_cvdev_vidioc_enum_fmt_vid_cap_mplane(struct file *file, void *fh, struct v4l2_fmtdesc *f)
++ * {
++ *     return 0;
++ * }
++ */
++
++static int spm_cvdev_vidioc_g_fmt_vid_cap_mplane(struct file *file, void *fh, struct v4l2_format *f)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++
++	pr_dbg("get format fourcc code[0x%08x] (%dx%d)",
++			ac_vnode->cur_fmt.fmt.pix_mp.pixelformat,
++			ac_vnode->cur_fmt.fmt.pix_mp.width,
++			ac_vnode->cur_fmt.fmt.pix_mp.height);
++	*f = ac_vnode->cur_fmt;
++	return 0;
++}
++
++static int __spm_cvdev_vidioc_s_fmt_vid_cap_mplane(struct file *file, void *fh, struct v4l2_format *f)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	struct vb2_queue *vb2_queue = &ac_vnode->buf_queue;
++	struct ccic_dma *ccic_dma = ac_vnode->ccic_dev->dma;
++	struct device *dev = ac_vnode->ccic_dev->dev;
++	int ret = 0, bit_depth = 0;
++	unsigned int fmt_code = 0, width = 0, height = 0;
++
++	pr_dbg("set format fourcc code[0x%08x] (%dx%d)",
++			f->fmt.pix_mp.pixelformat, f->fmt.pix_mp.width, f->fmt.pix_mp.height);
++	width = f->fmt.pix_mp.width;
++	height = f->fmt.pix_mp.height;
++	if (vb2_is_streaming(vb2_queue)) {
++		pr_err("%s set format not allowed while streaming on.\n", __func__);
++		return -EBUSY;
++	}
++	ret = spm_cvdev_lookup_formats_table(f, &bit_depth);
++	if (ret) {
++		pr_err("%s failed to lookup formats table fourcc code[0x%08x]\n", __func__, f->fmt.pix_mp.pixelformat);
++		return ret;
++	}
++
++	if (bit_depth == 8) {
++		fmt_code = MEDIA_BUS_FMT_SBGGR8_1X8;
++	} else if (bit_depth == 10) {
++		fmt_code = MEDIA_BUS_FMT_SBGGR10_1X10;
++	} else if (bit_depth == 12) {
++		fmt_code = MEDIA_BUS_FMT_SBGGR12_1X12;
++	} else if (bit_depth == 16) {
++		fmt_code = MEDIA_BUS_FMT_UYVY8_2X8;
++		width *= 2;
++	} else {
++		dev_err(dev, "unknown bit_depth=%d\n", bit_depth);
++		return -EINVAL;
++	}
++	ret = ccic_dma->ops->set_fmt(ccic_dma, width, height, fmt_code);
++	if (ret) {
++		dev_err(dev, "%s set fmt(%ux%u code:0x%08x) failed\n", __func__,
++				width, height, fmt_code);
++		return ret;
++	}
++	spm_cvdev_fill_v4l2_format(f);
++	ac_vnode->cur_fmt = *f;
++
++	return 0;
++}
++
++static int spm_cvdev_vidioc_s_fmt_vid_cap_mplane(struct file *file, void *fh, struct v4l2_format *f)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	int ret = 0;
++
++	mutex_lock(&ac_vnode->mlock);
++	ret = __spm_cvdev_vidioc_s_fmt_vid_cap_mplane(file, fh, f);
++	mutex_unlock(&ac_vnode->mlock);
++	return ret;
++}
++
++static int spm_cvdev_vidioc_try_fmt_vid_cap_mplane(struct file *file, void *fh, struct v4l2_format *f)
++{
++	return 0;
++}
++
++static long spm_cvdev_vidioc_default(struct file *file,
++									void *fh,
++									bool valid_prio,
++									unsigned int cmd,
++									void *arg)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	struct device *dev = ac_vnode->ccic_dev->dev;
++	struct v4l2_ccic_params *ccic_params = NULL;
++	//int ret = 0;
++
++	switch (cmd) {
++	case VIDIOC_CCIC_S_PARAMS:
++		ccic_params = (struct v4l2_ccic_params*)arg;
++		if (ac_vnode->is_streaming) {
++			dev_err(dev, "%s set params failed, device is busy now\n", ac_vnode->name);
++			return -EBUSY;
++		}
++		ac_vnode->lane_num = ccic_params->lane_num;
++		ac_vnode->ccic_mode = ccic_params->ccic_mode;
++		ac_vnode->ch_mode = ccic_params->ch_mode;
++		ac_vnode->main_vc = ccic_params->main_vc;
++		ac_vnode->sub_vc = ccic_params->sub_vc;
++		ac_vnode->main_dt = ccic_params->main_dt;
++		ac_vnode->sub_dt = ccic_params->sub_dt;
++		ac_vnode->main_ccic_id = ccic_params->main_ccic_id;
++		if (ac_vnode->ch_mode == CCIC_CH_MODE_MAIN) {
++			if (ac_vnode->ccic_mode == CCIC_MODE_NM) {
++				ac_vnode->src_sel = CCIC_DMA_SEL_LOCAL_MAIN;
++			} else {
++				ac_vnode->src_sel = CCIC_DMA_SEL_LOCAL_VCDT;
++			}
++		} else {
++			ac_vnode->src_sel = CCIC_DMA_SEL_REMOTE_VCDT;
++		}
++		dev_info(dev, "%s set mipi lane:%u ccic_mode=%d ch_mode=%d main_vc=%u sub_vc=%u main_dt=%u sub_dt=%u main_ccic_id=%u\n",
++				ac_vnode->name, ccic_params->lane_num, ccic_params->ccic_mode,
++				ccic_params->ch_mode, ccic_params->main_vc, ccic_params->sub_vc,
++				ccic_params->main_dt, ccic_params->sub_dt, ccic_params->main_ccic_id);
++		break;
++	default:
++		pr_err("unknown ioctl cmd(%d)\n", cmd);
++		return -ENOIOCTLCMD;
++	}
++
++	return 0;
++}
++
++static struct v4l2_ioctl_ops spm_ccic_v4l2_ioctl_ops = {
++	/* VIDIOC_QUERYCAP handler */
++	.vidioc_querycap = spm_cvdev_vidioc_querycap,
++	/* VIDIOC_ENUM_FMT handlers */
++	/* .vidioc_enum_fmt_vid_cap = spm_cvdev_vidioc_enum_fmt_vid_cap_mplane, */
++	/* VIDIOC_G_FMT handlers */
++	.vidioc_g_fmt_vid_cap_mplane = spm_cvdev_vidioc_g_fmt_vid_cap_mplane,
++	/* VIDIOC_S_FMT handlers */
++	.vidioc_s_fmt_vid_cap_mplane = spm_cvdev_vidioc_s_fmt_vid_cap_mplane,
++	/* VIDIOC_TRY_FMT handlers */
++	.vidioc_try_fmt_vid_cap_mplane = spm_cvdev_vidioc_try_fmt_vid_cap_mplane,
++	/* Buffer handlers */
++	.vidioc_reqbufs = spm_cvdev_vidioc_reqbufs,
++	.vidioc_querybuf = spm_cvdev_vidioc_querybuf,
++	.vidioc_qbuf = spm_cvdev_vidioc_qbuf,
++	.vidioc_expbuf = spm_cvdev_vidioc_expbuf,
++	.vidioc_dqbuf = spm_cvdev_vidioc_dqbuf,
++	.vidioc_create_bufs = spm_cvdev_vidioc_create_bufs,
++	.vidioc_prepare_buf = spm_cvdev_vidioc_prepare_buf,
++	.vidioc_streamon = spm_cvdev_vidioc_streamon,
++	.vidioc_streamoff = spm_cvdev_vidioc_streamoff,
++	.vidioc_default = spm_cvdev_vidioc_default,
++};
++
++static int spm_cvdev_open(struct file *file)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	struct ccic_ctrl *ccic_ctrl = ac_vnode->ccic_dev->ctrl;
++	struct ccic_dma *ccic_dma = ac_vnode->ccic_dev->dma;
++	struct device *dev = ac_vnode->ccic_dev->dev;
++	int ret = 0;
++	pr_dbg("%s in, open vnode(%s - %s).", __func__, ac_vnode->name, video_device_node_name(vnode));
++
++	if (atomic_inc_return(&ac_vnode->ref_cnt) != 1) {
++		pr_err("vnode(%s - %s) was already openned.\n", ac_vnode->name, video_device_node_name(vnode));
++		atomic_dec(&ac_vnode->ref_cnt);
++		return -EBUSY;
++	}
++	ret = pm_runtime_get_sync(dev);
++	if (ret < 0) {
++		dev_err(dev, "%s rpm get failed ret=%d\n", ac_vnode->name, ret);
++		return ret;
++	}
++	ccic_ctrl->ops->clk_enable(ccic_ctrl, 1);
++	ccic_dma->ops->clk_enable(ccic_dma, 1);
++	pr_dbg("%s exit, open vnode(%s - %s).", __func__, ac_vnode->name, video_device_node_name(vnode));
++	return 0;
++}
++
++static void __spm_cvdev_close(struct spm_ccic_vnode *ac_vnode)
++{
++	unsigned long flags = 0;
++
++	pr_dbg("%s(%s) enter", __func__, ac_vnode->name);
++	pr_dbg("%s(%s) queued_buf_cnt=%d busy_buf_cnt=%d.", __func__, ac_vnode->name, atomic_read(&ac_vnode->queued_buf_cnt), atomic_read(&ac_vnode->busy_buf_cnt));
++	spin_lock_irqsave(&ac_vnode->waitq_head.lock, flags);
++	ac_vnode->in_streamoff = 1;
++	wait_event_interruptible_locked_irq(ac_vnode->waitq_head, !ac_vnode->in_tasklet && !ac_vnode->in_irq);
++	spin_unlock_irqrestore(&ac_vnode->waitq_head.lock, flags);
++	pr_dbg("%s tasklet clean", ac_vnode->name);
++	mutex_lock(&ac_vnode->mlock);
++	pr_dbg("%s cancel all buffers", ac_vnode->name);
++	spm_cvdev_cancel_all_buffers(ac_vnode);
++	pr_dbg("%s queue release", ac_vnode->name);
++	vb2_queue_release(&ac_vnode->buf_queue);
++	ac_vnode->buf_queue.owner = NULL;
++	ac_vnode->is_streaming = 0;
++	mutex_unlock(&ac_vnode->mlock);
++	spin_lock_irqsave(&ac_vnode->waitq_head.lock, flags);
++	ac_vnode->in_streamoff = 0;
++	spin_unlock_irqrestore(&ac_vnode->waitq_head.lock, flags);
++	pr_dbg("%s(%s) leave", __func__, ac_vnode->name);
++}
++
++static int spm_cvdev_close(struct file *file)
++{
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++	struct ccic_ctrl *ccic_ctrl = ac_vnode->ccic_dev->ctrl;
++	struct ccic_dma *ccic_dma = ac_vnode->ccic_dev->dma;
++	struct device *dev = ac_vnode->ccic_dev->dev;
++
++	if (atomic_dec_and_test(&ac_vnode->ref_cnt)) {
++		__spm_cvdev_close(ac_vnode);
++		ccic_dma->ops->clk_enable(ccic_dma, 0);
++		ccic_ctrl->ops->clk_enable(ccic_ctrl, 0);
++		pm_runtime_put_sync(dev);
++	}
++
++	return v4l2_fh_release(file);
++}
++
++static __poll_t spm_cvdev_poll(struct file *file, struct poll_table_struct *wait)
++{
++	__poll_t ret;
++	struct video_device *vnode = video_devdata(file);
++	struct spm_ccic_vnode *ac_vnode = container_of(vnode, struct spm_ccic_vnode, vnode);
++
++	ret = vb2_poll(&ac_vnode->buf_queue, file, wait);
++
++	return ret;
++}
++
++#ifdef SPM_CONFIG_COMPAT
++
++static int alloc_userspace(unsigned int size, u32 aux_space,
++			   void __user **new_p64)
++{
++	*new_p64 = compat_alloc_user_space(size + aux_space);
++	if (!*new_p64)
++		return -ENOMEM;
++	if (clear_user(*new_p64, size))
++		return -EFAULT;
++	return 0;
++}
++
++long spm_cvdev_compat_ioctl32(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	void __user *p32 = compat_ptr(arg);
++	void __user *new_p64 = NULL;
++	//void __user *aux_buf;
++	//u32 aux_space;
++	long err = 0;
++	const size_t ioc_size = _IOC_SIZE(cmd);
++	//size_t ioc_size64 = 0;
++
++	//if (_IOC_TYPE(cmd) == 'V') {
++	//	switch (_IOC_NR(cmd)) {
++	//		//int r
++	//		case _IOC_NR(VIDIOC_G_SLICE_MODE):
++	//		case _IOC_NR(VIDIOC_CPU_Z1):
++	//		//int w
++	//		case _IOC_NR(VIDIOC_PUT_PIPELINE):
++	//		case _IOC_NR(VIDIOC_RESET_PIPELINE):
++	//		ioc_size64 = sizeof(int);
++	//		break;
++	//		//unsigned int
++	//		case _IOC_NR(VIDIOC_G_PIPE_STATUS):
++	//		ioc_size64 = sizeof(int);
++	//		break;
++	//		case _IOC_NR(VIDIOC_S_PORT_CFG):
++	//		ioc_size64 = sizeof(struct v4l2_vi_port_cfg);
++	//		break;
++	//		case _IOC_NR(VIDIOC_DBG_REG_WRITE):
++	//		case _IOC_NR(VIDIOC_DBG_REG_READ):
++	//		ioc_size64 = sizeof(struct v4l2_vi_dbg_reg);
++	//		break;
++	//		case _IOC_NR(VIDIOC_CFG_INPUT_INTF):
++	//		ioc_size64 = sizeof(struct v4l2_vi_input_interface);
++	//		break;
++	//		case _IOC_NR(VIDIOC_SET_SELECTION):
++	//		ioc_size64 = sizeof(struct v4l2_vi_selection);
++	//		break;
++	//		case _IOC_NR(VIDIOC_QUERY_SLICE_READY):
++	//		ioc_size64 = sizeof(struct v4l2_vi_slice_info);
++	//		break;
++	//		case _IOC_NR(VIDIOC_S_BANDWIDTH):
++	//		ioc_size64 = sizeof(struct v4l2_vi_bandwidth_info);
++	//		break;
++	//		case _IOC_NR(VIDIOC_G_ENTITY_INFO):
++	//		ioc_size64 = sizeof(struct v4l2_vi_entity_info);
++	//		break;
++	//	}
++	//	pr_dbg("%s cmd_nr=%d ioc_size32=%u ioc_size64=%u",__func__,  _IOC_NR(cmd), ioc_size, ioc_size64);
++	//}
++	if (_IOC_DIR(cmd) != _IOC_NONE) {
++		err = alloc_userspace(ioc_size, 0, &new_p64);
++		if (err) {
++			pr_err("%s alloc userspace failed err=%l cmd=%d ioc_size=%u\n", __func__, err, _IOC_NR(cmd), ioc_size);
++			return err;
++		}
++		if ((_IOC_DIR(cmd) & _IOC_WRITE)) {
++			err = copy_in_user(new_p64, p32, ioc_size);
++			if (err) {
++				pr_err("%s copy in user 1 failed err=%l cmd=%d ioc_size=%u\n", __func__, err, _IOC_NR(cmd), ioc_size);
++				return err;
++			}
++		}
++	}
++
++	err = video_ioctl2(file, cmd, (unsigned long)new_p64);
++	if (err) {
++		return err;
++	}
++
++	if ((_IOC_DIR(cmd) & _IOC_READ)) {
++		err = copy_in_user(p32, new_p64, ioc_size);
++		if (err) {
++			pr_err("%s copy in user 2 failed err=%l cmd=%d ioc_size=%u\n", __func__, err, _IOC_NR(cmd), ioc_size);
++			return err;
++		}
++	}
++
++	//switch (cmd) {
++	//	//int r
++	//	case VIDIOC_G_SLICE_MODE:
++	//	case VIDIOC_CPU_Z1:
++	//	//int w
++	//	case VIDIOC_PUT_PIPELINE:
++	//	case VIDIOC_RESET_PIPELINE:
++	//	err = alloc_userspace(sizeof(int), 0, &new_p64);
++	//	if (!err && assign_in_user((int __user *)new_p64,
++	//				   (compat_int_t __user *)p32))
++	//		err = -EFAULT;
++	//	break;
++	//	//unsigned int
++	//	case VIDIOC_G_PIPE_STATUS:
++	//	err = alloc_userspace(sizeof(unsigned int), 0, &new_p64);
++	//	if (!err && assign_in_user((unsigned int __user *)new_p64,
++	//				   (compat_uint_t __user *)p32))
++	//		err = -EFAULT;
++	//	break;
++	//	case VIDIOC_S_PORT_CFG:
++	//	err = alloc_userspace(sizeof(struct v4l2_vi_port_cfg), 0, &new_p64);
++	//	if (!err) {
++	//		err = -EFAULT;
++	//		break;
++	//	}
++	//	break;
++	//	case VIDIOC_DBG_REG_WRITE:
++	//	case VIDIOC_DBG_REG_READ:
++	//	break;
++	//	case VIDIOC_CFG_INPUT_INTF:
++	//	break;
++	//	case VIDIOC_SET_SELECTION:
++	//	break;
++	//	case VIDIOC_QUERY_SLICE_READY:
++	//	break;
++	//	case VIDIOC_S_BANDWIDTH:
++	//	break;
++	//	case VIDIOC_G_ENTITY_INFO:
++	//	break;
++
++	//}
++	//if (err)
++	//	return err;
++	return 0;
++}
++#endif
++
++static struct v4l2_file_operations spm_ccic_file_operations = {
++	.owner = THIS_MODULE,
++	.poll = spm_cvdev_poll,
++	.unlocked_ioctl = video_ioctl2,
++	.open = spm_cvdev_open,
++	.release = spm_cvdev_close,
++#ifdef SPM_CONFIG_COMPAT
++	.compat_ioctl32 = spm_cvdev_compat_ioctl32,
++#endif
++};
++
++static void spm_cvdev_release(struct video_device *vdev)
++{
++	struct spm_ccic_vnode *ac_vnode = container_of(vdev, struct spm_ccic_vnode, vnode);
++
++	pr_dbg("%s(%s %s) enter.", __func__, ac_vnode->name, video_device_node_name(&ac_vnode->vnode));
++	mutex_destroy(&ac_vnode->mlock);
++}
++/*
++static void spm_cvdev_block_release(struct spm_ccic_block *b)
++{
++	struct spm_ccic_vnode *ac_vnode = container_of(b, struct spm_ccic_vnode, ac_block);
++
++	pr_dbg("%s(%s %s) enter.", __func__, ac_vnode->name, video_device_node_name(&ac_vnode->vnode));
++	vb2_queue_release(&ac_vnode->buf_queue);
++	video_unregister_device(&ac_vnode->vnode);
++}
++*/
++
++void spm_cvdev_destroy_vnode(struct spm_ccic_vnode *ac_vnode)
++{
++	video_unregister_device(&ac_vnode->vnode);
++}
++
++struct spm_ccic_vnode* spm_cvdev_create_vnode(const char *name,
++							unsigned int idx,
++							struct v4l2_device *v4l2_dev,
++							struct device *alloc_dev,
++							struct ccic_dev *ccic_dev,
++							void (*dma_tasklet_handler)(unsigned long),
++							unsigned int min_buffers_needed)
++{
++	int ret = 0, i = 0;
++	struct spm_ccic_vnode *ac_vnode = NULL;
++	struct ccic_dma_context *dma_ctx = NULL;
++	struct ccic_dma_work_struct *ccic_dma_work = NULL;
++
++	if (NULL == name || NULL == v4l2_dev || NULL == alloc_dev || NULL == ccic_dev) {
++		pr_err("%s invalid arguments.\n", __func__);
++		return NULL;
++	}
++	ac_vnode = devm_kzalloc(alloc_dev, sizeof(*ac_vnode), GFP_KERNEL);
++	if (NULL == ac_vnode) {
++		pr_err("%s failed to alloc mem for spm_ccic_vnode(%s).\n", __func__, name);
++		return NULL;
++	}
++	dma_ctx = &ac_vnode->dma_ctx;
++	dma_ctx->ac_vnode = ac_vnode;
++	INIT_LIST_HEAD(&dma_ctx->dma_work_idle_list);
++	INIT_LIST_HEAD(&dma_ctx->dma_work_busy_list);
++	spin_lock_init(&dma_ctx->slock);
++	for (i = 0; i < CCIC_DMA_WORK_MAX_CNT; i++) {
++		ccic_dma_work = devm_kzalloc(alloc_dev, sizeof(*ccic_dma_work), GFP_KERNEL);
++		if (!ccic_dma_work) {
++			dev_err(alloc_dev, "%s not enough mem\n", __func__);
++			return NULL;
++		}
++		tasklet_init(&ccic_dma_work->dma_tasklet, dma_tasklet_handler, (unsigned long)ccic_dma_work);
++		INIT_LIST_HEAD(&ccic_dma_work->idle_list_entry);
++		INIT_LIST_HEAD(&ccic_dma_work->busy_list_entry);
++		ccic_dma_work->ac_vnode = ac_vnode;
++		list_add(&ccic_dma_work->idle_list_entry, &dma_ctx->dma_work_idle_list);
++	}
++	ac_vnode->csi2vc = CCIC_CSI2VC_MAIN;
++	ac_vnode->src_sel = CCIC_DMA_SEL_LOCAL_MAIN;
++	ac_vnode->lane_num = 1;
++	ac_vnode->in_streamoff = 0;
++	ac_vnode->in_irq = 0;
++	ac_vnode->in_tasklet = 0;
++	INIT_LIST_HEAD(&ac_vnode->queued_list);
++	INIT_LIST_HEAD(&ac_vnode->busy_list);
++	atomic_set(&ac_vnode->queued_buf_cnt, 0);
++	atomic_set(&ac_vnode->busy_buf_cnt, 0);
++	spin_lock_init(&ac_vnode->slock);
++	mutex_init(&ac_vnode->mlock);
++	init_waitqueue_head(&ac_vnode->waitq_head);
++	ac_vnode->idx = idx;
++	ac_vnode->buf_queue.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
++	ac_vnode->buf_queue.buf_struct_size = sizeof(struct spm_ccic_vbuffer);
++	ac_vnode->buf_queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++	ac_vnode->buf_queue.io_modes = VB2_DMABUF;
++	ac_vnode->buf_queue.ops = &spm_ccic_vb2_ops;
++	ac_vnode->buf_queue.mem_ops = &vb2_dma_contig_memops;
++	ac_vnode->buf_queue.min_queued_buffers = min_buffers_needed;
++	ac_vnode->buf_queue.dev = alloc_dev;
++	ret = vb2_queue_init(&ac_vnode->buf_queue);
++	if (ret) {
++		pr_err("%s vb2_queue_init failed for spm_ccic_vnode(%s).\n", __func__, name);
++		goto queue_init_fail;
++	}
++
++	strscpy(ac_vnode->vnode.name, name, 32);
++	strscpy(ac_vnode->name, name, 32);
++	ac_vnode->ccic_dev = ccic_dev;
++	ac_vnode->vnode.queue = &ac_vnode->buf_queue;
++	ac_vnode->vnode.fops = &spm_ccic_file_operations;
++	ac_vnode->vnode.ioctl_ops = &spm_ccic_v4l2_ioctl_ops;
++	ac_vnode->vnode.release = spm_cvdev_release;
++	ac_vnode->vnode.device_caps = V4L2_CAP_STREAMING | V4L2_CAP_VIDEO_CAPTURE_MPLANE;
++	ac_vnode->vnode.v4l2_dev = v4l2_dev;
++	ret = __video_register_device(&ac_vnode->vnode, VFL_TYPE_VIDEO, -1, 1, THIS_MODULE);
++	if (ret) {
++		pr_err("%s video dev register failed for spm_ccic_vnode(%s).\n", __func__, name);
++		goto vdev_register_fail;
++	}
++	ccic_dev->vnode = ac_vnode;
++	pr_dbg("create vnode(%s - %s) successfully.", name, video_device_node_name(&ac_vnode->vnode));
++	return ac_vnode;
++vdev_register_fail:
++	vb2_queue_release(&ac_vnode->buf_queue);
++queue_init_fail:
++	devm_kfree(alloc_dev, ac_vnode);
++	return NULL;
++}
++
++int __spm_cvdev_dq_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb)
++{
++	*ac_vb = list_first_entry_or_null(&ac_vnode->queued_list, struct spm_ccic_vbuffer, list_entry);
++	if (NULL == *ac_vb)
++		return -1;
++	list_del_init(&(*ac_vb)->list_entry);
++	atomic_dec(&ac_vnode->queued_buf_cnt);
++	return 0;
++}
++
++int __spm_cvdev_q_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer *ac_vb)
++{
++	list_add_tail(&ac_vb->list_entry, &ac_vnode->queued_list);
++	atomic_inc(&ac_vnode->queued_buf_cnt);
++	return 0;
++}
++
++int spm_cvdev_dq_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb)
++{
++	unsigned long flags = 0;
++	int ret = 0;
++
++	spin_lock_irqsave(&ac_vnode->slock, flags);
++	ret = __spm_cvdev_dq_idle_vbuffer(ac_vnode, ac_vb);
++	spin_unlock_irqrestore(&ac_vnode->slock, flags);
++	return ret;
++}
++
++int spm_cvdev_q_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer *ac_vb)
++{
++	unsigned long flags = 0;
++	int ret = 0;
++
++	spin_lock_irqsave(&ac_vnode->slock, flags);
++	ret = __spm_cvdev_q_idle_vbuffer(ac_vnode, ac_vb);
++	spin_unlock_irqrestore(&ac_vnode->slock, flags);
++
++	return ret;
++}
++
++int spm_cvdev_pick_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb)
++{
++	unsigned long flags = 0;
++
++	spin_lock_irqsave(&ac_vnode->slock, flags);
++	*ac_vb = list_first_entry_or_null(&ac_vnode->queued_list, struct spm_ccic_vbuffer, list_entry);
++	spin_unlock_irqrestore(&ac_vnode->slock, flags);
++	if (NULL == *ac_vb) {
++		return -1;
++	}
++	return 0;
++}
++
++int __spm_cvdev_pick_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb)
++{
++	*ac_vb = list_first_entry_or_null(&ac_vnode->queued_list, struct spm_ccic_vbuffer, list_entry);
++	if (NULL == *ac_vb) {
++		return -1;
++	}
++	return 0;
++}
++
++int __spm_cvdev_dq_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb)
++{
++	*ac_vb = list_first_entry_or_null(&ac_vnode->busy_list, struct spm_ccic_vbuffer, list_entry);
++	if (NULL == *ac_vb)
++		return -1;
++	list_del_init(&(*ac_vb)->list_entry);
++	atomic_dec(&ac_vnode->busy_buf_cnt);
++	return 0;
++}
++
++int __spm_cvdev_q_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer *ac_vb)
++{
++	list_add_tail(&ac_vb->list_entry, &ac_vnode->busy_list);
++	atomic_inc(&ac_vnode->busy_buf_cnt);
++	return 0;
++}
++
++int spm_cvdev_dq_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb)
++{
++	unsigned long flags = 0;
++	int ret = 0;
++
++	spin_lock_irqsave(&ac_vnode->slock, flags);
++	ret = __spm_cvdev_dq_busy_vbuffer(ac_vnode, ac_vb);
++	spin_unlock_irqrestore(&ac_vnode->slock, flags);
++	return ret;
++}
++
++int spm_cvdev_pick_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb)
++{
++	unsigned long flags = 0;
++
++	spin_lock_irqsave(&ac_vnode->slock, flags);
++	*ac_vb = list_first_entry_or_null(&ac_vnode->busy_list, struct spm_ccic_vbuffer, list_entry);
++	spin_unlock_irqrestore(&ac_vnode->slock, flags);
++	if (NULL == *ac_vb)
++		return -1;
++
++	return 0;
++}
++
++int __spm_cvdev_pick_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb)
++{
++	*ac_vb = list_first_entry_or_null(&ac_vnode->busy_list, struct spm_ccic_vbuffer, list_entry);
++	if (NULL == *ac_vb)
++		return -1;
++
++	return 0;
++}
++
++int spm_cvdev_q_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer *ac_vb)
++{
++	unsigned long flags = 0;
++	int ret = 0;
++
++	spin_lock_irqsave(&ac_vnode->slock, flags);
++	ret = __spm_cvdev_q_busy_vbuffer(ac_vnode, ac_vb);
++	spin_unlock_irqrestore(&ac_vnode->slock, flags);
++	return ret;
++}
++
++int spm_cvdev_export_ccic_vbuffer(struct spm_ccic_vbuffer *ac_vb, int with_error)
++{
++	struct vb2_buffer *vb = &ac_vb->vb2_v4l2_buf.vb2_buf;
++	if (with_error)
++		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
++	else
++		vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
++	return 0;
++}
++
++int __spm_cvdev_busy_list_empty(struct spm_ccic_vnode *ac_vnode)
++{
++	return list_empty(&ac_vnode->busy_list);
++}
++
++int spm_cvdev_busy_list_empty(struct spm_ccic_vnode *ac_vnode)
++{
++	unsigned long flags = 0;
++	int ret = 0;
++
++	spin_lock_irqsave(&ac_vnode->slock, flags);
++	ret = __spm_cvdev_busy_list_empty(ac_vnode);
++	spin_unlock_irqrestore(&ac_vnode->slock, flags);
++	return ret;
++}
++
++int __spm_cvdev_idle_list_empty(struct spm_ccic_vnode *ac_vnode)
++{
++	return list_empty(&ac_vnode->queued_list);
++}
++
++int spm_cvdev_idle_list_empty(struct spm_ccic_vnode *ac_vnode)
++{
++	unsigned long flags = 0;
++	int ret = 0;
++
++	spin_lock_irqsave(&ac_vnode->slock, flags);
++	ret = __spm_cvdev_idle_list_empty(ac_vnode);
++	spin_unlock_irqrestore(&ac_vnode->slock, flags);
++	return ret;
++}
+diff --git a/drivers/media/platform/spacemit/camera/csi/ccic_vdev.h b/drivers/media/platform/spacemit/camera/csi/ccic_vdev.h
+new file mode 100644
+index 000000000..c061d4b0f
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/csi/ccic_vdev.h
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * vdev.h - video divece functions
++ *
++ * Copyright(C) 2019 SPM Micro Limited
++ */
++
++#ifndef _SPM_VDEV_H_
++#define _SPM_VDEV_H_
++#include <media/v4l2-dev.h>
++#include <media/v4l2-device.h>
++#include <media/videobuf2-core.h>
++#include <media/videobuf2-v4l2.h>
++#include <linux/notifier.h>
++#include "ccic_drv.h"
++
++#define CCIC_DMA_WORK_MAX_CNT    (16)
++
++struct spm_ccic_vbuffer;
++struct spm_ccic_vnode;
++
++struct ccic_dma_context
++{
++	struct list_head dma_work_idle_list;
++	struct list_head dma_work_busy_list;
++	spinlock_t slock;
++	struct spm_ccic_vnode *ac_vnode;
++};
++
++struct spm_ccic_vnode {
++	struct video_device vnode;
++	char name[32];
++	struct vb2_queue buf_queue;
++	struct list_head queued_list;
++	struct list_head busy_list;
++	struct ccic_dma_context dma_ctx;
++	atomic_t queued_buf_cnt;
++	atomic_t busy_buf_cnt;
++	atomic_t ref_cnt;
++	spinlock_t slock;
++	struct mutex mlock;
++	struct v4l2_format cur_fmt;
++	struct wait_queue_head waitq_head;
++	int in_streamoff;
++	int in_tasklet;
++	int in_irq;
++	int is_streaming;
++	unsigned int idx;
++	unsigned int total_frm;
++	unsigned int sw_err_frm;
++	unsigned int hw_err_frm;
++	unsigned int ok_frm;
++	unsigned int planes_offset[VB2_MAX_FRAME][VB2_MAX_PLANES];
++	unsigned int v4l2_buf_flags[VB2_MAX_FRAME];
++	struct ccic_dev *ccic_dev;
++	int csi2vc;
++	int src_sel;
++	int lane_num;
++	int ccic_mode;
++	int ch_mode;
++	unsigned int main_ccic_id;
++	unsigned int main_vc;
++	unsigned int sub_vc;
++	unsigned int main_dt;
++	unsigned int sub_dt;
++	uint64_t frame_id;
++	void *usr_data;
++};
++
++struct ccic_dma_work_struct {
++	struct tasklet_struct dma_tasklet;
++	struct list_head idle_list_entry;
++	struct list_head busy_list_entry;
++	unsigned int irq_status;
++	struct spm_ccic_vnode *ac_vnode;
++};
++
++#define AC_BUF_FLAG_SOF_TOUCH			(1 << 0)
++#define AC_BUF_FLAG_DONE_TOUCH			(1 << 1)
++#define AC_BUF_FLAG_HW_ERR				(1 << 2)
++#define AC_BUF_FLAG_SW_ERR				(1 << 3)
++#define AC_BUF_FLAG_TIMESTAMPED			(1 << 4)
++#define AC_BUF_FLAG_CCIC_TOUCH			(1 << 5)
++
++#define AC_BUF_RESERVED_DATA_LEN		(32)
++struct spm_ccic_vbuffer {
++	struct vb2_v4l2_buffer vb2_v4l2_buf;
++	struct list_head list_entry;
++	unsigned int reset_flag;
++	unsigned int flags;
++	struct spm_ccic_vnode *ac_vnode;
++	unsigned char reserved[AC_BUF_RESERVED_DATA_LEN];
++};
++
++#define vb2_buffer_to_spm_ccic_vbuffer(vb)	((struct spm_ccic_vbuffer*)(vb))
++
++#define CAM_ALIGN(a, b)		({ \
++								unsigned int ___tmp1 = (a); \
++								unsigned int ___tmp2 = (b); \
++								unsigned int ___tmp3 = ___tmp1 % ___tmp2; \
++								___tmp1 /= ___tmp2; \
++								if (___tmp3) \
++									___tmp1++; \
++								___tmp1 *= ___tmp2; \
++								___tmp1; \
++							})
++
++#define is_vnode_streaming(vnode)	((vnode)->buf_queue.streaming)
++
++static inline dma_addr_t spm_vb2_buf_paddr(struct vb2_buffer *vb, unsigned int plane_no)
++{
++	unsigned int offset = 0;
++	dma_addr_t paddr = 0;
++	struct spm_ccic_vbuffer *ac_vb = vb2_buffer_to_spm_ccic_vbuffer(vb);
++	struct spm_ccic_vnode *ac_vnode = ac_vb->ac_vnode;
++	dma_addr_t *dma_addr = (dma_addr_t*)vb2_plane_cookie(vb, plane_no);
++
++	BUG_ON(!ac_vnode);
++	offset = ac_vnode->planes_offset[vb->index][plane_no];
++	paddr = *dma_addr + offset;
++	return paddr;
++}
++
++static inline void ccic_update_dma_addr(struct spm_ccic_vnode *ac_vnode,
++								struct spm_ccic_vbuffer *ac_vbuf, unsigned int offset)
++{
++	dma_addr_t p0 = 0;
++	struct ccic_dma *ccic_dma = ac_vnode->ccic_dev->dma;
++	struct vb2_buffer *vb2_buf = &(ac_vbuf->vb2_v4l2_buf.vb2_buf);
++
++	p0 = spm_vb2_buf_paddr(vb2_buf, 0) + offset;
++	ccic_dma->ops->set_addr(ccic_dma, p0, 0, 0);
++}
++
++static inline void* ac_vnode_get_usrdata(struct spm_ccic_vnode *ac_vnode)
++{
++	return ac_vnode->usr_data;
++}
++
++static inline struct spm_ccic_vbuffer* to_ccic_vbuffer(struct vb2_buffer *vb2)
++{
++	struct vb2_v4l2_buffer *vb2_v4l2_buf = to_vb2_v4l2_buffer(vb2);
++	return container_of(vb2_v4l2_buf, struct spm_ccic_vbuffer, vb2_v4l2_buf);
++}
++
++struct spm_ccic_vnode* spm_cvdev_create_vnode(const char *name,
++											unsigned int idx,
++											struct v4l2_device *v4l2_dev,
++											struct device *alloc_dev,
++											struct ccic_dev *ccic_dev,
++											void (*dma_tasklet_handler)(unsigned long),
++											unsigned int min_buffers_needed);
++void spm_cvdev_destroy_vnode(struct spm_ccic_vnode *ac_vnode);
++
++
++int spm_cvdev_busy_list_empty(struct spm_ccic_vnode *ac_vnode);
++int __spm_cvdev_busy_list_empty(struct spm_ccic_vnode *ac_vnode);
++int spm_cvdev_idle_list_empty(struct spm_ccic_vnode *ac_vnode);
++int __spm_cvdev_idle_list_empty(struct spm_ccic_vnode *ac_vnode);
++int spm_cvdev_dq_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb);
++int spm_cvdev_pick_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb);
++int __spm_cvdev_pick_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb);
++int spm_cvdev_q_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer *ac_vb);
++int __spm_cvdev_dq_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb);
++int __spm_cvdev_q_idle_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer *ac_vb);
++int spm_cvdev_dq_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb);
++int spm_cvdev_pick_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb);
++int __spm_cvdev_pick_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb);
++int spm_cvdev_q_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer *ac_vb);
++int __spm_cvdev_dq_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer **ac_vb);
++int __spm_cvdev_q_busy_vbuffer(struct spm_ccic_vnode *ac_vnode, struct spm_ccic_vbuffer *ac_vb);
++int spm_cvdev_export_ccic_vbuffer(struct spm_ccic_vbuffer *ac_vb, int with_error);
++void spm_cvdev_fill_v4l2_format(struct v4l2_format *f);
++#endif
+diff --git a/drivers/media/platform/spacemit/camera/csi/csiphy.c b/drivers/media/platform/spacemit/camera/csi/csiphy.c
+new file mode 100644
+index 000000000..ea5de49fb
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/csi/csiphy.c
+@@ -0,0 +1,371 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Driver for KY CCIC MIPI D-PHY MODULE
++ *
++ * Copyright(C) 2023 KY Micro Limited.
++ */
++#define DEBUG			/* for pr_debug() */
++
++#include <linux/device.h>
++#include <linux/io.h>
++#include <linux/clk.h>
++#include <linux/platform_device.h>
++#include <linux/of.h>
++#include <linux/printk.h>
++#include <linux/mutex.h>
++#include <linux/list.h>
++#include <linux/atomic.h>
++#include <linux/reset.h>
++#include "ccic_drv.h"
++#include "ccic_hwreg.h"
++#include "csiphy.h"
++
++#define X1_CSIPHY_DRV_NAME "x1-csiphy"
++
++struct csiphy_device {
++	struct list_head list;
++	struct platform_device *pdev;
++	struct device *dev;
++	struct resource *mem;
++	void __iomem *base;
++	struct clk *csiphy_clk;
++	struct reset_control *cphy_reset;
++	atomic_t usecnt;
++	bool is_bifmode;
++};
++
++/*
++ * Device register I/O
++ */
++static inline u32 csiphy_readl(struct csiphy_device *csiphy, unsigned int reg)
++{
++	return readl(csiphy->base + reg);
++}
++
++static inline void csiphy_writel(struct csiphy_device *csiphy, unsigned int reg,
++				 u32 val)
++{
++	writel(val, csiphy->base + reg);
++}
++
++static inline void csiphy_mask_writel(struct csiphy_device *csiphy,
++				      unsigned int reg, u32 val, u32 mask)
++{
++	u32 v = csiphy_readl(csiphy, reg);
++
++	v = (v & ~mask) | (val & mask);
++	csiphy_writel(csiphy, reg, v);
++}
++
++static inline void csiphy_set_bit(struct csiphy_device *csiphy,
++				  unsigned int reg, u32 val)
++{
++	csiphy_mask_writel(csiphy, reg, val, val);
++}
++
++static inline void csiphy_clear_bit(struct csiphy_device *csiphy,
++				    unsigned int reg, u32 val)
++{
++	csiphy_mask_writel(csiphy, reg, 0, val);
++}
++
++/**
++ * csiphy_set_power - Power on/off csiphy module
++ *
++ * @csiphy_dev: csiphy device
++ * @on: requested power state
++ *
++ * Return: 0 on success, error code otherwise.
++ */
++static int csiphy_set_power(struct csiphy_device *csiphy_dev, int on)
++{
++	int ret;
++
++	if (on) {
++		ret = clk_prepare_enable(csiphy_dev->csiphy_clk);
++		if (ret < 0) {
++			pr_err("%s failed, %d", __func__, ret);
++			return ret;
++		}
++		reset_control_deassert(csiphy_dev->cphy_reset);
++	} else {
++		clk_disable_unprepare(csiphy_dev->csiphy_clk);
++		reset_control_assert(csiphy_dev->cphy_reset);
++	}
++
++	return 0;
++}
++
++/**
++ * csiphy_set_2to2dphy - route the second D-PHY lane pair through PHY1
++ * @csiphy_dev: D-PHY instance
++ * @enable: non-zero to route, zero to unroute
++ *
++ * Return: 0 on success, error code otherwise.
++ */
++static int csiphy_set_2to2dphy(struct csiphy_device *csiphy_dev, int enable)
++{
++	if (enable) {
++		/* REG_CSI2_DPHY1[1]: analog bif mode on */
++		csiphy_set_bit(csiphy_dev, REG_CSI2_DPHY1, CSI2_DHPY1_BIF_EN);
++		/* ccic3:REG_CSI2_DPHY4[23]: dphy3 2+2 lane mux */
++		csiphy_set_bit(csiphy_dev, REG_CSI2_DPHY4, CSI2_DHPY4_BIF_EN);
++	} else {
++		csiphy_clear_bit(csiphy_dev, REG_CSI2_DPHY1, CSI2_DHPY1_BIF_EN);
++		csiphy_clear_bit(csiphy_dev, REG_CSI2_DPHY4, CSI2_DHPY4_BIF_EN);
++	}
++
++	return 0;
++}
++
++static struct csi_dphy_calc dphy_calc_profiles[] = {
++	{
++		.hs_termen_pos = 0,
++		.hs_settle_pos = 50,
++	},
++};
++
++static int ccic_calc_dphy(struct csi_dphy_desc *desc,
++			  struct csi_dphy_calc *algo, struct csi_dphy_reg *reg)
++{
++	u32 ps_period, ps_ui, ps_termen_max;
++	u32 ps_termen, ps_settle;
++	/*
++	 * TODO: the vendor computes the HS-PREP and HS-TX-KICK-START bounds and
++	 * then never programs them into a register, so the D-PYH timing
++	 * generator runs on reset defaults.  Wire these up in stage 2.
++	 */
++	__maybe_unused u32 ps_prep_max, ps_prep_min, ps_sot_min;
++
++	ps_period = MHZ * 1000 / (desc->clk_freq / 1000);
++	ps_ui = ps_period / 2;
++	ps_termen_max = NS_TO_PS(D_TERMEN_MAX) + 4 * ps_ui;
++	ps_prep_min = NS_TO_PS(HS_PREP_MIN) + 4 * ps_ui;
++	ps_prep_max = NS_TO_PS(HS_PREP_MAX) + 6 * ps_ui;
++	ps_sot_min = NS_TO_PS(HS_PREP_ZERO_MIN) + 10 * ps_ui;
++	ps_termen = ps_termen_max + algo->hs_termen_pos * ps_period;
++	ps_settle = NS_TO_PS(desc->hs_prepare + desc->hs_zero *
++			     algo->hs_settle_pos / HS_SETTLE_POS_MAX);
++
++	reg->cl_termen = 0x01;
++	reg->cl_settle = 0x10;
++	reg->cl_miss = 0x00;
++	/* term_en = round_up(ps_termen / ps_period) - 1 */
++	reg->hs_termen = (ps_termen + ps_period - 1) / ps_period - 1;
++	/* For Marvell DPHY, Ths-settle started from HS-0, not VILmax */
++	ps_settle -= (reg->hs_termen + 1) * ps_period;
++	/* DE recommend this value reset to zero */
++	reg->hs_termen = 0x0;
++	/* round_up(ps_settle / ps_period) - 1 */
++	reg->hs_settle = (ps_settle + ps_period - 1) / ps_period - 1;
++	reg->hs_rx_to = 0xFFFF;
++	reg->lane = desc->nr_lane;
++	return 0;
++}
++
++int csiphy_stop(struct csiphy_device *csiphy_dev)
++{
++	if (csiphy_dev->is_bifmode)
++		csiphy_set_2to2dphy(csiphy_dev, 0);
++
++	csiphy_clear_bit(csiphy_dev, REG_CSI2_CTRL0, CSI2_C0_ENABLE);
++	csiphy_writel(csiphy_dev, REG_CSI2_DPHY5, 0x00);
++	/* analog power off */
++	csiphy_clear_bit(csiphy_dev, REG_CSI2_DPHY1, CSI2_DHPY1_ANA_PU);
++
++	if (atomic_dec_if_positive(&csiphy_dev->usecnt) == 0)
++		csiphy_set_power(csiphy_dev, 0);
++
++	return 0;
++}
++
++int csiphy_start(struct csiphy_device *csiphy_dev, struct mipi_csi2 *csi)
++{
++	unsigned int dphy2_val = 0;
++	unsigned int dphy3_val = 0;
++	unsigned int dphy5_val = 0;
++	unsigned int dphy6_val = 0;
++	unsigned int ctrl0_val = 0;
++	struct csi_dphy_reg dphy_reg;
++	int lanes = csi->dphy_desc.nr_lane;
++
++	if (lanes < 1 || lanes > (csiphy_dev->is_bifmode ? 2 : 4)) {
++		dev_err(csiphy_dev->dev, "wrong lanes num %d\n", lanes);
++		return -EINVAL;
++	}
++
++	if (atomic_inc_return(&csiphy_dev->usecnt) == 1)
++		csiphy_set_power(csiphy_dev, 1);
++
++	if (csi->calc_dphy) {
++		ccic_calc_dphy(&csi->dphy_desc, dphy_calc_profiles, &dphy_reg);
++		dphy3_val = dphy_reg.hs_settle & 0xFF;
++		dphy3_val =
++		    dphy_reg.hs_termen | (dphy3_val << CSI2_DPHY3_HS_SETTLE_SHIFT);
++		dphy6_val = dphy_reg.cl_settle & 0xFF;
++		dphy6_val =
++		    dphy_reg.cl_termen | (dphy6_val << CSI2_DPHY6_CK_SETTLE_SHIFT);
++	} else {
++		dphy2_val = csi->dphy[1];
++		dphy3_val = csi->dphy[2];
++		dphy6_val = csi->dphy[4];
++	}
++
++	dphy5_val = CSI2_DPHY5_LANE_ENA(lanes);
++	dphy5_val = dphy5_val | (dphy5_val << CSI2_DPHY5_LANE_RESC_ENA_SHIFT);
++
++	ctrl0_val = csiphy_readl(csiphy_dev, REG_CSI2_CTRL0);
++	ctrl0_val &= ~(CSI2_C0_LANE_NUM_MASK);
++	ctrl0_val |= CSI2_C0_LANE_NUM(lanes);
++	ctrl0_val |= CSI2_C0_ENABLE;
++	ctrl0_val &= ~(CSI2_C0_VLEN_MASK);
++	ctrl0_val |= CSI2_C0_VLEN;
++
++	//CSI2_DPHY1 must set bit,otherwise may cover someone else's config.
++	/* analog power on */
++	csiphy_set_bit(csiphy_dev, REG_CSI2_DPHY1, CSI2_DHPY1_ANA_PU);
++	csiphy_writel(csiphy_dev, REG_CSI2_DPHY2, dphy2_val);
++	if (!csiphy_readl(csiphy_dev, REG_CSI2_DPHY3))
++		csiphy_writel(csiphy_dev, REG_CSI2_DPHY3, dphy3_val);
++	csiphy_writel(csiphy_dev, REG_CSI2_DPHY5, dphy5_val);
++	csiphy_writel(csiphy_dev, REG_CSI2_DPHY6, dphy6_val);
++	csiphy_writel(csiphy_dev, REG_CSI2_CTRL0, ctrl0_val);
++
++	if (csiphy_dev->is_bifmode)
++		csiphy_set_2to2dphy(csiphy_dev, 1);
++
++	return 0;
++}
++
++static DEFINE_MUTEX(csiphy_list_mutex);
++static LIST_HEAD(csiphy_list);
++struct csiphy_device *csiphy_lookup_by_phandle(struct device *dev, const char *name)
++{
++	struct device_node *csiphy_node = of_parse_phandle(dev->of_node, name, 0);
++	struct csiphy_device *csiphy_dev;
++
++	mutex_lock(&csiphy_list_mutex);
++	list_for_each_entry(csiphy_dev, &csiphy_list, list) {
++		if (csiphy_node == csiphy_dev->dev->of_node) {
++			mutex_unlock(&csiphy_list_mutex);
++			of_node_put(csiphy_node);
++			return csiphy_dev;
++		}
++	}
++	mutex_unlock(&csiphy_list_mutex);
++
++	of_node_put(csiphy_node);
++	return NULL;
++}
++
++static int x1_csiphy_probe(struct platform_device *pdev)
++{
++	struct csiphy_device *csiphy_dev;
++	struct device_node *np = pdev->dev.of_node;
++	int ret;
++
++	pr_debug("%s begin to probe\n", dev_name(&pdev->dev));
++
++	csiphy_dev = devm_kzalloc(&pdev->dev, sizeof(struct csiphy_device), GFP_KERNEL);
++	if (!csiphy_dev) {
++		dev_err(&pdev->dev, "no enough memory\n");
++		return -ENOMEM;
++	}
++
++	ret = of_property_read_u32(np, "cell-index", &pdev->id);
++	if (ret < 0) {
++		dev_err(&pdev->dev, "failed to get alias id, errno %d\n", ret);
++		return ret;
++	}
++
++	/* get mem */
++	csiphy_dev->mem = platform_get_resource_byname(pdev, IORESOURCE_MEM,
++						       "csiphy-regs");
++	if (!csiphy_dev->mem) {
++		dev_err(&pdev->dev, "no mem resource");
++		return -ENODEV;
++	}
++
++	csiphy_dev->base = devm_ioremap(&pdev->dev, csiphy_dev->mem->start,
++					resource_size(csiphy_dev->mem));
++	if (IS_ERR(csiphy_dev->base)) {
++		dev_err(&pdev->dev, "fail to remap iomem\n");
++		return PTR_ERR(csiphy_dev->base);
++	}
++
++#ifdef CONFIG_ARCH_KY
++	/* get clock(s) */
++	csiphy_dev->csiphy_clk = devm_clk_get(&pdev->dev, "csi_dphy");
++	if (IS_ERR(csiphy_dev->csiphy_clk)) {
++		ret = PTR_ERR(csiphy_dev->csiphy_clk);
++		dev_err(&pdev->dev, "failed to get csiphy clock: %d\n", ret);
++		return ret;
++	}
++	csiphy_dev->cphy_reset = devm_reset_control_get_optional(&pdev->dev, "cphy_reset");
++	if (IS_ERR_OR_NULL(csiphy_dev->cphy_reset)) {
++		dev_err(&pdev->dev, "not found core cphy_reset\n");
++		return PTR_ERR(csiphy_dev->cphy_reset);
++	}
++
++#endif
++
++	csiphy_dev->is_bifmode = of_property_read_bool(np, "spacemit,bifmode-enable");
++	atomic_set(&csiphy_dev->usecnt, 0);
++	csiphy_dev->pdev = pdev;
++	csiphy_dev->dev = &pdev->dev;
++	platform_set_drvdata(pdev, csiphy_dev);
++
++	mutex_lock(&csiphy_list_mutex);
++	list_add(&csiphy_dev->list, &csiphy_list);
++	mutex_unlock(&csiphy_list_mutex);
++
++	pr_debug("%s probed", dev_name(&pdev->dev));
++
++	return ret;
++}
++
++static void x1_csiphy_remove(struct platform_device *pdev)
++{
++	struct csiphy_device *csiphy_dev;
++
++	csiphy_dev = platform_get_drvdata(pdev);
++	if (!csiphy_dev) {
++		dev_err(&pdev->dev, "csiphy device is NULL");
++		return;
++	}
++
++	devm_kfree(&pdev->dev, csiphy_dev);
++	pr_debug("%s removed", dev_name(&pdev->dev));
++
++}
++
++static const struct of_device_id x1_csiphy_dt_match[] = {
++	{.compatible = "spacemit,k1-csiphy",.data = NULL },
++	{ },
++};
++
++MODULE_DEVICE_TABLE(of, x1_csiphy_dt_match);
++
++struct platform_driver x1_csiphy_driver = {
++	.driver = {
++			.name = X1_CSIPHY_DRV_NAME,
++			.of_match_table = of_match_ptr(x1_csiphy_dt_match),
++	},
++	.probe = x1_csiphy_probe,
++	.remove = x1_csiphy_remove,
++};
++
++int ccic_csiphy_register(void)
++{
++	return platform_driver_register(&x1_csiphy_driver);
++}
++
++void ccic_csiphy_unregister(void)
++{
++	platform_driver_unregister(&x1_csiphy_driver);
++}
++
++/* module_platform_driver(x1_csiphy_driver); */
++
++MODULE_DESCRIPTION("SpacemiT K1 MIPI CSI-2 D-PHY");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/spacemit/camera/csi/csiphy.h b/drivers/media/platform/spacemit/camera/csi/csiphy.h
+new file mode 100644
+index 000000000..24408ddb6
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/csi/csiphy.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Driver for KY CCIC MIPI D-PHY MODULE
++ *
++ * Copyright(C) 2023 KY Micro Limited.
++ */
++#ifndef __CSIPHY_H__
++#define __CSIPHY_H__
++
++#include "ccic_drv.h"
++#include <linux/io.h>
++#include <linux/clk.h>
++#include <linux/platform_device.h>
++#include <linux/list.h>
++
++struct csiphy_device;
++struct mipi_csi2;
++
++struct csiphy_device *csiphy_lookup_by_phandle(struct device *dev, const char *name);
++int csiphy_stop(struct csiphy_device *csiphy_dev);
++int csiphy_start(struct csiphy_device *csiphy_dev, struct mipi_csi2 *csi);
++
++int ccic_csiphy_register(void);
++void ccic_csiphy_unregister(void);
++#endif /* ifndef __CSIPHY_H__ */
+diff --git a/drivers/media/platform/spacemit/camera/csi/dptc_drv.c b/drivers/media/platform/spacemit/camera/csi/dptc_drv.c
+new file mode 100644
+index 000000000..759d9fc4f
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/csi/dptc_drv.c
+@@ -0,0 +1,747 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * dptc_drv.c - Driver for dptc
++ *
++ * Copyright(C) 2023 KY Micro Limited.
++ */
++
++#ifdef CONFIG_ARCH_ZYNQMP
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/of_device.h>
++#include <linux/i2c.h>
++#include <linux/delay.h>
++
++#include "dptc_drv.h"
++#include "dptc_pll_setting.h"
++
++#define DPTCDELAY_US(us) usleep_range(us, us)
++#define DPTCDELAY_MS(ms) DPTCDELAY_US(ms * 1000)
++
++u8 g_current_function = DPTC_FUNC_LIMIT;
++
++struct s_pll_setting DP_pll_configs[PLL_SSC_LIMIT][PLL_RATE_LIMIT] = {
++	{			/*PLL_SSC_0 */
++		{ 0x27, 0x76, 0x62, 0x3E, 0x20, 0x44, 0x85, 0x42, 0x0},	/*PLL_RATE_1620 */
++		{ 0x76, 0x62, 0x7F, 0x34, 0x20, 0x4B, 0x95, 0x42, 0x0},	/*PLL_RATE_2700 */
++		{ 0x9E, 0xD8, 0x61, 0x45, 0x20, 0x5B, 0xA5, 0x42, 0x0},	/*PLL_RATE_5400 */
++	},
++	{			/*PLL_SSC_5000 */
++		{ 0x27, 0x76, 0x62, 0x3E, 0x2A, 0x44, 0x85, 0x42, 0x0},	/*PLL_RATE_1620 */
++		{ 0x76, 0x62, 0x7F, 0x34, 0x2A, 0x4B, 0x95, 0x42, 0x0},	/*PLL_RATE_2700 */
++		{ 0x9E, 0xD8, 0x61, 0x45, 0x2A, 0x5B, 0xA5, 0x42, 0x0},	/*PLL_RATE_5400 */
++	}
++};
++
++typedef enum {
++	STANDARD_MODE = 0,	/*100Kbps */
++	FAST_MODE,		/*400Kbps */
++	HS_MODE,		/*3.4 Mbps slave/3.3 Mbps master,standard mode when not doing a high speed transfer */
++	HS_MODE_FAST,		/*3.4 Mbps slave/3.3 Mbps master,fast mode when not doing a high speed transfer */
++} I2C_FAST_MODE;
++
++struct x1_twsi_data dptc_i2c_data;
++static DEFINE_MUTEX(cmd_mutex);
++
++u32 swap_n(u32 addr, unsigned int cmdlen)
++{
++	u32 res;
++
++	switch (cmdlen) {
++	case 1:
++		res = addr;
++		break;
++	case 2:
++		res = (addr & 0xff) << 8 | ((addr >> 8) & 0xff);
++		break;
++	case 3:
++		res = (addr & 0xff) << 16 | (addr & 0xff00) | ((addr >> 16) & 0xff);
++		break;
++	case 4:
++		res = (addr & 0xff) << 24 | ((addr & 0xff00) << 8) |
++		      ((addr & 0xff0000) >> 8) | ((addr >> 24) & 0xff);
++		break;
++	default:
++		res = addr;
++		break;
++	}
++
++	return res;
++}
++
++int twsi_write_i2c(struct x1_twsi_data *data)
++{
++	int ret = 0;
++	struct i2c_adapter *adapter;
++	struct i2c_msg msg;
++	u8 val[8];
++	int i, j = 0;
++
++	if (!data || !data->addr || !data->reg_len || !data->val_len) {
++		pr_err("Error: %s, %d", __func__, __LINE__);
++		return -EINVAL;
++	}
++
++	msg.addr = data->addr;
++	msg.flags = 0;
++	msg.len = data->reg_len + data->val_len;
++	msg.buf = val;
++
++	adapter = i2c_get_adapter(data->twsi_no);
++	if (!adapter)
++		return -1;
++
++	mutex_lock(&cmd_mutex);
++	for (i = 0; i < data->reg_len; i++)
++		val[j++] = ((u8 *) (&data->reg))[i];
++	for (i = 0; i < data->val_len; i++)
++		val[j++] = ((u8 *) (&data->val))[i];
++	ret = i2c_transfer(adapter, &msg, 1);
++	if (ret < 0) {
++		mutex_unlock(&cmd_mutex);
++		return ret;
++	}
++	mutex_unlock(&cmd_mutex);
++
++	return ret;
++}
++
++int twsi_read_i2c(struct x1_twsi_data *data)
++{
++	struct i2c_adapter *adapter;
++	struct i2c_msg msg;
++	int ret = 0;
++	u8 val[4];
++
++	if (!data || !data->addr || !data->reg_len || !data->val_len) {
++		pr_err("%s, error param", __func__);
++		return -EINVAL;
++	}
++
++	msg.addr = data->addr;
++	msg.flags = 0;
++	msg.len = data->reg_len;
++	msg.buf = val;
++
++	adapter = i2c_get_adapter(data->twsi_no);
++	if (!adapter)
++		return -1;
++
++	mutex_lock(&cmd_mutex);
++	if (data->reg_len == I2C_8BIT) {
++		val[0] = data->reg & 0xff;
++	} else if (data->reg_len == I2C_16BIT) {
++		val[0] = (data->reg >> 8) & 0xff;
++		val[1] = data->reg & 0xff;
++	}
++	msg.len = data->reg_len;
++	ret = i2c_transfer(adapter, &msg, 1);
++	if (ret < 0) {
++		mutex_unlock(&cmd_mutex);
++		goto err;
++	}
++
++	msg.flags = I2C_M_RD;
++	msg.len = data->val_len;
++	ret = i2c_transfer(adapter, &msg, 1);
++	if (ret < 0) {
++		mutex_unlock(&cmd_mutex);
++		goto err;
++	}
++
++	if (data->val_len == I2C_8BIT)
++		data->val = val[0];
++	else if (data->val_len == I2C_16BIT)
++		data->val = (val[0] << 8) + val[1];
++	else if (data->val_len == I2C_32BIT)
++		data->val = (val[3] << 24) + (val[2] << 16) + (val[1] << 8) + val[0];
++	//pr_info("twsi_read_i2c: val[0]=0x%x,val[1]=0x%x,val[2]=0x%x,val[3]=0x%x\n",val[0],val[1],val[2],val[3]);
++	mutex_unlock(&cmd_mutex);
++
++	return 0;
++
++err:
++	pr_err("Failed reading register 0x%02x!", data->reg);
++	return ret;
++}
++
++void TWSI_Init(I2C_FAST_MODE mode, unsigned int i2c_no)
++{
++	dptc_i2c_data.twsi_no = i2c_no;
++	dptc_i2c_data.addr = 0x6c;
++	dptc_i2c_data.reg_len = 1;	//I2C_8BIT;
++	dptc_i2c_data.val_len = 4;	//I2C_32BIT;
++}
++
++int TWSI_REG_READ_DPTC(u8 i2c_no, u8 slaveaddress, u8 addr)
++{
++	int ret = 0;
++
++	dptc_i2c_data.twsi_no = i2c_no;
++	dptc_i2c_data.addr = slaveaddress;
++	dptc_i2c_data.reg = addr;
++	dptc_i2c_data.val = 0x00;
++	ret = twsi_read_i2c(&dptc_i2c_data);
++	if (ret == 0)
++		return dptc_i2c_data.val;
++	else
++		return -1;
++}
++
++int TWSI_REG_WRITE_DPTC(u8 i2c_no, u8 slaveaddress, u8 addr, u32 data)
++{
++	int ret = 0;
++
++	dptc_i2c_data.twsi_no = i2c_no;
++	dptc_i2c_data.addr = slaveaddress;
++	dptc_i2c_data.reg = addr;
++	dptc_i2c_data.val = data;
++	ret = twsi_write_i2c(&dptc_i2c_data);
++	if (ret == 0)
++		return 1;
++	else
++		return -1;
++}
++
++int TWSI_REG_WRITE_CAM(u8 i2c_no, u8 slaveaddress, u16 addr, u8 data)
++{
++#if 0
++	u32 twsi_param = 0x21;	/*2 byte address, 1 byte data */
++	int ret = 0;
++
++	ret = TWSIput(i2c_no, slaveaddress, addr, data, &twsi_param);
++	if (ret == 0)
++		return 1;
++	else
++		return -1;
++#else
++	return -1;
++#endif
++}
++
++int TWSI_REG_READ_CAM(u8 i2c_no, u8 slaveaddress, u16 addr)
++{
++#if 0
++	u32 twsi_param = 0x21;	/*2 byte address, 1 byte data */
++	int ret = 0;
++
++	ret = TWSIget(i2c_no, slaveaddress, addr, &twsi_param);
++	if (ret == 0)
++		return twsi_param;
++	else
++		return -1;
++#else
++	return -1;
++#endif
++}
++
++static u32 top_read(u8 reg)
++{
++	return TWSI_REG_READ_DPTC(DPTC_I2C_PORT, TOP_SLAVE_ADDR, reg >> 2);
++}
++
++static void top_write(u8 reg, u32 data)
++{
++	//pr_info("DPTC:top_write: 0x%x = 0x%x\r\n", reg, data);
++	TWSI_REG_WRITE_DPTC(DPTC_I2C_PORT, TOP_SLAVE_ADDR, reg >> 2, data);
++}
++
++static void top_set_bits(u8 reg, u32 bits)
++{
++	top_write(reg, top_read(reg) | bits);
++}
++
++static void top_clear_bits(u8 reg, u32 bits)
++{
++	top_write(reg, top_read(reg) & ~bits);
++}
++
++static void top_write_bits(u8 reg, u32 value, u8 shifts, u8 width)
++{
++	u32 reg_val;
++	u32 mask = 0;
++
++	mask = (1 << width) - 1;
++	reg_val = top_read(reg);
++	reg_val &= ~(mask << shifts);
++	reg_val |= (value & mask) << shifts;
++	top_write(reg, reg_val);
++}
++
++u32 top_getverion(void)
++{
++	u32 reg = 0;
++	u32 version = 0;
++
++	pr_info("DPTC:top_getverion ++\r\n");
++	reg = top_read(VERSION_REG);
++	pr_info("DPTC:top_getverion 0x0 = 0x%x\r\n", reg);
++
++	version = reg & 0xFF;
++	pr_info("DPTC:top_getverion version is 0x%x\r\n", version);
++
++	return version;
++}
++
++int32_t top_powerup(void)
++{
++	u32 reg = 0;
++	u32 timeout = 1000;
++
++	pr_info("DPTC:top_powerup ++\r\n");
++
++	reg = top_read(PLL_CTRL);
++	while (0 == (reg & (RCAL_DONE | RCAL_TIMEOUT)) && timeout > 0) {
++		timeout--;
++		DPTCDELAY_US(10);
++		reg = top_read(PLL_CTRL);
++	}
++	if (timeout == 0) {
++		pr_err("DPTC:top_powerup timeout(0x%x)!\r\n", reg);
++		return -1;
++	}
++	pr_info("DPTC:top_powerup OK (0x%x)!\r\n", reg);
++	return 0;
++}
++
++int32_t top_init(u8 func)
++{
++	pr_info("DPTC:top_init ++ (%d)\r\n", func);
++
++	g_current_function = func;
++
++	switch (func) {
++	case DPTC_FUNC_0:	/*DP PHY TEST MODE */
++		top_write(FUNCTION_SEL, 0);
++		top_clear_bits(PLL_CTRL, PLL_CTRL_SEL);	/*DP control pll */
++		top_write(CLK_RESET, 0);	/*reset devices */
++		DPTCDELAY_MS(5);
++		top_write(CLK_RESET, DPC_SW_RST);	/*release DP */
++		break;
++	case DPTC_FUNC_1:	/*DP CONTROLLER + PHY TEST MODE */
++		top_write(FUNCTION_SEL, 1);
++		top_clear_bits(PLL_CTRL, PLL_CTRL_SEL);	/*DP control pll */
++		top_write(CLK_RESET, 0);	/*reset devices */
++		DPTCDELAY_MS(5);
++		top_write(CLK_RESET, DPC_SW_RST);	/*release DP */
++		break;
++	case DPTC_FUNC_2:	/*CSI + DP TEST MODE */
++		top_write(FUNCTION_SEL, 2);
++		top_clear_bits(PLL_CTRL, PLL_CTRL_SEL);	/*DP control pll */
++		top_write(CLK_RESET, 0);	/*reset devices */
++		DPTCDELAY_MS(5);
++		top_write(CLK_RESET, DPC_SW_RST | CSI_SW_RST);	/*release DP & CSI */
++		break;
++	case DPTC_FUNC_3:	/*CSI PHY TEST MODE */
++		top_write(FUNCTION_SEL, 3);
++		top_set_bits(PLL_CTRL, PLL_CTRL_SEL);	/*TOP control pll */
++		top_write(CLK_RESET, 0);	/*reset devices */
++		DPTCDELAY_US(5);
++		top_write(CLK_RESET, CSI_SW_RST | (FROM_PLL << 4));	/*release CSI */
++		break;
++	case DPTC_FUNC_4:	/*DSI PHY TEST MODE */
++		top_write(FUNCTION_SEL, 4);
++		top_set_bits(PLL_CTRL, PLL_CTRL_SEL);	/*TOP control pll */
++		top_write(CLK_RESET, 0);	/*reset devices */
++		DPTCDELAY_US(5);
++		top_write(CLK_RESET, DSI_SW_RST);	/*release DP & DSI */
++		break;
++	default:
++		g_current_function = DPTC_FUNC_LIMIT;
++		pr_err("DPTC:top_sel_func Invalid param(%d)!\r\n", func);
++		return -1;
++	}
++	return 0;
++}
++
++static void top_enable_clks(u32 clks, u32 enable)
++{
++	u32 reg = 0;
++
++	pr_info("top_enable_clks ++ (0x%x, enable=%d)\r\n", clks, enable);
++
++	if (0 != (clks & DP_CLK_DSI))
++		reg |= PLL_CLK_DSI;
++	if (0 != (clks & DP_CLK_CSI))
++		reg |= PLL_CLK_CSI;
++	if (0 != (clks & DP_CLK_LS))
++		reg |= PLL_CLK_LS;
++	if (0 != (clks & DP_CLK_ESC))
++		reg |= PLL_CLK_ESC;
++	if (0 != (clks & DP_CLK_20X_40X))
++		reg |= PLL_CLK_20X_40X;
++
++	if (enable)
++		top_write_bits(PLL_CFG2, reg, 8, 8);
++	else
++		top_clear_bits(PLL_CFG2, reg << 8);
++}
++
++static int top_set_pllrate(u8 freq, u8 ssc)
++{
++	struct s_pll_setting *pll = NULL;
++	u32 reg0 = 0, reg1 = 0, reg2 = 0;
++	u32 reg = 0;
++	u32 timeout = 50;
++
++	pr_info("DP:top_set_pllrate ++ (%d)\r\n", freq);
++
++	if (freq >= PLL_RATE_LIMIT || ssc >= PLL_SSC_LIMIT) {
++		pr_err("DP:top_set_pllrate Invalid param(%d)!\r\n", freq);
++		return -1;
++	}
++
++	pll = &DP_pll_configs[ssc][freq];
++
++	reg0 = (pll->reg3 << 24) | (pll->reg2 << 16) | (pll->reg1 << 8) | pll->reg0;
++	reg1 = (pll->reg7 << 24) | (pll->reg6 << 16) | (pll->reg5 << 8) | pll->reg4;
++	reg2 = pll->reg8;
++
++	/*power down pll */
++	top_clear_bits(PLL_CTRL, PLL_POWER_UP);
++
++	/*config pll */
++	top_write(PLL_CFG0, reg0);
++	top_write(PLL_CFG1, reg1);
++	top_write_bits(PLL_CFG2, reg2, 0, 8);
++
++	/*power up pll */
++	top_set_bits(PLL_CTRL, PLL_POWER_UP);
++
++	/*wait for pll_lk */
++	reg = top_read(PLL_CTRL);
++	while (((reg & PLL_LOCK) != PLL_LOCK) && timeout > 0) {
++		timeout--;
++		DPTCDELAY_US(10);
++		reg = top_read(PLL_CTRL);
++	}
++
++	if (timeout == 0) {
++		pr_err("DP:top_set_pllrate pll lock timeout(0x%x)!\r\n", reg);
++		return -1;
++	}
++	pr_info("DP:top_set_pllrate pll locked at %d KHz\r\n", freq);
++
++	return 0;
++}
++
++int32_t top_pll_init(u32 func)
++{
++	int ret = 0;
++
++	pr_info("top_pll_init (func: %d)+++!\r\n", func);
++
++	switch (func) {
++	case DPTC_FUNC_0:	/*DP PHY TEST MODE */
++		break;
++	case DPTC_FUNC_1:	/*DP CONTROLLER + PHY TEST MODE */
++		break;
++	case DPTC_FUNC_2:	/*CSI + DP TEST MODE */
++		break;
++	case DPTC_FUNC_3:	/*CSI PHY TEST MODE */
++		top_enable_clks(DP_CLK_FUNC3, 1);
++		ret = top_set_pllrate(PLL_RATE_5400, PLL_SSC_0);	//PLL_SSC_5000
++		break;
++	case DPTC_FUNC_4:	/*DSI PHY TEST MODE */
++		break;
++	default:
++		g_current_function = DPTC_FUNC_LIMIT;
++		pr_err("top_pll_init Invalid param(%d)!\r\n", func);
++		return -1;
++	}
++
++	if (ret != 0)
++		pr_info("top_pll_init fail (%d)!\r\n", ret);
++
++	return ret;
++}
++
++static u32 dp_read(u8 reg)
++{
++	return TWSI_REG_READ_DPTC(DPTC_I2C_PORT, DP_SLAVE_ADDR, reg >> 2);
++}
++
++static void dp_write(u8 reg, u32 data)
++{
++	//pr_info("DPTC:top_write: 0x%x = 0x%x\r\n", reg, data);
++	TWSI_REG_WRITE_DPTC(DPTC_I2C_PORT, DP_SLAVE_ADDR, reg >> 2, data);
++}
++
++static void dp_set_bits(u8 reg, u32 bits)
++{
++	dp_write(reg, dp_read(reg) | bits);
++}
++
++static void dp_clear_bits(u8 reg, u32 bits)
++{
++	dp_write(reg, dp_read(reg) & ~bits);
++}
++
++static void dp_write_bits(u8 reg, u32 value, u8 shifts, u8 width)
++{
++	u32 reg_val;
++	u32 mask = 0;
++
++	mask = (1 << width) - 1;
++	reg_val = dp_read(reg);
++	reg_val &= ~(mask << shifts);
++	reg_val |= (value & mask) << shifts;
++	dp_write(reg, reg_val);
++}
++
++static void dp_enable_clks(u32 clks, u32 enable)
++{
++	u32 reg = 0;
++
++	pr_info("DP:DP_enable_clks ++ (0x%x, enable=%d)\r\n", clks, enable);
++
++	if (0 != (clks & DP_CLK_DSI))
++		reg |= PLL_CLK_DSI;
++	if (0 != (clks & DP_CLK_CSI))
++		reg |= PLL_CLK_CSI;
++	if (0 != (clks & DP_CLK_LS))
++		reg |= PLL_CLK_LS;
++	if (0 != (clks & DP_CLK_ESC))
++		reg |= PLL_CLK_ESC;
++	if (0 != (clks & DP_CLK_20X_40X))
++		reg |= PLL_CLK_20X_40X;
++
++	if (enable)
++		dp_write_bits(PHY_CTRL2, reg, 8, 6);
++	else
++		dp_clear_bits(PHY_CTRL2, reg << 8);
++}
++
++static int dp_set_pllrate(u8 freq, u8 ssc)
++{
++	struct s_pll_setting *pll = NULL;
++	u32 reg0 = 0, reg1 = 0, reg2 = 0;
++	u32 reg = 0;
++	u32 timeout = 50;
++
++	pr_info("DP:DP_set_pllrate ++ (%d)\r\n", freq);
++
++	if (freq >= PLL_RATE_LIMIT || ssc >= PLL_SSC_LIMIT) {
++		pr_err("DP:DP_set_pllrate Invalid param(%d)!\r\n", freq);
++		return -1;
++	}
++
++	pll = &DP_pll_configs[ssc][freq];
++	reg0 = (pll->reg3 << 24) | (pll->reg2 << 16) | (pll->reg1 << 8) | pll->reg0;
++	reg1 = (pll->reg7 << 24) | (pll->reg6 << 16) | (pll->reg5 << 8) | pll->reg4;
++	reg2 = pll->reg8;
++
++	/*power down pll */
++	dp_clear_bits(PHY_PU_CTRL, PU_HPD | PU_AUX | PU_LANE1 | PU_LANE0 | PU_PLL);
++
++	/*config pll */
++	dp_write(PHY_CTRL0, reg0);
++	dp_write(PHY_CTRL1, reg1);
++	dp_write_bits(PHY_CTRL2, reg2, 0, 8);
++
++	/*power up pll, aux, hpd */
++	dp_set_bits(PHY_PU_CTRL, PU_HPD | PU_AUX | PU_PLL);
++
++	/*wait for pll_lk */
++	reg = dp_read(PHY_PU_CTRL);
++	while (((reg & PLL_LK) != PLL_LK) && timeout > 0) {
++		timeout--;
++		DPTCDELAY_US(10);
++		reg = dp_read(PHY_PU_CTRL);
++	}
++
++	if (timeout == 0) {
++		pr_err("DP:DP_set_pllrate pll lock timeout(0x%x)!\r\n", reg);
++		return -1;
++	}
++	pr_info("DP:DP_set_pllrate pll locked at %d KHz\r\n", freq);
++
++	return 0;
++}
++
++int32_t dp_init(u32 func)
++{
++	int ret = 0;
++
++	pr_info("DP:DP_init (func: %d)+++!\r\n", func);
++
++	switch (func) {
++	case DPTC_FUNC_0:	/*DP PHY TEST MODE */
++		break;
++	case DPTC_FUNC_1:	/*DP CONTROLLER + PHY TEST MODE */
++		break;
++	case DPTC_FUNC_2:	/*CSI + DP TEST MODE */
++		dp_enable_clks(DP_CLK_ALL, 1);
++		ret = dp_set_pllrate(PLL_RATE_5400, PLL_SSC_5000);
++		break;
++	case DPTC_FUNC_3:	/*CSI PHY TEST MODE */
++		dp_enable_clks(DP_CLK_FUNC3, 1);
++		ret = dp_set_pllrate(PLL_RATE_5400, PLL_SSC_5000);
++		break;
++	case DPTC_FUNC_4:	/*DSI PHY TEST MODE */
++		break;
++	default:
++		g_current_function = DPTC_FUNC_LIMIT;
++		pr_err("EDP:top_sel_func Invalid param(%d)!\r\n", func);
++		return -1;
++	}
++
++	if (ret != 0)
++		pr_err("DP:DP_init fail (%d)!\r\n", ret);
++
++	return ret;
++}
++
++static u32 dptc_csi_read(u8 reg)
++{
++	return TWSI_REG_READ_DPTC(DPTC_I2C_PORT, CSI_SLAVE_ADDR, reg >> 2);
++}
++
++static void dptc_csi_write(u8 reg, u32 data)
++{
++	//pr_info("DPTC:top_write: 0x%x = 0x%x\r\n", reg, data);
++	TWSI_REG_WRITE_DPTC(DPTC_I2C_PORT, CSI_SLAVE_ADDR, reg >> 2, data);
++}
++
++#if 0
++static void dptc_csi_set_bits(u8 reg, u32 bits)
++{
++	dptc_csi_write(reg, dptc_csi_read(reg) | bits);
++}
++
++static void dptc_csi_clear_bits(u8 reg, u32 bits)
++{
++	dptc_csi_write(reg, dptc_csi_read(reg) & ~bits);
++}
++#endif
++static void dptc_csi_write_bits(u8 reg, u32 value, u8 shifts, u8 width)
++{
++	u32 reg_val;
++	u32 mask = 0;
++
++	mask = (1 << width) - 1;
++	reg_val = top_read(reg);
++	reg_val &= ~(mask << shifts);
++	reg_val |= (value & mask) << shifts;
++	dptc_csi_write(reg, reg_val);
++}
++
++void dptc_csi_dphy_setting(u8 lane_num)
++{
++	dptc_csi_write_bits(dptc_csi_phy_ctrl_adr, 0x01, 8, 1);	//analog power on:bit8
++	//bit[31:30] adjust the 25uA bias current for HSRX.  10b:def, 11b:max
++	//bit[18:16] hsrx termination adjustment.
++	dptc_csi_write(dptc_csi_phy_ana_cfg0_adr, 0xa28c8888);	//0xa2848888 //0xe2848888 //0xa2848888
++	dptc_csi_write(dptc_csi_phy_timing_adr, 0x15001500);	//thomaszhang dptc_csi_write_bits(dptc_csi_phy_timing_adr, 0x00000820, 0, 16);// 0x00001501 bit[15:8]:HS_SETTLE, bit[7:0]:HS_TERM_ENA xUI
++
++	if (lane_num == 1)	//bit[3:0]:Lane Enable,Each bit controls each of the MIPI lane
++		dptc_csi_write_bits(dptc_csi_phy_ctrl_adr, 0x11, 0, 8);
++	else if (lane_num == 2)
++		dptc_csi_write_bits(dptc_csi_phy_ctrl_adr, 0x33, 0, 8);
++	else if (lane_num == 4)
++		dptc_csi_write_bits(dptc_csi_phy_ctrl_adr, 0xff, 0, 8);
++}
++
++void dptc_csi_reg_setting(u8 RAW_type, u32 sensor_width, u32 sensor_height,
++			  u8 csi_lanes)
++{
++	u32 csi2_laneend = 0;
++	u32 csi2_eccend = 0;
++	u32 csi2_eot = 0;
++	u32 csi2_parse_error = 0;
++	u32 csi2_vsynclen = 4;
++	u32 csi2_hsynclen = 4;
++//      u32 csi2_ana_pu = 1;
++	u32 csi2_hs_settle = 0x8;
++	u32 csi2_hs_termen = 0x20;
++	u32 csi2_ck_settle = 0x10;
++	u32 csi2_ck_termen = 0x1;
++//      u32 csi2_dsi_mode = 0x0; //1: dsi mode; 0:csi mode
++//      u32 csi2_packet_code = 0x2b;
++//      u32 csi2_hsync_start_code = 0x02;
++//      u32 csi2_vsync_start_code = 0x00;
++
++	dptc_csi_write(dptc_csi_ctrl_adr,
++		       ((csi2_hsynclen << 10) + (csi2_vsynclen << 6) +
++			(csi2_parse_error << 5) + (csi2_eccend << 4) + (csi2_eot << 3) +
++			(csi2_laneend << 2) + (csi_lanes - 1)));
++	dptc_csi_write(dptc_csi_image_size_adr, (sensor_height << 16) + sensor_width);
++
++	dptc_csi_write(dptc_csi_status_adr, 0xffffffff);
++
++//      dptc_csi_write(dptc_csi_phy_ctrl_adr, ((csi2_ana_pu << 8) + (CSI2_DPHY5_LANE_ENA(csi_lanes) << 4) + CSI2_DPHY5_LANE_ENA(csi_lanes)));
++	dptc_csi_write(dptc_csi_phy_timing_adr,
++		       ((csi2_ck_settle << 24) + (csi2_ck_termen << 16) +
++			(csi2_hs_settle << 8) + csi2_hs_termen));
++	dptc_csi_write(dptc_csi_phy_ana_cfg0_adr, 0xa28c8888);
++	dptc_csi_write(dptc_csi_phy_ana_cfg1_adr, 0x00000000);
++	dptc_csi_write(dptc_csi_status_adr, 0xffffffff);
++	dptc_csi_write_bits(dptc_csi_phy_status_adr, 0x7f, 1, 7);	//dptc_csi_write(dptc_csi_phy_status_adr, 0x0000000f);
++//      dptc_csi_write(dptc_csi_sync_code_adr, (csi2_dsi_mode << 24) + (csi2_packet_code << 16) + (csi2_hsync_start_code << 8) + csi2_vsync_start_code);
++	dptc_csi_dphy_setting(csi_lanes);
++}
++
++int DPTC_func3_open(void)
++{
++	s32 ret = 0;
++
++	pr_info("DPTC: DPTC_func3_open enter!\n");
++
++	TWSI_Init(STANDARD_MODE, DPTC_I2C_PORT);	//STANDARD_MODE
++	DPTCDELAY_US(100);	//thomaszhang DPTCDELAY_MS(100);
++
++	ret = top_powerup();
++	if (ret != 0) {
++		pr_err("DPTC: DPTC_func3_open: top_powerup fail!\r\n");
++		return -1;
++	}
++	top_getverion();
++	ret = top_init(DPTC_FUNC_3);
++	if (ret != 0) {
++		pr_err("DPTC: DPTC_func3_open: top_init fail!\r\n");
++		return -1;
++	}
++	ret = top_pll_init(DPTC_FUNC_3);
++	if (ret != 0) {
++		pr_err("DPTC: DPTC_func3_open: top_pll_init fail!\r\n");
++		return -1;
++	}
++
++	return 0;
++}
++
++int DPTC_func3_close(void)
++{
++	return 0;
++}
++
++void dptc_csi_status_handler(u32 idx)
++{
++	u32 irqs, i;
++
++	DPTCDELAY_MS(1000);
++
++	for (i = 0; i <= 0x28; i += 4) {
++		irqs = dptc_csi_read(i);
++		pr_info("dptc_csi_status_adr: 0x%x = 0x%08x\n", i, irqs);
++	}
++
++	for (i = 0; i <= 0x18; i += 4) {
++		irqs = top_read(i);
++		pr_info("top_read: 0x%x = 0x%08x\n", i, irqs);
++	}
++	dptc_csi_write(dptc_csi_status_adr, 0xffffffff);
++	dptc_csi_write_bits(dptc_csi_phy_status_adr, 0x7f, 1, 7);
++}
++
++void dptc_csi_status_read(void)
++{
++	u32 irqs;
++
++	DPTCDELAY_MS(1000);
++
++	irqs = dptc_csi_read(dptc_csi_status_adr);
++	pr_info("dptc_csi_status_adr: 0x%x = 0x%08x\n", dptc_csi_status_adr, irqs);
++}
++#endif
+diff --git a/drivers/media/platform/spacemit/camera/csi/dptc_drv.h b/drivers/media/platform/spacemit/camera/csi/dptc_drv.h
+new file mode 100644
+index 000000000..02581f490
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/csi/dptc_drv.h
+@@ -0,0 +1,110 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * dptc_drv.h
++ *
++ * Copyright (C) 2023 KY Micro Limited
++ */
++
++#ifndef __DPTC_DRV_H__
++#define __DPTC_DRV_H__
++
++#define	DPTC_I2C_PORT	0	//8
++#define	TOP_SLAVE_ADDR	0x30	/*7-bit, 8-bit: 0x60 */
++#define	DP_SLAVE_ADDR	0x31	/*7-bit, 8-bit: 0x62 */
++#define	CSI_SLAVE_ADDR	0x32	/*7-bit, 8-bit: 0x64 */
++
++/* top reg */
++#define	VERSION_REG		0x0
++#define	FUNCTION_SEL	0x4
++#define	PLL_CTRL		0x8
++#define	PLL_CFG0		0xC
++#define	PLL_CFG1		0x10
++#define	PLL_CFG2		0x14
++#define	CLK_RESET		0x18
++
++/*0x8*/
++#define	PLL_CTRL_SEL	BIT(0)
++#define	PLL_POWER_UP	BIT(1)
++#define	RCAL_POWER_UP	BIT(2)
++#define	PLL_LOCK		BIT(3)
++#define	RCAL_DONE		BIT(4)
++#define	RCAL_TIMEOUT	BIT(5)
++
++/*0x18*/
++#define	DSI_SW_RST		BIT(2)
++#define	CSI_SW_RST		BIT(1)
++#define	DPC_SW_RST		BIT(0)
++
++/* DP PLL */
++#define	PHY_SWING_CTRL	0x8C
++#define	PHY_PU_CTRL		0x90
++#define	PHY_CTRL0		0x94
++#define	PHY_CTRL1		0x98
++#define	PHY_CTRL2		0x9C
++
++/*0x90*/
++#define	PHY_PN_SWAP		BIT(30)
++#define	PHY_LANE_SWAP	BIT(29)
++#define	PLL_LK			BIT(28)
++#define	AUX_SINGLE_END	BIT(27)
++#define	PU_HPD			BIT(26)
++#define	PU_AUX			BIT(25)
++#define	PU_PLL			BIT(24)
++#define	PU_LANE1		BIT(21)
++#define	PU_LANE0		BIT(20)
++#define	EN_20B_MODE		BIT(19)
++
++/* csi register */
++#define	dptc_csi_ctrl_adr		0x00
++#define	dptc_csi_image_size_adr	0x04
++#define	dptc_csi_gate_ctrl_adr	0x08
++#define	dptc_csi_status_adr		0x0c
++#define	dptc_csi_phy_ctrl_adr	0x10
++#define	dptc_csi_phy_timing_adr	0x14
++#define	dptc_csi_phy_ana_cfg0_adr	0x18
++#define	dptc_csi_phy_ana_cfg1_adr	0x1c
++#define	dptc_csi_phy_status_adr		0x20
++#define	dptc_csi_sync_code_adr		0x24
++#define	dptc_csi_mem_cfg_adr		0x28
++
++#define	CSI2_DPHY5_LANE_ENA(n)	((1 << (n)) - 1)
++
++enum {
++	DPTC_FUNC_0,		/*DP PHY TEST MODE */
++	DPTC_FUNC_1,		/*DP CONTROLLER + PHY TEST MODE */
++	DPTC_FUNC_2,		/*CSI + DP TEST MODE */
++	DPTC_FUNC_3,		/*CSI PHY TEST MODE */
++	DPTC_FUNC_4,		/*DSI PHY TEST MODE */
++	DPTC_FUNC_LIMIT,
++};
++
++typedef enum {
++	FROM_PLL = 0,
++	FROM_PAD = 1,
++	FROM_REF_CLK = 2,
++	FROM_RESERVE,
++} CSI_ESC_CLK_SEL;
++
++struct x1_twsi_data {
++	u8 twsi_no;
++	u8 reg_len;		/* byte num */
++	u8 val_len;		/* byte num */
++	u8 addr;		/* 7 bit i2c address */
++	u16 reg;
++	u32 val;
++};
++
++enum sensor_i2c_len {
++	I2C_8BIT = 1,
++	I2C_16BIT = 2,
++	I2C_24BIT = 3,
++	I2C_32BIT = 4,
++};
++
++u32 top_getverion(void);
++int DPTC_func3_open(void);
++int DPTC_func3_close(void);
++void dptc_csi_status_handler(u32 idx);
++void dptc_csi_reg_setting(u8 RAW_type, u32 sensor_width, u32 sensor_height,
++			  u8 csi_lanes);
++#endif /* ifndef __DPTC_DRV_H__ */
+diff --git a/drivers/media/platform/spacemit/camera/csi/dptc_pll_setting.h b/drivers/media/platform/spacemit/camera/csi/dptc_pll_setting.h
+new file mode 100644
+index 000000000..61229f057
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/csi/dptc_pll_setting.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * dptc_pll_setting.h - pll setting for dptc
++ *
++ * Copyright (C) 2023 KY Micro Limited
++ */
++
++#ifndef DPTC_PLL_SETTING_H_
++#define DPTC_PLL_SETTING_H_
++
++enum {
++	PLL_RATE_1620,
++	PLL_RATE_2700,
++	PLL_RATE_5400,
++	PLL_RATE_LIMIT
++};
++
++enum {
++	PLL_SSC_0,
++	PLL_SSC_5000,
++	PLL_SSC_LIMIT,
++};
++
++enum {
++	DP_CLK_DSI	= 0x1,
++	DP_CLK_CSI	= 0x2,
++	DP_CLK_LS	= 0x4,
++	DP_CLK_ESC	= 0x8,
++	DP_CLK_20X_40X	= 0x10,
++	DP_CLK_LIMIT
++};
++
++#define DP_CLK_ALL		(DP_CLK_DSI|DP_CLK_CSI|DP_CLK_LS|DP_CLK_ESC|DP_CLK_20X_40X)
++#define DP_CLK_FUNC3	DP_CLK_ESC	//(DP_CLK_CSI|DP_CLK_LS|DP_CLK_ESC)//(DP_CLK_CSI|DP_CLK_ESC)
++
++#define PLL_CLK_20X_40X	BIT(1)
++#define PLL_CLK_ESC		BIT(2)
++#define PLL_CLK_LS		BIT(3)
++#define PLL_CLK_CSI		BIT(4)
++#define PLL_CLK_DSI		BIT(5)
++
++struct s_pll_setting {
++	uint8_t reg0;
++	uint8_t reg1;
++	uint8_t reg2;
++	uint8_t reg3;
++	uint8_t reg4;
++	uint8_t reg5;
++	uint8_t reg6;
++	uint8_t reg7;
++	uint8_t reg8;
++	uint8_t reserved1;
++	uint16_t reserved2;
++};
++
++#endif /*DPTC_PLL_SETTING_H_ */
+-- 
+2.47.3
+

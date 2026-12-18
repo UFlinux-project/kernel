@@ -1,0 +1,29 @@
+From ed6db52954f293b16e3c5a995ae7ea9ff17ede07 Mon Sep 17 00:00:00 2001
+From: RV2 port <port@uflinux>
+Date: Fri, 18 Dec 2026 18:46:34 +0000
+Subject: [PATCH 26/26] riscv: configs: rv2: build the K1 display driver
+
+The board description now enables the HDMI output, so the defconfig builds the
+driver that drives it. DRM is a module in this configuration, so the driver
+follows it as a module.
+
+(cherry picked from commit aa4848b3058abe47334389c1a70efb22f1e02acd)
+---
+ arch/riscv/configs/rv2_defconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
+index e6c071a8a..6be8672ef 100644
+--- a/arch/riscv/configs/rv2_defconfig
++++ b/arch/riscv/configs/rv2_defconfig
+@@ -210,6 +210,7 @@ CONFIG_DRM=m
+ CONFIG_DRM_POWERVR=m
+ CONFIG_DRM_NOUVEAU=m
+ CONFIG_DRM_RADEON=m
++CONFIG_DRM_SPACEMIT_K1_DISPLAY=m
+ CONFIG_DRM_SUN4I=m
+ CONFIG_DRM_VIRTIO_GPU=m
+ CONFIG_FB=y
+-- 
+2.47.3
+

@@ -1,17 +1,17 @@
-From 0a93aed53c551852f289222a0fea83ea936795b0 Mon Sep 17 00:00:00 2001
-From: UFlinux <build@uflinux>
-Date: Fri, 18 Dec 2026 17:53:27 +0000
-Subject: [RV2 patchset 4/4] riscv: configs: add rv2_defconfig
+From e7beea30f51e5bbe49330ebeb0ed88567dff9cfd Mon Sep 17 00:00:00 2001
+From: RV2 port <build@uflinux>
+Date: Fri, 18 Dec 2026 18:37:09 +0000
+Subject: [PATCH 06/26] riscv: configs: add rv2_defconfig
 
-The vendor recipe builds the RV2 from a downloaded vendor .config. Replace that
-with a defconfig in the tree: the generic RISC-V defconfig plus what this board
-needs, so the configuration is reviewable, diffs against upstream, and survives a
-version bump without a human re-merging 9500 lines.
+The vendor recipe builds the RV2 from a downloaded .config that no one reviews.
+Replace that with a defconfig in the tree: the generic RISC-V defconfig plus what
+this board needs, so the configuration is reviewable, diffs against upstream, and
+survives a version bump without a human re-merging 9500 lines.
 
 On top of the base defconfig this turns on the K1 platform drivers (pinctrl,
-reset, EMAC, SD host, I2C, SPI, QSPI flash, PDMA, thermal sensor, PCIe and USB
-PHYs, DWC3, PWM, P1 PMIC with its regulators, RTC and restart handler), the
-in-tree Wi-Fi and Bluetooth stack for the AP6256, the I2S controller with the
+reset, EMAC, SD hosts, I2C, SPI, QSPI flash, PDMA, thermal sensor, watchdog, PCIe
+and USB PHYs, DWC3, PWM, P1 PMIC with its regulators, RTC and restart handler),
+the in-tree Wi-Fi and Bluetooth stack for the AP6256, the I2S controller with the
 ES8323 codec and a simple-audio-card, the EEPROM and ONIE TLV layout that supply
 the MAC addresses, GPIO LEDs, CMA for the display and codec buffers, and the
 powervr DRM driver for the GPU.
@@ -21,16 +21,16 @@ which already sets them for every flavour.
 
 Upstream status: vendor-only, not for submission.
 ---
- arch/riscv/configs/rv2_defconfig | 333 +++++++++++++++++++++++++++++++
- 1 file changed, 333 insertions(+)
+ arch/riscv/configs/rv2_defconfig | 334 +++++++++++++++++++++++++++++++
+ 1 file changed, 334 insertions(+)
  create mode 100644 arch/riscv/configs/rv2_defconfig
 
 diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
 new file mode 100644
-index 000000000..c84c4c0cb
+index 000000000..5d3632fca
 --- /dev/null
 +++ b/arch/riscv/configs/rv2_defconfig
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,334 @@
 +CONFIG_SYSVIPC=y
 +CONFIG_POSIX_MQUEUE=y
 +CONFIG_NO_HZ_IDLE=y
@@ -222,6 +222,7 @@ index 000000000..c84c4c0cb
 +CONFIG_SPACEMIT_K1_TSENSOR=y
 +CONFIG_WATCHDOG=y
 +CONFIG_SUNXI_WATCHDOG=y
++CONFIG_SPACEMIT_K1_WATCHDOG=y
 +CONFIG_MFD_AXP20X_I2C=y
 +CONFIG_REGULATOR=y
 +CONFIG_REGULATOR_FIXED_VOLTAGE=y

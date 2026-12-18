@@ -1,0 +1,221 @@
+From 49a90f0477130cfd7f50e2c9b58f2e288f80f910 Mon Sep 17 00:00:00 2001
+From: RV2 port <port@uflinux>
+Date: Fri, 18 Dec 2026 18:46:10 +0000
+Subject: [PATCH 25/26] riscv: dts: spacemit: add the K1 display pipeline
+
+The upstream K1 description has no display nodes at all, so the DRM driver has
+nothing to bind to. The addresses, interrupts and clock and reset indices are
+those of the vendor x1-hdmi.dtsi and x1-lcd.dtsi; the vendor properties that
+only fed its own driver (pipeline-id, ip, type, dev-id, the
+clk,pm-runtime,no-sleep hint, ky-dpu-auto-fc and friends) are left out, and the
+link from a pipeline to the interface it feeds is a DT graph instead of the
+vendor's phandle walk.
+
+Both pipelines and both interfaces stay disabled in k1.dtsi. Two things the
+vendor nodes had are not carried over, because the bindings they would need do
+not exist in this tree: the power domain of the LCD and HDMI blocks (there is no
+K1 power-domain header here), and the interconnect path to the DRAM. The LCD core
+reset the vendor called RESET_LCD is the bit the upstream reset driver calls
+RESET_DPU_HCLK, so it is wired to that.
+
+On the Orange Pi RV2 only the HDMI path is enabled, which is what the vendor
+board file did. Two differences there:
+
+  - no reserved-memory region for the page tables and command lists of the DPU.
+    The vendor carved 768 KiB out at 0x2ff40000; the driver attaches a region if
+    the board gives it one and falls back to the DMA API otherwise, which is what
+    happens here. A board that needs the addresses pinned adds the node itself;
+  - no pinctrl on the HDMI node. The vendor set a pinctrl_hdmi_0 group, and the
+      upstream K1 pin function description has no HDMI group to point at.
+
+The DSI pipeline is left disabled and no panel is described: the RV2 has the
+MIPI connector, but the vendor enabled it only on its own reference board, and
+the panel would need the vendor mode properties the host driver reads.
+
+(cherry picked from commit 7d47901c3592407516c4bfbb61c6d4b1e5d95a06)
+---
+ .../boot/dts/spacemit/k1-orangepi-rv2.dts     |  17 +++
+ arch/riscv/boot/dts/spacemit/k1.dtsi          | 118 +++++++++++++++++-
+ 2 files changed, 134 insertions(+), 1 deletion(-)
+
+diff --git a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+index 1ad848be0..c8c31cbcc 100644
+--- a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+@@ -156,6 +156,23 @@ &cpu_7 {
+ 	cpu-supply = <&buck1_0v9>;
+ };
+ 
++&display {
++	/*
++	 * The vendor board file also points the pipeline at a 768 KiB region
++	 * reserved for the page tables and command lists of the DPU; without
++	 * one the driver allocates them from the page allocator.
++	 */
++	status = "okay";
++};
++
++&dpu_hdmi {
++	status = "okay";
++};
++
++&hdmi {
++	status = "okay";
++};
++
+ &emmc {
+ 	bus-width = <8>;
+ 	mmc-hs400-1_8v;
+diff --git a/arch/riscv/boot/dts/spacemit/k1.dtsi b/arch/riscv/boot/dts/spacemit/k1.dtsi
+index f48f2fa17..2759f0036 100644
+--- a/arch/riscv/boot/dts/spacemit/k1.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k1.dtsi
+@@ -439,6 +439,16 @@ cluster1-crit {
+ 		};
+ 	};
+ 
++	display: display-subsystem {
++		compatible = "spacemit,k1-display";
++		/*
++		 * Both pipelines are listed and a board enables the one it
++		 * wires: the driver binds one pipeline per display device.
++		 */
++		spacemit,pipelines = <&dpu_hdmi>, <&dpu_dsi>;
++		status = "disabled";
++	};
++
+ 	soc {
+ 		compatible = "simple-bus";
+ 		interrupt-parent = <&plic>;
+@@ -476,6 +486,91 @@ jpeg: video-codec@c02f8000 {
+ 			status = "disabled";
+ 		};
+ 
++		/*
++		 * Display pipeline feeding the MIPI DSI host. The vendor
++		 * pipeline drives a writeback engine too, which is left out
++		 * here because no driver for it is ported.
++		 */
++		dpu_dsi: dpu@c0340000 {
++			compatible = "spacemit,k1-dpu-dsi";
++			reg = <0x0 0xc0340000 0x0 0x2a000>;
++			interrupts = <90>, <89>;
++			interrupt-names = "online", "offline";
++			clocks = <&syscon_apmu CLK_DPU_PXCLK>,
++				 <&syscon_apmu CLK_DPU_MCLK>,
++				 <&syscon_apmu CLK_DPU_HCLK>,
++				 <&syscon_apmu CLK_DPU_ESC>,
++				 <&syscon_apmu CLK_DPU_BIT>;
++			clock-names = "pxclk", "mclk", "hclk", "escclk", "bitclk";
++			resets = <&syscon_apmu RESET_MIPI>,
++				 <&syscon_apmu RESET_DPU_MCLK>,
++				 <&syscon_apmu RESET_DPU_HCLK>,
++				 <&syscon_apmu RESET_DPU_ESC>;
++			reset-names = "dsi", "mclk", "lcd", "esc";
++			spacemit,min-mclk = <40960000>;
++			/*
++			 * The vendor pipeline also moves the LCD core through a
++			 * power domain, which has no binding yet.
++			 */
++			status = "disabled";
++
++			port {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				dpu_dsi_out: endpoint@0 {
++					reg = <0>;
++					remote-endpoint = <&dsi_in>;
++				};
++			};
++		};
++
++		hdmi: hdmi@c0400500 {
++			compatible = "spacemit,k1-hdmi";
++			reg = <0x0 0xc0400500 0x0 0x200>,
++			      <0x0 0xd4282c00 0x0 0x200>;
++			reg-names = "ctrl", "phy";
++			interrupts = <136>;
++			clocks = <&syscon_apmu CLK_HDMI>;
++			clock-names = "hmclk";
++			resets = <&syscon_apmu RESET_HDMI>;
++			reset-names = "hdmi";
++			status = "disabled";
++
++			port {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				hdmi_in: endpoint@0 {
++					reg = <0>;
++					remote-endpoint = <&dpu_hdmi_out>;
++				};
++			};
++		};
++
++		/* Display pipeline feeding the HDMI transmitter. */
++		dpu_hdmi: dpu@c0440000 {
++			compatible = "spacemit,k1-dpu-hdmi";
++			reg = <0x0 0xc0440000 0x0 0x2a000>;
++			interrupts = <139>, <138>;
++			interrupt-names = "online", "offline";
++			clocks = <&syscon_apmu CLK_HDMI>;
++			clock-names = "hmclk";
++			resets = <&syscon_apmu RESET_HDMI>;
++			reset-names = "hdmi";
++			status = "disabled";
++
++			port {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				dpu_hdmi_out: endpoint@0 {
++					reg = <0>;
++					remote-endpoint = <&hdmi_in>;
++				};
++			};
++		};
++
+ 		vpu: video-codec@c0500000 {
+ 			compatible = "spacemit,k1-vpu";
+ 			reg = <0x0 0xc0500000 0x0 0x10000>;
+@@ -495,7 +590,6 @@ socinfo: soc-info {
+ 			compatible = "spacemit,k1-socinfo";
+ 			status = "disabled";
+ 		};
+-
+ 		syscon_rcpu: system-controller@c0880000 {
+ 			compatible = "spacemit,k1-syscon-rcpu";
+ 			reg = <0x0 0xc0880000 0x0 0x2048>;
+@@ -932,6 +1026,28 @@ pll: clock-controller@d4090000 {
+ 			#clock-cells = <1>;
+ 		};
+ 
++		/*
++		 * MIPI DSI host. Its D-PHY shares the register window of the
++		 * host, so the host driver drives the PHY as well. The MIPI top
++		 * block in front of the host is undocumented, but the pipeline
++		 * does not deliver data without it. A panel node is expected as
++		 * a child of this node.
++		 */
++		dsi: dsi@d421a800 {
++			compatible = "spacemit,k1-dsi";
++			reg = <0x0 0xd421a800 0x0 0x200>,
++			      <0x0 0xd421a1a8 0x0 0x20>;
++			reg-names = "host", "top";
++			interrupts = <95>;
++			status = "disabled";
++
++			port {
++				dsi_in: endpoint {
++					remote-endpoint = <&dpu_dsi_out>;
++				};
++			};
++		};
++
+ 		syscon_apmu: system-controller@d4282800 {
+ 			compatible = "spacemit,k1-syscon-apmu";
+ 			reg = <0x0 0xd4282800 0x0 0x400>;
+-- 
+2.47.3
+

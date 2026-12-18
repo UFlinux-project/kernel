@@ -1,0 +1,203 @@
+From bbd76ccec62f0644716c01dbf54bce054ec1538e Mon Sep 17 00:00:00 2001
+From: RV2 port <port@uflinux>
+Date: Fri, 18 Dec 2026 18:21:35 +0000
+Subject: [PATCH 09/26] Documentation: media: document the K1 codec stack
+ decisions
+
+Of the three K1 multimedia blocks, one now has an in-tree driver and two do not, and
+in both of the latter cases the reason is a judgement about the userspace ABI rather
+than missing code. Write that down, along with what the JPEG driver does and does not
+guarantee:
+
+  - k1-jpeg: formats, quality control, how to drive it from userspace, and the fact
+    that the encode pipeline bit layouts are reconstructed from the i.MX6 JPU and are
+    unverified on K1 hardware (the vendor kernel never programmed them in C).
+  - v2d: a 2D engine, not a video decoder as its location in the vendor tree
+    suggests, with a misc-device write() task ABI and dma-fence synchronisation.
+    Porting it needs a decision about what it should become upstream, so it stays
+    out of tree with a disabled node.
+  - vpu_x1: a VeriSilicon VX core behind the "mvx" client library, about 32k lines,
+    firmware-driven, with its own V4L2 frontend. The path there is a new driver on
+    the stateless uAPI, not a port.
+
+End with the list of what has to come from SpacemiT for any of this to be finished:
+register manuals, the linlon-*.fwb firmware binaries under a redistribution licence,
+the firmware command protocol, and a power-domain provider.
+
+Upstream status: new, documentation only.
+
+(cherry picked from commit 5dbcad080096e6a0e97cafa26fa8dfa7dd674814)
+---
+ .../admin-guide/media/spacemit-k1-codec.rst   | 147 ++++++++++++++++++
+ .../admin-guide/media/v4l-drivers.rst         |   1 +
+ 2 files changed, 148 insertions(+)
+ create mode 100644 Documentation/admin-guide/media/spacemit-k1-codec.rst
+
+diff --git a/Documentation/admin-guide/media/spacemit-k1-codec.rst b/Documentation/admin-guide/media/spacemit-k1-codec.rst
+new file mode 100644
+index 000000000..de415af2d
+--- /dev/null
++++ b/Documentation/admin-guide/media/spacemit-k1-codec.rst
+@@ -0,0 +1,147 @@
++.. SPDX-License-Identifier: GPL-2.0
++
++==========================
++SpacemiT K1 video codec
++==========================
++
++The SpacemiT K1 has three blocks related to image and video processing.
++Only one of them currently has a driver in this tree; this document
++records what the vendor kernel did with each block, what is here now,
++and what is needed to finish the job.
++
++======================  ============  =============================  ====================
++Block                   Register base Vendor driver                  Status in this tree
++======================  ============  =============================  ====================
++JPEG codec ("JPU")      0xc02f8000    ``drivers/soc/ky/jpu``         ``k1-jpeg``, in tree
++2D engine ("v2d")       0xc0100000    ``drivers/soc/ky/v2d``         out of tree, deferred
++Video codec ("VPU")     0xc0500000    ``drivers/media/platform/ky``  out of tree, deferred
++======================  ============  =============================  ====================
++
++All three nodes are described in ``k1.dtsi``.  Only the JPEG node is
++enabled, on the boards that have an in-tree driver for it; the other two
++are ``status = "disabled"`` until they have drivers.
++
++JPEG encoder: k1-jpeg
++=====================
++
++The block SpacemiT calls JPU is a Chipidea/VeriSilicon NetMedia MJPEG
++core with a small local MMU (TBU) in front of it.  ``k1-jpeg`` drives it
++as an ordinary V4L2 mem2mem JPEG encoder, so any userspace that speaks
++the V4L2 API can use it; no SpacemiT library is involved.
++
++Supported formats::
++
++    OUTPUT   NV12, NV21, YUV420M, YUYV, UYVY
++    CAPTURE  JPEG
++
++Up to 4096x4096, four buffers per queue, one frame per job.  Quality is
++set with ``VIDIOC_S_JPEGCOMP`` (0-100, default 80); the driver generates
++the quantisation tables from the standard Annex K table and always
++writes the standard Huffman tables.
++
++Example, encoding a camera frame::
++
++    gst-launch-1.0 v4l2src device=/dev/video0 ! \
++        video/x-raw,format=NV12,width=1920,height=1080 ! \
++        v4l2jpegenc ! jpegdec ! videoconvert ! autovideosink
++
++The same node works with ``ffmpeg -f v4l2 -pixel_format nv12 -c:v mjpeg``
++and with ``v4l2-ctl --stream-mmap``.
++
++The register offsets come from the vendor tree, but the vendor kernel
++never programmed the encode pipeline: a closed-source userspace library
++did that through an ``mmap()`` of the register block.  The pipeline bit
++layouts in ``k1-jpeg-regs.h`` are therefore reconstructed from the same
++IP core on i.MX6 (``mxc_jpu``, later the staging ``psdm-jpu`` driver)
++and are marked ``VQ`` there.  The driver builds and its buffer handling
++is sound, but **no encode has been checked against real hardware yet**;
++expect to correct those field definitions during bring-up.
++
++Deferred for this driver: MJPEG decode, the core's scaler and rotation
++unit, RGB input formats, and runtime PM.
++
++2D engine: v2d
++==============
++
++Despite the name, ``v2d`` is not a video decoder.  It is a 2D engine:
++layer composition with scaling, rotation, colour-space conversion, alpha
++blending, and support for an Arm frame-buffer-compressed source.  The
++vendor driver (``drivers/soc/ky/v2d``, about 3600 lines) registers a
++misc device and takes a task description in ``write()``:
++``V2D_SUBMIT_TASK_S`` names the source and destination buffers as
++dma-buf or GEM handles, lists the layers, and the driver returns
++acquire and complete dma-fence file descriptors for synchronisation.
++
++That is a GPU-style ABI, aimed at a closed userspace composition library
++that pairs with the vendor's Android graphics stack.  It does not map
++onto DRM (there is no CRTC or plane model, and the display path is
++already covered by the vendor DRM driver) or onto V4L2.  Porting it
++means deciding what it should become upstream - a DRM writeback/plane
++driver, a ``dma-buf`` filter driver, or nothing at all if the display
++pipeline ends up doing the compositing - which is a design decision that
++needs the register manual and a user.  It is therefore kept out of tree
++unchanged for now, and the DT node is disabled.
++
++Video codec: vpu_x1
++===================
++
++The block at 0xc0500000 is a VeriSilicon VX core (VC8000 family:
++decoder, encoder, and a post-processing/GWE unit).  The vendor driver is
++``drivers/media/platform/ky/vpu_x1``, about 32000 lines: the VeriSilicon
++"mvx" client library, a scheduler, per-HW-revision register files, and a
++V4L2 frontend (``if/v4l2``) with its own ioctl set and its own control
++IDs.  The core is firmware-driven: firmware is requested per codec and
++direction from ``linlon-<hwid>-<rev>-<patch>/<codec>dec.fwb`` and
++``.../<codec>enc.fwb``, i.e. the hardware does nothing until a
++SpacemiT-provided binary is loaded.  The rest of
++``drivers/media/platform/ky`` (``camera``, ``virtual_camera``) is the
++camera pipeline - CSI receiver, ISP, pixel processor and sensor glue -
++and is not part of the codec stack.
++
++Keeping this driver in tree as-is is not practical:
++
++* it is a second, parallel V4L2 codec API.  Upstream has one way to
++  expose a hardware video codec, the stateless decoder and
++  ``V4L2_CID_MPEG_*`` encoder uAPI with the request API; the mvx
++  frontend predates it and reimplements buffer and control handling on
++  its own, using internal videobuf2 and V4L2 symbols that are not
++  exported to modules.
++* the encoder path exposes VeriSilicon-specific controls (ROI
++  regions, per-slice configuration, intra-refresh) that need to be
++  expressed as upstream control IDs.
++* the firmware interface is a private command protocol, so the driver
++  cannot be split into the small core driver upstream expects without
++  the firmware ABI being documented.
++
++The realistic path is a new driver for the upstream stateless uAPI,
++using the mvx tree as the reference for the register protocol, rather
++than a port.  Until then the vendor tree keeps building it out of tree;
++the DT node is present and disabled so that the hardware description is
++not lost.
++
++What is needed from SpacemiT
++============================
++
++``k1-jpeg``
++    The JPU register manual, or permission to redistribute the register
++    header from the vendor userspace library, so the ``VQ`` marked bit
++    layouts in ``k1-jpeg-regs.h`` can be confirmed instead of inferred.
++    Access to a board for a bring-up session would be enough to close
++    the rest.
++
++``v2d``
++    The register manual and a statement of intent: is this block meant
++    to be used by the display pipeline, or by a userspace compositor?
++    Without that, no in-tree driver shape can be chosen.
++
++Video codec
++    The ``linlon-*.fwb`` firmware binaries under a redistribution
++    licence (they are currently only in the vendor filesystem image),
++    and the firmware command protocol documentation.  With those two,
++    an upstream stateless-codec driver is a well-understood job.
++
++All three blocks
++    A power-domain provider for K1.  The vendor nodes reference
++    ``X1_PMU_VPU_PWR_DOMAIN`` and ``X1_PMU_ISP_PWR_DOMAIN``; upstream
++    has no pmu domain driver yet, so the codec drivers here rely on
++    resets alone and cannot power-cycle the blocks at runtime.
+diff --git a/Documentation/admin-guide/media/v4l-drivers.rst b/Documentation/admin-guide/media/v4l-drivers.rst
+index 4621eae9f..02e0a7965 100644
+--- a/Documentation/admin-guide/media/v4l-drivers.rst
++++ b/Documentation/admin-guide/media/v4l-drivers.rst
+@@ -34,6 +34,7 @@ Video4Linux (V4L) driver-specific documentation
+ 	si470x
+ 	si4713
+ 	si476x
++	spacemit-k1-codec
+ 	vimc
+ 	visl
+ 	vivid
+-- 
+2.47.3
+

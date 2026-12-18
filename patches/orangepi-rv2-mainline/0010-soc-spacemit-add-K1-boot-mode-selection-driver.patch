@@ -1,0 +1,350 @@
+From 159a74e1bd0f6a1b90c10c9e2d3802ebc323fe39 Mon Sep 17 00:00:00 2001
+From: RV2 port <port@uflinux>
+Date: Fri, 18 Dec 2026 18:04:17 +0000
+Subject: [PATCH 10/26] soc: spacemit: add K1 boot mode selection driver
+
+The vendor tree the Orange Pi RV2 support came from keeps its SoC support
+code in drivers/soc/ky/. Every file in there was compared against what
+upstream already has before anything was ported. This commit creates
+drivers/soc/spacemit/ and ports the one piece of that code which is
+genuinely missing, the boot mode hand-off of ky_reboot.c. The rest of the
+list, for the record:
+
+  ky_lid.c        dropped. gpio-keys already describes and implements a
+                  GPIO lid switch (linux,input-type = <EV_SW>,
+                  linux,input-code = <SW_LID>, wakeup-source), and no
+                  vendor board ever enabled a ky,x1-lid node, so the
+                  driver never ran. K1 has no firmware LID path that
+                  could make it unnecessary either: the SoC boots from DT
+                  only, and neither OpenSBI nor U-Boot registers an input
+                  device for a lid.
+  ky-rf/          dropped. The RV2 module is powered by mmc-pwrseq-simple,
+                  its host wake line is a brcmfmac interrupt and its BT
+                  reset is hci_bcm's shutdown-gpios. What ky-rf adds on
+                  top is IO/VDD voltage selection and pulse style
+                  power-key sequences, which no K1 board needs.
+  x1-dma-range.c  dropped. An empty probe() shell whose only job was to
+                  bind the vendor's ky-dram-bus nodes. Upstream k1.dtsi
+                  describes the same windows as dma-ranges on simple-bus
+                  nodes, which of_dma_configure() reads with no driver at
+                  all.
+  ky-socinfo.c    ported in the next commit.
+  pm_domain/, pm/ not ported; the pmdomain series posted upstream covers
+                  the domains themselves but none of the QoS or
+                  suspend-time register handling.
+  ddr-bw/         deferred, 1.6k lines of DDRC counters which belong in a
+                  perf DDR PMU rather than in a devfreq provider.
+
+ky_reboot.c registers a restart handler that compares the reboot command
+against "fastboot" and "uboot" and writes a magic value into a scratch
+register in the APMU, so that the BootROM comes back in its USB flashing
+mode or the bootloader stops in its shell. Restart and power off are not
+its business: K1 boards restart and power off through the P1 PMIC
+(spacemit-p1-reboot.c) or through the SBI SRST extension, and a series
+posted to linux-pm in November 2026 proposes to drop even the PMIC driver
+for that reason. The only gap is therefore the boot mode hand-off, and
+upstream has a place for exactly that. The reboot-mode framework parses
+mode-* properties, lists the modes under /sys/class/reboot-mode/ and
+writes the magic from a reboot notifier, which is what the vendor driver
+open coded, and it gives user space one interface for the reboot reason
+hand-off the vendor driver had no way to express.
+
+syscon-reboot-mode cannot be used for it: the register lives at APMU
+offset 0x790, while the APMU node is owned by the CCU driver, whose reg
+window ends at 0xd4282c00 and which registers no syscon regmap. A driver
+with its own four byte window keeps the register described in one place,
+instead of adding a second, overlapping syscon node for the same block.
+
+With this, "reboot fastboot" on the RV2 puts the board back into the
+BootROM so the SPI NOR can be reprogrammed over USB.
+
+Signed-off-by: RV2 port <port@uflinux>
+(cherry picked from commit 1303e3f0df3388b42b7243a971e14c76409719bb)
+---
+ .../power/reset/spacemit,k1-reboot-mode.yaml  | 61 +++++++++++++++
+ .../boot/dts/spacemit/k1-orangepi-rv2.dts     |  8 ++
+ arch/riscv/boot/dts/spacemit/k1.dtsi          | 12 +++
+ arch/riscv/configs/rv2_defconfig              |  2 +
+ drivers/soc/Kconfig                           |  1 +
+ drivers/soc/Makefile                          |  1 +
+ drivers/soc/spacemit/Kconfig                  | 24 ++++++
+ drivers/soc/spacemit/Makefile                 |  2 +
+ .../soc/spacemit/spacemit-k1-reboot-mode.c    | 78 +++++++++++++++++++
+ 9 files changed, 189 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/power/reset/spacemit,k1-reboot-mode.yaml
+ create mode 100644 drivers/soc/spacemit/Kconfig
+ create mode 100644 drivers/soc/spacemit/Makefile
+ create mode 100644 drivers/soc/spacemit/spacemit-k1-reboot-mode.c
+
+diff --git a/Documentation/devicetree/bindings/power/reset/spacemit,k1-reboot-mode.yaml b/Documentation/devicetree/bindings/power/reset/spacemit,k1-reboot-mode.yaml
+new file mode 100644
+index 000000000..85d36cbcc
+--- /dev/null
++++ b/Documentation/devicetree/bindings/power/reset/spacemit,k1-reboot-mode.yaml
+@@ -0,0 +1,61 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/power/reset/spacemit,k1-reboot-mode.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: SpacemiT K1 boot mode selection
++
++maintainers:
++  - Yixun Lan <dlan@kernel.org>
++
++description:
++  Before the BootROM of the SpacemiT K1 starts the first stage bootloader it
++  reads a boot mode register in the APMU. Any value that was not written by
++  software means "boot normally", while a magic value asks for a specific mode,
++  such as the USB flashing mode used to reprogram the SPI NOR.
++
++  This node describes that register and the modes it supports. The modes are
++  handed to the generic reboot-mode interface, so they show up in
++  /sys/class/reboot-mode/ and are written by "reboot <mode>".
++
++properties:
++  compatible:
++    const: spacemit,k1-reboot-mode
++
++  reg:
++    maxItems: 1
++
++  mode-fastboot:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Value written for "reboot fastboot", which puts the SoC into the BootROM
++      USB flashing mode.
++
++  mode-bootloader:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Value written for "reboot bootloader", which asks the bootloader to stop
++      and offer its shell before booting anything.
++
++patternProperties:
++  "^mode-[a-z0-9-]+$":
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Value written to the register when rebooting into the mode named by the
++      rest of the property name.
++
++required:
++  - compatible
++  - reg
++
++additionalProperties: false
++
++examples:
++  - |
++    reboot-mode@d4282f90 {
++        compatible = "spacemit,k1-reboot-mode";
++        reg = <0xd4282f90 0x4>;
++        mode-fastboot = <0x55a>;
++        mode-bootloader = <0x55f>;
++    };
+diff --git a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+index a1b0adac9..b366f2125 100644
+--- a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+@@ -479,6 +479,14 @@ uboot@a0000 {
+ 	};
+ };
+ 
++&reboot_mode {
++	/*
++	 * "reboot fastboot" drops the board into the BootROM, which then
++	 * reprograms the SPI NOR over USB; "reboot bootloader" stops in U-Boot.
++	 */
++	status = "okay";
++};
++
+ &sdhci0 {
+ 	bus-width = <4>;
+ 	cap-sd-highspeed;
+diff --git a/arch/riscv/boot/dts/spacemit/k1.dtsi b/arch/riscv/boot/dts/spacemit/k1.dtsi
+index 5972af1af..f99c8ddff 100644
+--- a/arch/riscv/boot/dts/spacemit/k1.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k1.dtsi
+@@ -934,6 +934,18 @@ syscon_apmu: system-controller@d4282800 {
+ 			#reset-cells = <1>;
+ 		};
+ 
++		/*
++		 * Boot mode register, in the part of the APMU block the clock,
++		 * reset and power domain provider above does not cover.
++		 */
++		reboot_mode: reboot-mode@d4282f90 {
++			compatible = "spacemit,k1-reboot-mode";
++			reg = <0x0 0xd4282f90 0x0 0x4>;
++			mode-fastboot = <0x55a>;
++			mode-bootloader = <0x55f>;
++			status = "disabled";
++		};
++
+ 		plic: interrupt-controller@e0000000 {
+ 			compatible = "spacemit,k1-plic", "sifive,plic-1.0.0";
+ 			reg = <0x0 0xe0000000 0x0 0x4000000>;
+diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
+index b455e3956..faffb9e93 100644
+--- a/arch/riscv/configs/rv2_defconfig
++++ b/arch/riscv/configs/rv2_defconfig
+@@ -182,7 +182,9 @@ CONFIG_GPIO_SIFIVE=y
+ CONFIG_GPIO_SPACEMIT_K1=y
+ CONFIG_GPIO_PCA953X=m
+ CONFIG_GPIO_PCA953X_IRQ=y
++CONFIG_POWER_RESET=y
+ CONFIG_POWER_RESET_GPIO_RESTART=y
++CONFIG_SPACEMIT_K1_REBOOT_MODE=y
+ CONFIG_SENSORS_SFCTEMP=m
+ CONFIG_CPU_THERMAL=y
+ CONFIG_DEVFREQ_THERMAL=y
+diff --git a/drivers/soc/Kconfig b/drivers/soc/Kconfig
+index a2d65adff..2c9a9262b 100644
+--- a/drivers/soc/Kconfig
++++ b/drivers/soc/Kconfig
+@@ -24,6 +24,7 @@ source "drivers/soc/renesas/Kconfig"
+ source "drivers/soc/rockchip/Kconfig"
+ source "drivers/soc/samsung/Kconfig"
+ source "drivers/soc/sophgo/Kconfig"
++source "drivers/soc/spacemit/Kconfig"
+ source "drivers/soc/sunxi/Kconfig"
+ source "drivers/soc/tegra/Kconfig"
+ source "drivers/soc/ti/Kconfig"
+diff --git a/drivers/soc/Makefile b/drivers/soc/Makefile
+index c9e689080..50eb1e41b 100644
+--- a/drivers/soc/Makefile
++++ b/drivers/soc/Makefile
+@@ -30,6 +30,7 @@ obj-y				+= renesas/
+ obj-y				+= rockchip/
+ obj-$(CONFIG_SOC_SAMSUNG)	+= samsung/
+ obj-y				+= sophgo/
++obj-y				+= spacemit/
+ obj-y				+= sunxi/
+ obj-$(CONFIG_ARCH_TEGRA)	+= tegra/
+ obj-y				+= ti/
+diff --git a/drivers/soc/spacemit/Kconfig b/drivers/soc/spacemit/Kconfig
+new file mode 100644
+index 000000000..ab8768e31
+--- /dev/null
++++ b/drivers/soc/spacemit/Kconfig
+@@ -0,0 +1,24 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# SpacemiT SoC drivers
++#
++
++if ARCH_SPACEMIT || COMPILE_TEST
++menu "SpacemiT SoC drivers"
++
++config SPACEMIT_K1_REBOOT_MODE
++	tristate "SpacemiT K1 boot mode selection"
++	depends on POWER_RESET
++	select REBOOT_MODE
++	help
++	  Say Y here to let Linux tell the SpacemiT K1 BootROM which mode the
++	  next boot should run in, by writing a magic value into the APMU boot
++	  mode register before the restart. The modes are exported through the
++	  generic reboot-mode interface, so "reboot fastboot" and writing to
++	  /sys/class/reboot-mode/ work as expected.
++
++	  This driver can also be built as a module. If so, the module will be
++	  called spacemit-k1-reboot-mode.
++
++endmenu
++endif
+diff --git a/drivers/soc/spacemit/Makefile b/drivers/soc/spacemit/Makefile
+new file mode 100644
+index 000000000..26108aa16
+--- /dev/null
++++ b/drivers/soc/spacemit/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_SPACEMIT_K1_REBOOT_MODE)		+= spacemit-k1-reboot-mode.o
+diff --git a/drivers/soc/spacemit/spacemit-k1-reboot-mode.c b/drivers/soc/spacemit/spacemit-k1-reboot-mode.c
+new file mode 100644
+index 000000000..a70673047
+--- /dev/null
++++ b/drivers/soc/spacemit/spacemit-k1-reboot-mode.c
+@@ -0,0 +1,78 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Boot mode selection driver for the SpacemiT K1 SoC.
++ *
++ * The K1 BootROM reads the APMU boot mode register before it hands control
++ * over to the first stage bootloader, and enters the mode the register asks
++ * for. Registering the modes with the generic reboot-mode interface lists them
++ * in /sys/class/reboot-mode/spacemit-k1-reboot-mode/reboot_modes and writes the
++ * matching magic value
++ * when user space reboots into one of them, so
++ *
++ *   # reboot fastboot
++ *
++ * takes the board into the BootROM USB flashing mode.
++ *
++ * Copyright (c) 2026 SpacemiT International Co., Ltd.
++ */
++
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reboot-mode.h>
++
++struct spacemit_k1_reboot_mode {
++	void __iomem *base;
++	struct reboot_mode_driver reboot;
++};
++
++static int spacemit_k1_reboot_mode_write(struct reboot_mode_driver *reboot,
++					 unsigned int magic)
++{
++	struct spacemit_k1_reboot_mode *reboot_mode;
++
++	reboot_mode = container_of(reboot, struct spacemit_k1_reboot_mode, reboot);
++
++	writel(magic, reboot_mode->base);
++
++	return 0;
++}
++
++static int spacemit_k1_reboot_mode_probe(struct platform_device *pdev)
++{
++	struct spacemit_k1_reboot_mode *reboot_mode;
++	void __iomem *base;
++
++	base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++
++	reboot_mode = devm_kzalloc(&pdev->dev, sizeof(*reboot_mode), GFP_KERNEL);
++	if (!reboot_mode)
++		return -ENOMEM;
++
++	reboot_mode->base = base;
++	reboot_mode->reboot.dev = &pdev->dev;
++	reboot_mode->reboot.write = spacemit_k1_reboot_mode_write;
++
++	return devm_reboot_mode_register(&pdev->dev, &reboot_mode->reboot);
++}
++
++static const struct of_device_id spacemit_k1_reboot_mode_of_match[] = {
++	{ .compatible = "spacemit,k1-reboot-mode" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, spacemit_k1_reboot_mode_of_match);
++
++static struct platform_driver spacemit_k1_reboot_mode_driver = {
++	.probe = spacemit_k1_reboot_mode_probe,
++	.driver = {
++		.name = "spacemit-k1-reboot-mode",
++		.of_match_table = spacemit_k1_reboot_mode_of_match,
++	},
++};
++module_platform_driver(spacemit_k1_reboot_mode_driver);
++
++MODULE_DESCRIPTION("SpacemiT K1 boot mode selection driver");
++MODULE_LICENSE("GPL");
+-- 
+2.47.3
+

@@ -1,0 +1,88 @@
+From b207d59fb1876318c2ed90002b5266d28e8886fe Mon Sep 17 00:00:00 2001
+From: RV2 port <build@uflinux>
+Date: Fri, 18 Dec 2026 18:08:31 +0000
+Subject: [PATCH 04/26] dt-bindings: watchdog: add SpacemiT K1 watchdog
+
+The watchdog block in the K1 SoC counts at 256 Hz out of a 16 bit counter, so
+the timeout range is one to 255 seconds, and every write to a counter register
+has to be unlocked first. It needs no interrupt.
+
+The reset output is held until the MPMU is told to release it, so the binding
+references the MPMU system controller. Without that bit a timeout is an event
+that resets nothing, which is the one thing a watchdog has to do, and it is why
+the reference is required rather than optional. The property name matches the
+one the K1 PLL clock driver already uses for the same controller.
+
+Upstream status: new, to be submitted with the driver.
+---
+ .../bindings/watchdog/spacemit,k1-wdt.yaml    | 58 +++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/watchdog/spacemit,k1-wdt.yaml
+
+diff --git a/Documentation/devicetree/bindings/watchdog/spacemit,k1-wdt.yaml b/Documentation/devicetree/bindings/watchdog/spacemit,k1-wdt.yaml
+new file mode 100644
+index 000000000..dc8bd7bc4
+--- /dev/null
++++ b/Documentation/devicetree/bindings/watchdog/spacemit,k1-wdt.yaml
+@@ -0,0 +1,58 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/watchdog/spacemit,k1-wdt.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: SpacemiT K1 SoC watchdog
++
++maintainers:
++  - UFlinux <kernel@uflinux.dev>
++
++description:
++  Watchdog block found in the SpacemiT K1 SoC. The counter is clocked at 256 Hz
++  and is 16 bit wide, so the longest timeout is 255 seconds. The reset output is
++  held until the SoC power management unit is asked to release it, which is why
++  the MPMU system controller has to be referenced.
++
++allOf:
++  - $ref: watchdog.yaml#
++
++properties:
++  compatible:
++    const: spacemit,k1-wdt
++
++  reg:
++    maxItems: 1
++
++  clocks:
++    maxItems: 1
++
++  resets:
++    maxItems: 1
++
++  spacemit,mpmu:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description:
++      Phandle of the MPMU system controller. Its active power request register
++      releases the watchdog reset output.
++
++required:
++  - compatible
++  - reg
++  - clocks
++  - spacemit,mpmu
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/clock/spacemit,k1-syscon.h>
++
++    watchdog@d4080000 {
++        compatible = "spacemit,k1-wdt";
++        reg = <0xd4080000 0x100>;
++        clocks = <&syscon_mpmu CLK_WDT>;
++        resets = <&syscon_mpmu RESET_WDT>;
++        spacemit,mpmu = <&syscon_mpmu>;
++    };
+-- 
+2.47.3
+

@@ -1,0 +1,4950 @@
+From 50aa93c5b274b8f650adb4519713a90e7605658d Mon Sep 17 00:00:00 2001
+From: RV2 port <port@uflinux>
+Date: Fri, 18 Dec 2026 18:37:23 +0000
+Subject: [PATCH 15/26] media: spacemit: add the K1 ISP back end
+
+Port the firmware-driven back end of the K1 ISP (isp/), as spacemit-isp.ko.
+
+This is the half of the ISP that computes nothing in the kernel.  It
+registers one character device per ISP pipe and exposes them to a closed
+provider library in user space: the library waits for frame-end
+notifications with ISP_IOC_GET_INTERRUPT, requests and enqueues buffers for
+the statistic streams with ISP_IOC_REQUEST_BUFFER and friends, and writes
+the 3A results back as register blobs with ISP_IOC_SET_REG and
+ISP_IOC_DEPLOY_DRV.  The kernel side is therefore a job queue, a register
+blob deployer and a statistic buffer allocator, not an image pipeline:
+
+  isp/x1_isp_drv.c	character devices, interrupt handling, probe
+  isp/x1_isp_reg.c	register blob deployment
+  isp/x1_isp_statistic.c	AE, AWB, LTM, AF, PDC and EIS statistic streams
+  isp/x1_isp_pipe.c	per-pipe deferred work objects and state machine
+
+It is a separate module from the front end because it is a separate
+interface: the front end is driven by the capture path in kernel space, this
+block only by ioctls.  The two still share the register window at
+0xc0230000, which is why both Devicetree nodes describe the same range.
+
+The block is of no use on its own: without the vendor provider library
+there is nothing to answer the notifications, so it is of interest only to
+someone porting that library.  Power management is not implemented, here or
+in the vendor tree - the four PM callbacks are empty - so a board that
+enables this block has to keep the SoC from suspending while it streams.
+
+Upstream status: new, blocked on replacing the register-blob ABI with
+libcamera and standard controls.
+
+(cherry picked from commit f9a5655e8788f636a6bd8e5dc9f4925242fab983)
+---
+ .../media/platform/spacemit/camera/Kconfig    |    9 +
+ .../media/platform/spacemit/camera/Makefile   |    4 +
+ .../platform/spacemit/camera/isp/x1_isp_drv.c |  796 +++++++
+ .../platform/spacemit/camera/isp/x1_isp_drv.h |  469 +++++
+ .../spacemit/camera/isp/x1_isp_pipe.c         | 1847 +++++++++++++++++
+ .../spacemit/camera/isp/x1_isp_pipe.h         |   12 +
+ .../platform/spacemit/camera/isp/x1_isp_reg.c |  171 ++
+ .../platform/spacemit/camera/isp/x1_isp_reg.h |  117 ++
+ .../spacemit/camera/isp/x1_isp_statistic.c    | 1256 +++++++++++
+ .../spacemit/camera/isp/x1_isp_statistic.h    |  144 ++
+ 10 files changed, 4825 insertions(+)
+ create mode 100644 drivers/media/platform/spacemit/camera/isp/x1_isp_drv.c
+ create mode 100644 drivers/media/platform/spacemit/camera/isp/x1_isp_drv.h
+ create mode 100644 drivers/media/platform/spacemit/camera/isp/x1_isp_pipe.c
+ create mode 100644 drivers/media/platform/spacemit/camera/isp/x1_isp_pipe.h
+ create mode 100644 drivers/media/platform/spacemit/camera/isp/x1_isp_reg.c
+ create mode 100644 drivers/media/platform/spacemit/camera/isp/x1_isp_reg.h
+ create mode 100644 drivers/media/platform/spacemit/camera/isp/x1_isp_statistic.c
+ create mode 100644 drivers/media/platform/spacemit/camera/isp/x1_isp_statistic.h
+
+diff --git a/drivers/media/platform/spacemit/camera/Kconfig b/drivers/media/platform/spacemit/camera/Kconfig
+index 412408ae1..b5428012c 100644
+--- a/drivers/media/platform/spacemit/camera/Kconfig
++++ b/drivers/media/platform/spacemit/camera/Kconfig
+@@ -68,4 +68,13 @@ config VIDEO_SPACEMIT_VI_IOMMU
+ 	  scatter/gather vb2 buffers.  With N, contiguous buffers are used and
+ 	  the vendor's physical-address path is taken instead.
+ 
++config VIDEO_SPACEMIT_ISP
++	tristate "ISP back end (spacemit,k1-isp)"
++	depends on VIDEO_SPACEMIT_CAM_PLAT
++	help
++	  The firmware-driven ISP back end: register blob deployment, the
++	  statistic streams (AE/AWB/LTM/AF/PDC/EIS) and the deferred-task
++	  character device.  Requires the vendor provider library in user
++	  space, so it is of no use on a mainboard without that library.
++
+ endif # VIDEO_SPACEMIT_CAMERA
+diff --git a/drivers/media/platform/spacemit/camera/Makefile b/drivers/media/platform/spacemit/camera/Makefile
+index f1317fa43..3287df127 100644
+--- a/drivers/media/platform/spacemit/camera/Makefile
++++ b/drivers/media/platform/spacemit/camera/Makefile
+@@ -29,3 +29,7 @@ spacemit-vi-y += vi/mlink.o vi/cam_block.o vi/vdev.o vi/subdev.o vi/vsensor.o \
+ 		 isp-core/x1vi.o isp-core/fe_isp.o \
+ 		 isp-core/hw-seq/hw_dma.o isp-core/hw-seq/hw_isp.o \
+ 		 isp-core/hw-seq/hw_postpipe.o isp-core/hw-seq/hw_iommu.o
++
++obj-$(CONFIG_VIDEO_SPACEMIT_ISP) += spacemit-isp.o
++spacemit-isp-y += isp/x1_isp_drv.o isp/x1_isp_reg.o \
++		  isp/x1_isp_statistic.o isp/x1_isp_pipe.o
+diff --git a/drivers/media/platform/spacemit/camera/isp/x1_isp_drv.c b/drivers/media/platform/spacemit/camera/isp/x1_isp_drv.c
+new file mode 100644
+index 000000000..ecb7cdb72
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/isp/x1_isp_drv.c
+@@ -0,0 +1,796 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Description on this file
++ *
++ * Copyright (C) 2023 KY Micro Limited
++ */
++
++#include "x1_isp_drv.h"
++#include "x1_isp_pipe.h"
++#include <cam_plat.h>
++
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/init.h>
++#include <linux/fs.h>
++#include <linux/slab.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/kernel.h>
++#include <linux/device.h>
++#include <linux/of.h>
++#include <linux/uaccess.h>
++#include <media/v4l2-device.h>
++#include <linux/dma-buf.h>
++
++#define ISP_FUNC_CLK_FREQ (307200000)
++#define ISP_AXI_CLK_FREQ (307200000)
++
++struct isp_char_device g_isp_cdevice = { 0 };
++
++struct x1isp_dev *g_isp_dev = NULL;
++struct spm_camera_ispfirm_ops g_ispfirm_ops;
++
++#define GET_ISP_DEV(isp_dev) (isp_dev = g_isp_dev)
++#define SET_ISP_DEV(isp_dev) (g_isp_dev = isp_dev)
++
++#define IS_COMBINATION_PIPE_MODE(mode, work_mode) {		\
++		mode = ((ISP_WORK_MODE_HDR == work_mode)	\
++			|| (ISP_WORK_MODE_RGBW == work_mode)	\
++			|| (ISP_WORK_MODE_RGBIR == work_mode));	\
++	}
++
++int x1isp_vi_send_cmd(unsigned int cmd, void *cmd_payload, unsigned int payload_len);
++int x1isp_irq_callback(int irq_num, void *irq_data, unsigned int data_len);
++
++/*********************************export to outside********************************************/
++int x1isp_dev_open(void)
++{
++	int ret = 0;
++	struct x1isp_dev *isp_dev = NULL;
++	struct isp_firm isp_vi_ops = { };
++	struct v4l2_device *v4l2_dev = NULL;
++
++	GET_ISP_DEV(isp_dev);
++	ISP_DRV_CHECK_POINTER(isp_dev);
++
++	isp_dev->open_cnt++;
++	if (1 == isp_dev->open_cnt) {
++		v4l2_dev = plat_cam_v4l2_device_get();
++		if (!v4l2_dev) {
++			isp_log_err("isp get v4l2 device fail");
++			return -ENODEV;
++		}
++		//register callback to vi modulej, just need register once.
++		isp_vi_ops.frameinfo_size = 0;
++		g_ispfirm_ops.send_cmd = x1isp_vi_send_cmd;
++		g_ispfirm_ops.irq_callback = x1isp_irq_callback;
++		isp_vi_ops.ispfirm_ops = &g_ispfirm_ops;
++		//should use v4l2_subdev_notify instead, if isp registed as v4l2 subdev.
++		v4l2_dev->notify(NULL, PLAT_SD_NOTIFY_REGISTER_ISPFIRM, &isp_vi_ops);
++		isp_dev->vi_funs = isp_vi_ops.vi_ops;
++		plat_cam_v4l2_device_put(v4l2_dev);
++
++		pm_runtime_get_sync(&isp_dev->plat_dev->dev);
++	}
++
++	return ret;
++}
++
++int x1isp_dev_release(void)
++{
++	int ret = 0;
++	struct x1isp_dev *isp_dev = NULL;
++	struct v4l2_device *v4l2_dev = NULL;
++
++	GET_ISP_DEV(isp_dev);
++	ISP_DRV_CHECK_POINTER(isp_dev);
++
++	isp_dev->open_cnt--;
++	if (0 == isp_dev->open_cnt) {
++		v4l2_dev = plat_cam_v4l2_device_get();
++		if (!v4l2_dev) {
++			isp_log_err("isp get v4l2 device fail");
++			return -ENODEV;
++		}
++		//should use v4l2_subdev_notify instead, if isp registed as v4l2 subdev.
++		v4l2_dev->notify(NULL, PLAT_SD_NOTIFY_REGISTER_ISPFIRM, NULL);
++		isp_dev->vi_funs = NULL;
++		plat_cam_v4l2_device_put(v4l2_dev);
++
++		if (atomic_read(&isp_dev->clk_ref)) {
++			isp_log_warn("ispdev clks haven't been closed, now shutdown!");
++			reset_control_assert(isp_dev->ahb_reset);
++//			clk_disable_unprepare(isp_dev->ahb_clk);
++			clk_disable_unprepare(isp_dev->fnc_clk);
++			reset_control_assert(isp_dev->isp_reset);
++
++			clk_disable_unprepare(isp_dev->axi_clk);
++			reset_control_assert(isp_dev->isp_ci_reset);
++
++			clk_disable_unprepare(isp_dev->dpu_clk);
++			reset_control_assert(isp_dev->lcd_mclk_reset);
++			atomic_set(&isp_dev->clk_ref, 0);
++		}
++
++		pm_runtime_put_sync(&isp_dev->plat_dev->dev);
++	}
++
++	return ret;
++}
++
++int x1isp_dev_clock_set(int enable)
++{
++	int ret = 0;
++	// unsigned long clk_val = 0;
++	struct x1isp_dev *isp_dev = NULL;
++
++	GET_ISP_DEV(isp_dev);
++	ISP_DRV_CHECK_POINTER(isp_dev);
++
++	if (0 == isp_dev->open_cnt) {
++		isp_log_err("Please open ispdev first before operate clock!");
++		return -1;
++	}
++
++	if (enable) {
++		atomic_inc(&isp_dev->clk_ref);
++		if (1 == atomic_read(&isp_dev->clk_ref)) {
++			reset_control_deassert(isp_dev->ahb_reset);
++//			clk_prepare_enable(isp_dev->ahb_clk);
++			clk_prepare_enable(isp_dev->fnc_clk);
++			reset_control_deassert(isp_dev->isp_reset);
++
++			clk_prepare_enable(isp_dev->axi_clk);
++			reset_control_deassert(isp_dev->isp_ci_reset);
++
++			clk_prepare_enable(isp_dev->dpu_clk);
++			reset_control_deassert(isp_dev->lcd_mclk_reset);
++		}
++	} else {
++		atomic_dec(&isp_dev->clk_ref);
++		if (0 == atomic_read(&isp_dev->clk_ref)) {
++			reset_control_assert(isp_dev->ahb_reset);
++//			clk_disable_unprepare(isp_dev->ahb_clk);
++			clk_disable_unprepare(isp_dev->fnc_clk);
++			reset_control_assert(isp_dev->isp_reset);
++
++			clk_disable_unprepare(isp_dev->axi_clk);
++			reset_control_assert(isp_dev->isp_ci_reset);
++
++			clk_disable_unprepare(isp_dev->dpu_clk);
++			reset_control_assert(isp_dev->lcd_mclk_reset);
++		}
++	}
++
++	return ret;
++}
++
++int x1isp_dev_get_pipedev(u32 hw_pipe_id, struct x1isp_pipe_dev **pp_pipedev)
++{
++	struct x1isp_dev *isp_dev = NULL;
++	u32 pipedev_id = hw_pipe_id;
++
++	GET_ISP_DEV(isp_dev);
++	ISP_DRV_CHECK_POINTER(isp_dev);
++
++	*pp_pipedev = isp_dev->pipe_devs[pipedev_id];
++
++	return 0;
++}
++
++int x1isp_dev_get_vi_ops(struct spm_camera_vi_ops **pp_vi_ops)
++{
++	struct x1isp_dev *isp_dev = NULL;
++
++	GET_ISP_DEV(isp_dev);
++	ISP_DRV_CHECK_POINTER(isp_dev);
++
++	*pp_vi_ops = isp_dev->vi_funs;
++	return 0;
++}
++
++int x1isp_dev_get_viraddr_from_dma_buf(struct dma_buf *dma_buffer, void **pp_vir_addr)
++{
++	int ret = 0;
++	struct iosys_map map;
++
++	ISP_DRV_CHECK_POINTER(dma_buffer);
++
++	//dma-heap buffer
++	if (dma_buffer->ops->begin_cpu_access) {
++		ret = dma_buffer->ops->begin_cpu_access(dma_buffer, DMA_TO_DEVICE);
++		if (ret < 0) {
++			return -EPERM;
++		}
++
++		ret = dma_buffer->ops->vmap(dma_buffer, &map);
++		if (0 == ret) {
++			*pp_vir_addr = map.vaddr;
++			isp_log_dbg("%s: get dma buf vir addr=0x%p!", __func__,
++				    map.vaddr);
++		} else {
++			isp_log_info("%s: get dma buf vir addr failed!", __func__);
++			ret = -EPERM;
++		}
++	} else {
++		isp_log_err("%s: this dma buf has no begin_cpu_access function!",
++			    __func__);
++		ret = -EPERM;
++	}
++
++	return ret;
++}
++
++int x1isp_dev_put_viraddr_to_dma_buf(struct dma_buf *dma_buffer, void *vir_addr)
++{
++	struct iosys_map map;
++	ISP_DRV_CHECK_POINTER(dma_buffer);
++	{
++		//dma-heap buffer
++		map.vaddr = vir_addr;
++		map.is_iomem = false;
++		if (dma_buffer->ops->vunmap)
++			dma_buffer->ops->vunmap(dma_buffer, &map);
++
++		if (dma_buffer->ops->end_cpu_access)
++			dma_buffer->ops->end_cpu_access(dma_buffer, DMA_TO_DEVICE);
++	}
++
++	return 0;
++}
++
++static int _isp_dev_put_phyaddr_to_dma_buf(struct dma_buf *dma_buffer,
++				    struct dma_buf_attachment *attach,
++				    struct sg_table *sgt)
++{
++	dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
++	dma_buf_detach(dma_buffer, attach);
++	dma_buf_put(dma_buffer);
++
++	return 0;
++}
++
++int x1isp_dev_get_phyaddr_from_dma_buf(int fd, __u64 *phy_addr)
++{
++	int ret = 0;
++	struct dma_buf *dma_buffer = NULL;
++	struct dma_buf_attachment *attach;
++	struct x1isp_dev *isp_dev = NULL;
++	struct sg_table *sgt;
++
++	dma_buffer = dma_buf_get(fd);
++	if (IS_ERR(dma_buffer)) {
++		isp_log_err("%s: get dma buffer failed!", __func__);
++		return -EBADF;
++	}
++
++	GET_ISP_DEV(isp_dev);
++	attach = dma_buf_attach(dma_buffer, &isp_dev->plat_dev->dev);
++	if (IS_ERR(attach)) {
++		ret = -EPERM;
++		goto fail_put;
++	}
++
++	get_dma_buf(dma_buffer);
++
++	sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
++	if (IS_ERR(sgt)) {
++		ret = -EPERM;
++		goto fail_detach;
++	}
++
++	if (sgt->orig_nents != 1) {
++		isp_log_err
++		    ("%s: the count of sg table in this dma buffer isn't one, but %d!",
++		     __func__, sgt->orig_nents);
++		ret = -EPERM;
++	} else {
++		*phy_addr = sg_dma_address(sgt->sgl);
++	}
++
++	//we only get phy addr
++	_isp_dev_put_phyaddr_to_dma_buf(dma_buffer, attach, sgt);
++	dma_buf_put(dma_buffer);
++	return ret;
++
++fail_detach:
++	dma_buf_detach(dma_buffer, attach);
++	dma_buf_put(dma_buffer);
++fail_put:
++	dma_buf_put(dma_buffer);
++	return ret;
++}
++
++/*********************************end export to outside********************************************/
++
++#ifdef CONFIG_VIDEO_SPACEMIT_CAMERA_DEBUG
++struct dev_running_info {
++	bool b_dev_running;
++	bool (*is_dev_running)(struct dev_running_info *p_devinfo);
++	struct notifier_block nb;
++} isp_running_info;
++
++static bool check_dev_running_status(struct dev_running_info *p_devinfo)
++{
++	return p_devinfo->b_dev_running;
++}
++
++#define to_devinfo(_nb) container_of(_nb, struct dev_running_info, nb)
++
++static int dev_clkoffdet_notifier_handler(struct notifier_block *nb,
++					  unsigned long msg, void *data)
++{
++	struct clk_notifier_data *cnd = data;
++	struct dev_running_info *p_devinfo = to_devinfo(nb);
++
++	if ((__clk_is_enabled(cnd->clk)) && (msg & PRE_RATE_CHANGE) &&
++	    (cnd->new_rate == 0) && (cnd->old_rate != 0)) {
++		if (p_devinfo->is_dev_running(p_devinfo))
++			return NOTIFY_BAD;
++	}
++
++	return NOTIFY_OK;
++}
++#endif
++
++static int x1isp_dev_context_create(struct platform_device *pdev)
++{
++	int ret = 0;
++	struct x1isp_dev *isp_dev = NULL;
++
++	//1. self struct initiate
++	isp_dev = devm_kzalloc(&pdev->dev, sizeof(struct x1isp_dev), GFP_KERNEL);
++	if (unlikely(isp_dev == NULL)) {
++		dev_err(&pdev->dev, "could not allocate memory");
++		ret = -ENOMEM;
++		return ret;
++	}
++
++	isp_dev->plat_dev = pdev;
++
++	//2. analyze dts and get reg addr base and length.
++	/* get registers mem */
++	isp_dev->isp_reg_source =
++	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "isp");
++	if (!isp_dev->isp_reg_source) {
++		dev_err(&pdev->dev, "no mem resource");
++		ret = -ENODEV;
++		return ret;
++	}
++
++	isp_dev->isp_regbase =
++	    (ulong) devm_ioremap(&pdev->dev, isp_dev->isp_reg_source->start,
++				 resource_size(isp_dev->isp_reg_source));
++	if (IS_ERR((void *)isp_dev->isp_regbase)) {
++		dev_err(&pdev->dev, "fail to remap iomem\n");
++		ret = -EPERM;
++		return ret;
++	}
++#ifdef CONFIG_ARCH_KY
++	/* get clock(s) */
++/*
++	isp_dev->ahb_clk = devm_clk_get(&pdev->dev, "isp_ahb");
++	if (IS_ERR(isp_dev->ahb_clk)) {
++		ret = PTR_ERR(isp_dev->ahb_clk);
++		dev_err(&pdev->dev, "failed to get ahb clock: %d\n", ret);
++		return ret;
++	}
++*/
++	isp_dev->ahb_reset = devm_reset_control_get_optional_shared(&pdev->dev, "isp_ahb_reset");
++	if (IS_ERR_OR_NULL(isp_dev->ahb_reset)) {
++		dev_err(&pdev->dev, "not found core isp_ahb_reset\n");
++		return PTR_ERR(isp_dev->ahb_reset);
++	}
++
++	isp_dev->isp_reset = devm_reset_control_get_optional_shared(&pdev->dev, "isp_reset");
++	if (IS_ERR_OR_NULL(isp_dev->isp_reset)) {
++		dev_err(&pdev->dev, "not found core isp_reset\n");
++		return PTR_ERR(isp_dev->isp_reset);
++	}
++
++	isp_dev->isp_ci_reset = devm_reset_control_get_optional_shared(&pdev->dev, "isp_ci_reset");
++	if (IS_ERR_OR_NULL(isp_dev->isp_ci_reset)) {
++		dev_err(&pdev->dev, "not found core isp_ci_reset\n");
++		return PTR_ERR(isp_dev->isp_ci_reset);
++	}
++
++	isp_dev->lcd_mclk_reset = devm_reset_control_get_optional_shared(&pdev->dev, "lcd_mclk_reset");
++	if (IS_ERR_OR_NULL(isp_dev->lcd_mclk_reset)) {
++		dev_err(&pdev->dev, "not found core lcd_mclk_reset\n");
++		return PTR_ERR(isp_dev->lcd_mclk_reset);
++	}
++
++	isp_dev->fnc_clk = devm_clk_get(&pdev->dev, "isp_func");
++	if (IS_ERR(isp_dev->fnc_clk)) {
++		ret = PTR_ERR(isp_dev->fnc_clk);
++		dev_err(&pdev->dev, "failed to get function clock: %d\n", ret);
++		return ret;
++	}
++#ifdef CONFIG_VIDEO_SPACEMIT_CAMERA_DEBUG
++	isp_running_info.is_dev_running = check_dev_running_status;
++	isp_running_info.nb.notifier_call = dev_clkoffdet_notifier_handler;
++	clk_notifier_register(isp_dev->fnc_clk, &isp_running_info.nb);
++#endif
++
++	isp_dev->axi_clk = devm_clk_get(&pdev->dev, "isp_axi");
++	if (IS_ERR(isp_dev->axi_clk)) {
++		ret = PTR_ERR(isp_dev->axi_clk);
++		dev_err(&pdev->dev, "failed to get bus clock: %d\n", ret);
++		return ret;
++	}
++
++	isp_dev->dpu_clk = devm_clk_get(&pdev->dev, "dpu_mclk");
++	if (IS_ERR(isp_dev->dpu_clk)) {
++		ret = PTR_ERR(isp_dev->dpu_clk);
++		dev_err(&pdev->dev, "failed to get dpu clock: %d\n", ret);
++		return ret;
++	}
++#endif
++
++	isp_dev->isp_regend =
++	    isp_dev->isp_regbase + resource_size(isp_dev->isp_reg_source) - 1;
++	x1isp_reg_set_base_addr(isp_dev->isp_regbase, isp_dev->isp_regend);
++
++	ret = x1isp_pipe_dev_init(pdev, isp_dev->pipe_devs);
++	if (ret) {
++		dev_err(&pdev->dev, "pipedev init failed:%d!\n", ret);
++		return ret;
++	}
++
++	init_completion(&isp_dev->reset_irq_complete);
++	init_completion(&isp_dev->restart_complete);
++	atomic_set(&isp_dev->clk_ref, 0);
++	SET_ISP_DEV(isp_dev);
++
++	return ret;
++}
++
++long x1isp_dev_copy_user(struct file *file, unsigned int cmd, void *arg,
++			  x1isp_ioctl_func func)
++{
++	char sbuf[128];
++	void *mbuf = NULL;
++	void *parg = arg;
++	long err = -EINVAL;
++
++	/*  Copy arguments into temp kernel buffer  */
++	if (_IOC_DIR(cmd) != _IOC_NONE) {
++		if (_IOC_SIZE(cmd) <= sizeof(sbuf)) {
++			parg = sbuf;
++		} else {
++			/* too big to allocate from stack */
++			mbuf = kmalloc(_IOC_SIZE(cmd), GFP_KERNEL);
++			if (NULL == mbuf)
++				return -ENOMEM;
++			parg = mbuf;
++		}
++
++		err = -EFAULT;
++		if (_IOC_DIR(cmd) & _IOC_WRITE) {
++			unsigned int n = _IOC_SIZE(cmd);
++
++			if (copy_from_user(parg, (void __user *)arg, n))
++				goto out;
++
++			/* zero out anything we don't copy from userspace */
++			if (n < _IOC_SIZE(cmd))
++				memset((u8 *)parg + n, 0, _IOC_SIZE(cmd) - n);
++		} else {
++			/* read-only ioctl */
++			memset(parg, 0, _IOC_SIZE(cmd));
++		}
++	}
++
++	/* Handles IOCTL */
++	err = func(file, cmd, (unsigned long)parg);
++	if (err == -ENOIOCTLCMD)
++		err = -ENOTTY;
++
++	if (_IOC_DIR(cmd) & _IOC_READ) {
++		unsigned int n = _IOC_SIZE(cmd);
++		if (copy_to_user((void __user *)arg, parg, n))
++			goto out;
++	}
++out:
++	if (mbuf) {
++		kfree(mbuf);
++		mbuf = NULL;
++	}
++	return err;
++}
++
++int x1isp_vi_send_cmd(unsigned int cmd, void *cmd_payload, unsigned int payload_len)
++{
++	int ret = 0;
++
++	return ret;
++}
++
++static int x1isp_dma_irq_handler(void *irq_data)
++{
++	struct x1isp_dev *isp_dev = NULL;
++	struct x1isp_pipe_dev *pipe_dev = NULL;
++	int i;
++
++	GET_ISP_DEV(isp_dev);
++	ISP_DRV_CHECK_POINTER(isp_dev);
++
++	for (i = 0; i < ISP_PIPE_DEV_ID_MAX; i++) {
++		pipe_dev = isp_dev->pipe_devs[i];
++		x1isp_pipe_dma_irq_handler(pipe_dev, irq_data);
++	}
++
++	return 0;
++}
++
++/*
++* the irq handler is registed in vi module,so isp just set callback to vi and called by vi. these happens in interrupt context.
++*/
++int x1isp_irq_callback(int irq_num, void *irq_data, unsigned int data_len)
++{
++	int ret = 0;
++
++	if (ISP_IRQ == irq_num)
++		x1isp_pipe_dev_irq_handler(irq_data);	/* isp irq */
++	else if (DMA_IRQ == irq_num)
++		x1isp_dma_irq_handler(irq_data);	/* dma irq */
++
++	return ret;
++}
++
++static int x1isp_cdevs_create(void)
++{
++	int ret = 0, cdev_count = 0, minor = ISP_PIPE_DEV_ID_0;
++	dev_t devNum;
++	int i = 0, devno = 0;
++	struct cdev *cdev_array[ISP_PIPE_LINE_COUNT] = { NULL };
++	struct device *device_array[ISP_PIPE_LINE_COUNT] = { NULL };
++	struct file_operations *fops = NULL;
++
++	//1. alloc cdev obj
++	//two hardware pipelines + abstract pipes(1) + isp device
++	memset(&g_isp_cdevice, 0, sizeof(struct isp_char_device));
++	cdev_count = ISP_PIPE_LINE_COUNT;
++	g_isp_cdevice.cdev_info =
++	    (struct isp_cdev_info *)kzalloc(sizeof(struct isp_cdev_info) * cdev_count, GFP_KERNEL);
++	if (NULL == g_isp_cdevice.cdev_info)
++		return -ENOMEM;
++
++	g_isp_cdevice.isp_cdev_cnt = cdev_count;
++	ret = alloc_chrdev_region(&devNum, minor, cdev_count, X1_ISP_DEV_NAME);
++	if (ret)
++		goto ERR_STEP;
++
++	g_isp_cdevice.cdev_num = devNum;
++	g_isp_cdevice.cdev_major = MAJOR(devNum);
++
++	g_isp_cdevice.isp_class = class_create(X1_ISP_DEV_NAME);
++	if (IS_ERR(g_isp_cdevice.isp_class)) {
++		ret = PTR_ERR(g_isp_cdevice.isp_class);
++		goto ERR_STEP1;
++	}
++
++	fops = x1isp_pipe_get_fops();
++	for (i = ISP_PIPE_DEV_ID_0; i < cdev_count; i++) {
++		//2. init cdev obj
++		cdev_array[i] = &g_isp_cdevice.cdev_info[i].isp_cdev;
++		if (i <= ISP_HW_PIPELINE_ID_MAX) {
++			//isp pipe dev
++			cdev_init(cdev_array[i], fops);
++		} else {
++			//isp device
++			// cdev_init(cdev_array[i], &g_isp_dev_fops);
++		}
++		cdev_array[i]->owner = THIS_MODULE;
++
++		//3. register cdev obj
++		devno = MKDEV(g_isp_cdevice.cdev_major, i);
++		ret = cdev_add(cdev_array[i], devno, 1);
++		if (ret) {
++			cdev_array[i] = NULL;
++			goto ERR_STEP2;
++		}
++		//4. create device
++		if (i < ISP_HW_PIPELINE_ID_MAX) {
++			//normal pipeline
++			device_array[i] =
++			    device_create(g_isp_cdevice.isp_class, NULL, devno, NULL,
++					  "%s%d", X1_ISP_PIPE_DEV_NAME, i);
++		}
++
++		if (IS_ERR(device_array[i])) {
++			ret = PTR_ERR(device_array[i]);
++			device_array[i] = NULL;
++			goto ERR_STEP2;
++		}
++	}
++
++	return ret;
++
++ERR_STEP2:
++	for (i = ISP_PIPE_DEV_ID_0; i < cdev_count; i++) {
++		if (cdev_array[i])
++			cdev_del(cdev_array[i]);
++
++		if (device_array[i])
++			device_destroy(g_isp_cdevice.isp_class,
++				       MKDEV(g_isp_cdevice.cdev_major, i));
++	}
++	class_destroy(g_isp_cdevice.isp_class);
++
++ERR_STEP1:
++	unregister_chrdev_region(devNum, cdev_count);
++
++ERR_STEP:
++	kfree(g_isp_cdevice.cdev_info);
++
++	isp_log_err("%s : %s : %d - fail!", __FILE__, __func__, __LINE__);
++	return ret;
++}
++
++static void x1isp_cdevs_destroy(void)
++{
++	int i = 0;
++
++	for (i = ISP_PIPE_DEV_ID_0; i < g_isp_cdevice.isp_cdev_cnt; i++) {
++		device_destroy(g_isp_cdevice.isp_class,
++			       MKDEV(g_isp_cdevice.cdev_major, i));
++		cdev_del(&(g_isp_cdevice.cdev_info[i]).isp_cdev);
++	}
++
++	class_destroy(g_isp_cdevice.isp_class);
++	unregister_chrdev_region(g_isp_cdevice.cdev_num, g_isp_cdevice.isp_cdev_cnt);
++	kfree(g_isp_cdevice.cdev_info);
++	g_isp_cdevice.cdev_info = NULL;
++}
++
++static void x1isp_cdev_link_devices(void)
++{
++	int i = 0;
++	struct x1isp_dev *isp_dev = NULL;
++
++	GET_ISP_DEV(isp_dev);
++	if (isp_dev && g_isp_cdevice.cdev_info) {
++		for (i = ISP_PIPE_DEV_ID_0; i < g_isp_cdevice.isp_cdev_cnt; i++) {
++			if (i < ISP_PIPE_DEV_ID_MAX)
++				g_isp_cdevice.cdev_info[i].p_dev =
++				    (void *)isp_dev->pipe_devs[i];	//pipe devices
++			else
++				g_isp_cdevice.cdev_info[i].p_dev = (void *)isp_dev; //isp device
++		}
++	}
++}
++
++static int x1isp_dev_probe(struct platform_device *pdev)
++{
++	int ret = 0;
++	struct x1isp_dev *isp_dev = NULL;
++
++	isp_log_dbg("x1isp begin to probe");
++
++	ret = x1isp_cdevs_create();
++	if (ret) {
++		isp_log_info("x1isp create cdevs fail!");
++		return ret;
++	}
++
++	dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(33));
++	ret = x1isp_dev_context_create(pdev);
++	if (ret)
++		goto ERR_STEP;
++
++	x1isp_cdev_link_devices();
++	/* enable runtime pm */
++	pm_runtime_enable(&pdev->dev);
++
++	GET_ISP_DEV(isp_dev);
++	isp_log_dbg
++	    ("x1isp device drvier probe successful,regBase=0x%lx,regEnd=0x%lx!",
++	     isp_dev->isp_regbase, isp_dev->isp_regend);
++	return 0;
++
++ERR_STEP:
++	x1isp_cdevs_destroy();
++	isp_log_err("%s : %s : %d - fail!", __FILE__, __func__, __LINE__);
++	return ret;
++}
++
++static int x1isp_dev_context_destroy(struct platform_device *pdev)
++{
++	int ret = 0;
++	struct x1isp_dev *isp_dev = NULL;
++
++	GET_ISP_DEV(isp_dev);
++	ISP_DRV_CHECK_POINTER(isp_dev);
++
++	ret = x1isp_pipe_dev_exit(pdev, isp_dev->pipe_devs);
++
++	/* put clock(s) */
++#ifdef CONFIG_ARCH_KY
++//	devm_clk_put(&pdev->dev, isp_dev->ahb_clk);
++	devm_clk_put(&pdev->dev, isp_dev->axi_clk);
++
++#ifdef CONFIG_VIDEO_SPACEMIT_CAMERA_DEBUG
++	clk_notifier_unregister(isp_dev->fnc_clk, &isp_running_info.nb);
++#endif
++	devm_clk_put(&pdev->dev, isp_dev->fnc_clk);
++#endif
++
++	// iounmap
++	devm_iounmap(&pdev->dev, (void __iomem *)isp_dev->isp_regbase);
++	//destory self struct
++	devm_kfree(&pdev->dev, (void *)isp_dev);
++	SET_ISP_DEV(NULL);
++
++	return ret;
++}
++
++static void x1isp_dev_remove(struct platform_device *pdev)
++{
++	/* disable runtime pm */
++	pm_runtime_disable(&pdev->dev);
++	x1isp_dev_context_destroy(pdev);
++	x1isp_cdevs_destroy();
++
++	isp_log_dbg("x1isp device drvier remove successful!");
++}
++
++
++/*
++ * TODO: power management is not implemented; the vendor left these four
++ * callbacks empty as well.  Suspending with the ISP back end streaming leaves
++ * the firmware context and the statistic buffers in an undefined state, so a
++ * board that enables this block has to keep the SoC from suspending until this
++ * is written.
++ */
++#ifdef CONFIG_PM_SLEEP
++static int x1isp_dev_suspend(struct device *dev)
++{
++	return 0;
++}
++
++static int x1isp_dev_resume(struct device *dev)
++{
++	return 0;
++}
++#endif
++
++#ifdef CONFIG_PM
++static int x1isp_dev_runtime_suspend(struct device *dev)
++{
++	return 0;
++}
++
++static int x1isp_dev_runtime_resume(struct device *dev)
++{
++	return 0;
++}
++#endif
++
++static const struct dev_pm_ops x1isp_pm_ops = {
++	SET_RUNTIME_PM_OPS(x1isp_dev_runtime_suspend, x1isp_dev_runtime_resume, NULL)
++	SET_SYSTEM_SLEEP_PM_OPS(x1isp_dev_suspend, x1isp_dev_resume)
++};
++static const struct of_device_id x1isp_dev_match[] = {
++	{.compatible = "spacemit,k1-isp" },
++	{ },
++};
++
++MODULE_DEVICE_TABLE(of, x1isp_dev_match);
++
++struct platform_driver x1isp_dev_driver = {
++	.driver = {
++		.name	 = X1_ISP_DEV_NAME,
++		.of_match_table = of_match_ptr(x1isp_dev_match),
++		.pm		= &x1isp_pm_ops,
++	},
++	.probe  = x1isp_dev_probe,
++	.remove = x1isp_dev_remove,
++};
++
++module_platform_driver(x1isp_dev_driver);
++
++MODULE_IMPORT_NS("DMA_BUF");
++MODULE_DESCRIPTION("SpacemiT K1 ISP back end");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/spacemit/camera/isp/x1_isp_drv.h b/drivers/media/platform/spacemit/camera/isp/x1_isp_drv.h
+new file mode 100644
+index 000000000..3fb51c443
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/isp/x1_isp_drv.h
+@@ -0,0 +1,469 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef x1_ISP_DRV_H
++#define x1_ISP_DRV_H
++
++#include "x1_isp_reg.h"
++
++#include "../spacemit-camera-vendor-abi.h"
++#include <linux/io.h>
++#include <linux/interrupt.h>
++#include <linux/cdev.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++
++#define x1_ISPDEV_DRV_NAME "x1-ispdev-drv"
++
++#define CAM_MODULE_TAG CAM_MDL_ISP
++#include "cam_dbg.h"
++
++/* isp log print */
++#define isp_log_err cam_err
++#define isp_log_info cam_info
++#define isp_log_warn cam_warn
++#define isp_log_dbg cam_dbg
++
++#define ISP_DEV_COUNT		(1)
++#define ISP_PIPE_LINE_COUNT	(ISP_PIPE_DEV_ID_MAX)
++#define ISP_STAT_THROUGH_DMA_COUNT	2	//eis and pdc write through dma
++#define ISP_STAT_DMA_IRQ_BIT_MAX	32
++#define ISP_STAT_THROUGH_MEM_COUNT	4	//ae,awb,af,ltm result read from mem reg.
++#define ISP_VOTER_MAX_NUM		2
++
++#define ISP_DRV_CHECK_POINTER(ptr)			\
++	do {						\
++		if (NULL == ptr) {			\
++			isp_log_err("%s:Null Pointer!", __FUNCTION__);	\
++			return -EINVAL;			\
++		}					\
++	} while (0)
++
++#define ISP_DRV_CHECK_PARAMETERS(value, min, max, name)		\
++	do {							\
++		if (value < min || value > max) {		\
++			isp_log_err("%s: invalid parameter(%s):%d!", __FUNCTION__, name, value);	\
++			return -EINVAL;				\
++		}						\
++	} while(0)
++
++#define ISP_DRV_CHECK_MAX_PARAMETERS(value, max, name)		\
++	do {							\
++		if (value > max) {				\
++			isp_log_err("%s: invalid parameter(%s):%d!", __FUNCTION__, name, value);	\
++			return -EINVAL;				\
++		}						\
++	} while(0)
++
++#define ISP_DRV_ARRAY_LENGTH(x) (sizeof(x) / sizeof(x[0]))
++
++#define ISP_STAT_ID_IR_AVG  ISP_STAT_ID_MAX
++
++enum isp_slave_stat_id {
++	ISP_SLAVE_STAT_ID_AE = ISP_STAT_ID_IR_AVG + 1,
++	ISP_SLAVE_STAT_ID_AWB,
++	ISP_SLAVE_STAT_ID_EIS,
++	ISP_SLAVE_STAT_ID_AF,
++	ISP_SLAVE_STAT_ID_MAX,
++};
++
++enum isp_pipe_dev_id {
++	ISP_PIPE_DEV_ID_0,	// hardware pipeline0
++	ISP_PIPE_DEV_ID_1,	// hardware pipeline1
++	// ISP_PIPE_DEV_ID_COMBINATION, //HDR,RGBW,RGBIR, use two pipelines once.
++	ISP_PIPE_DEV_ID_MAX,
++};
++
++enum isp_buffer_status {
++	ISP_BUFFER_STATUS_INVALID = 0,
++	ISP_BUFFER_STATUS_IDLE = 1,
++	ISP_BUFFER_STATUS_BUSY,
++	ISP_BUFFER_STATUS_DONE,
++	ISP_BUFFER_STATUS_ERROR,
++	ISP_BUFFER_STATUS_MAX = ISP_BUFFER_STATUS_ERROR,
++};
++
++/**
++ * enum isp_dma_irq_type - the types of dma irq.
++ *
++ * @ISP_DMA_IRQ_TYPE_ERR: deal with error first,because eof also come when error.
++ * @ISP_DMA_IRQ_TYPE_EOF: deal with eof sencod,because the sof of next frame may
++ *      come before current eof.
++ * @ISP_DMA_IRQ_TYPE_SOF: deal with sof last.
++ */
++enum isp_dma_irq_type {
++	ISP_DMA_IRQ_TYPE_ERR,
++	ISP_DMA_IRQ_TYPE_EOF,
++	ISP_DMA_IRQ_TYPE_SOF,
++	ISP_DMA_IRQ_TYPE_NUM,
++};
++
++typedef long (*x1isp_ioctl_func)(struct file *file, unsigned int cmd,
++				  unsigned long arg);
++
++struct isp_irq_func_params {
++	struct x1isp_pipe_dev *pipe_dev;
++	u32 frame_num;
++	u32 irq_status;
++	u32 hw_pipe_id;
++};
++
++/**
++ * struct x1isp_irq_handler - the function for handling isp irq.
++ *
++ * @pipe_dev: point to the current pipe devices.
++ * @irq_status: status of irq.
++ *
++ * The return values:
++ * 1 : need schedule the bottom of irq context.
++ * 0 : needn't schedule the bottom of irq context.
++ */
++typedef int (*x1isp_irq_handler)(struct isp_irq_func_params *param);
++
++struct isp_cdev_info {
++	struct cdev isp_cdev;
++	void *p_dev;
++};
++
++struct isp_char_device {
++	struct isp_cdev_info *cdev_info;
++	u32 cdev_major;
++	dev_t cdev_num;
++	u32 isp_cdev_cnt;
++	struct class *isp_class;
++	void *isp_dev;
++};
++
++struct isp_kmem_info {
++	union {
++		u64 phy_addr;
++		int fd;
++	} mem;
++	void *kvir_addr;	//virtual addr of kenel
++	u32 mem_size;
++	u32 config;
++	struct dma_buf *dma_buffer;
++};
++
++/**
++ * struct isp_kbuffer_info - the description of buffer used in kernel.
++ *
++ * @frame_id: the frame id of this buffer.
++ * @buf_index: the index of this buffer in the queue.
++ * @plane_count: the count of planes in this buffer.
++ * @buf_status: the status of the buffer whose value is defined by &enum isp_buffer_status.
++ * @kvir_addr: the virtual addr of the buffer used in kernel.
++ * @phy_addr: record the phy addr of this buffer when fd memory.
++ * @hook: the list hook.
++ * @buf_planes: planes in this buffer.
++ * @dma_buffer: the dma buffer according to fd in the plane.
++ */
++struct isp_kbuffer_info {
++	int frame_id;
++	int buf_index;
++	u32 plane_count;
++	u32 buf_status;
++	void *kvir_addr;	//kernel vir addr.
++	u64 phy_addr;
++	struct list_head hook;
++	struct isp_buffer_plane buf_planes[X1_ISP_MAX_PLANE_NUM];
++	struct dma_buf *dma_buffer;
++};
++
++/**
++ * struct isp_stat_buffer_queue - buffer queue used in stat node.
++ *
++ * @fd_memory: use fd to identify the buffer if true.
++ * @fill_by_cpu: datas are filled by cpu.
++ * @stat_id: the queue belongs to which stats, defined by &enum isp_stat_id.
++ * @buf_count: the count of buffers in the queue.
++ * @busy_bufcnt: the count of buffers in busy queue.
++ * @@idle_bufcnt: the count of buffers in idle queue.
++ * @queue_lock: the spinlock.
++ * @busy_buflist: busy buffer queue.
++ * @idle_buflist: idle buffer queue.
++ * @buf_info: all the buffer can used in this queue on kernel space.
++ */
++struct isp_stat_buffer_queue {
++	u8 fd_memory;
++	u8 fill_by_cpu;
++	u32 stat_id;
++	u32 buf_count;
++	u32 busy_bufcnt;
++	u32 idle_bufcnt;
++	spinlock_t queue_lock;
++	struct list_head busy_buflist;
++	struct list_head idle_buflist;
++	struct isp_kbuffer_info buf_info[X1_ISP_MAX_BUFFER_NUM];
++	// bool bNextEofMiss; //when sof find no idle buffer, the next eof must miss.
++	// bool bLastEofMiss;
++};
++
++/**
++ * struct isp_stat_done_info - buffer info for isp stat done.
++ *
++ * @done_cnt: the count of buffers on done list.
++ * @done_list: all the stat buffer are ready for user(dequeued).
++ * @done_lock: spinlock for protecting the access to done list.
++ */
++struct isp_stat_done_info {
++	u32 done_cnt;
++	struct list_head done_list;
++	spinlock_t done_lock;
++};
++
++/**
++ * struct stat_dma_irq_bits - irq bit info of isp stat dma.
++ *
++ * @stat_id: the dma belongs to which stat, defined by &enum isp_stat_id.
++ * @dma_ch_id: the dma channel id.
++ * @irq_bit: the irq bit value.
++ */
++struct stat_dma_irq_bits {
++	u32 stat_id;
++	u32 dma_ch_id;
++	u32 irq_bit[ISP_DMA_IRQ_TYPE_NUM];
++};
++
++enum stat_dma_switch_status {
++	STAT_DMA_SWITCH_DYNAMIC_ON = 1,
++	STAT_DMA_SWITCH_DYNAMIC_OFF,
++	STAT_DMA_SWITCH_STATUS_MAX,
++};
++
++/**
++ * struct stat_dma_irq_info - current irq info of isp stat dma.
++ *
++ * @stat_id: the dma belongs to which stat, defined by &enum isp_stat_id.
++ * @flag_lock: spinlock for irq_flag.
++ * @irq_flag: it's true if irq happens, such as sof, eof, error.
++ * @dynamic_switch: dma on/off is dynamic by user, 1 means always open,defined by &enum stat_dma_switch_status
++ */
++struct stat_dma_irq_info {
++	u32 stat_id;
++	spinlock_t flag_lock;
++	u8 irq_flag[ISP_DMA_IRQ_TYPE_NUM];
++	u32 dynamic_switch;
++	u32 dynamic_trigger;	//1->trigger on; 2->trigger off
++};
++
++struct stat_mem_irq_info {
++	u32 stat_id;
++	u8 start_read;
++	spinlock_t mem_flag_lock;
++};
++
++enum pipe_event_type {
++	PIPE_EVENT_TRIGGER_VOTE_SYS = 1,
++	PIPE_EVENT_CAST_VOTE,
++	PIPE_EVENT_TYPE_MAX,
++};
++
++struct stats_notify_params {
++	u32 stat_id;
++	u32 event_enable;
++	u32 frame_id;
++};
++
++/**
++ * struct x1isp_stats_node - isp stat node including all stats on one pipeline.
++ *
++ * @stat_active: the stat is active if true.
++ * @hw_pipe_id: this stats node belong to which hardware pipeline.
++ * @stat_bufqueue: the buffer queue in this stats node.
++ * @stat_done_info: buffer info for isp stat done.
++ * @stat_dma_irq_bits: irq bits of stat written through dma.
++ * @dma_irq_info: the stat's dma irq info, the results of this stat are written through dma.
++ * @mem_irq_index: the index in mem_irq_info array for every stat.
++ * @mem_irq_info: the stat's mem irq info, the results of this stat are read through registers.
++ */
++struct x1isp_stats_node {
++	void *private_dev;
++	bool stat_active[ISP_STAT_ID_MAX];
++	u32 hw_pipe_id;
++	struct isp_stat_buffer_queue stat_bufqueue[ISP_STAT_ID_MAX];
++	struct isp_stat_done_info stat_done_info[ISP_STAT_ID_MAX];
++	struct stat_dma_irq_bits stat_dma_irq_bitmap[ISP_STAT_THROUGH_DMA_COUNT];
++	struct stat_dma_irq_info dma_irq_info[ISP_STAT_THROUGH_DMA_COUNT];
++	int mem_irq_index[ISP_STAT_ID_MAX];
++	struct stat_mem_irq_info mem_irq_info[ISP_STAT_THROUGH_MEM_COUNT];
++	int (*notify_event)(void *private_dev, u32 event, void *payload,
++			    u32 payload_len);
++};
++
++/**
++ * struct x1_isp_irq_context - all isp irq work
++ *
++ * @hw_pipe_id: the master hardware pipeline for this irq ctx.
++ * @isp_irq_bitmap: isp irq bit map.
++ * @cur_frame_num: the current frame number.
++ * @isp_irq_tasklet: the bottom of isp irq handler.
++ * @isp_dma_irq_tasklet: the bottom of isp dma irq handler.
++ */
++struct x1isp_irq_context {
++	u32 hw_pipe_id;
++	ulong isp_irq_bitmap;
++	atomic_t cur_frame_num;
++	x1isp_irq_handler isp_irq_handler[ISP_IRQ_BIT_MAX_NUM];
++	struct tasklet_struct isp_irq_tasklet;
++	struct tasklet_struct isp_dma_irq_tasklet;
++};
++
++struct pipe_task_stat_config {
++	u32 frame_num;
++	ulong mem_stat_bitmap;
++};
++
++enum task_voter_type {
++	TASK_VOTER_SDE_SOF,
++	TASK_VOTER_AE_EOF,
++	TASK_VOTER_AF_EOF,
++	TASK_VOTER_PDC_EOF,
++	TASK_VOTER_TYP_MAX,
++};
++
++/**
++ * struct task_voting_system - a simple vote system for deal with all irq conditions.
++ *
++ * @sys_trigger_num: the trigger number(voter number) of this vote system.
++ * @cur_ticket_cnt: current vote tickets.
++ * @voter_index: the index of voter in the system(voter_validity array).
++ * @voter_validity: the flag to recording ticket for voter.
++ * @voter_frameID: the frame number for current ticket.
++ */
++struct task_voting_system {
++	u32 sys_trigger_num;
++	u32 cur_ticket_cnt;
++	int voter_index[TASK_VOTER_TYP_MAX];
++	u8 voter_validity[ISP_VOTER_MAX_NUM];
++	u32 voter_frameID[ISP_VOTER_MAX_NUM];
++	spinlock_t vote_lock;
++};
++
++/**
++ * struct isp_pipe_task - the pipe's main task oriented to user.
++ *
++ * @task_type: task's type defined by &enum isp_pipe_task_type
++ * @frame_num: the current frame number.
++ * @task_trigger: wakeup user for this task if ture;
++ * @complete_cnt: task complete count.
++ * @complete_frame_num: current complete frame num.
++ * @stat_bits_cnt: the total count of bits in stat_bitmap
++ * @stat_bitmap: which stats are used in this task.
++ * @wait_complete: the completion for user.
++ * @task_lock: spinlock for irq ctx and tasklet.
++ * @complete_lock: spinlock for user wait complete, used between takslet and thread.
++ * @user_stat_cfg: the stat config setted by user for this task.
++ * @vote_system: voting system for multi condtions to wakeup user
++ * @use_vote_sys: if ture use voting system.
++ */
++struct isp_pipe_task {
++	u32 task_type;
++	atomic_t frame_num;
++	u32 task_trigger;
++	int complete_cnt;
++	u32 complete_frame_num;
++	u32 stat_bits_cnt;
++	ulong stat_bitmap;
++	struct completion wait_complete;
++	spinlock_t task_lock;
++	spinlock_t complete_lock;
++	struct pipe_task_stat_config user_stat_cfg;
++	struct task_voting_system vote_system;
++	u8 use_vote_sys;
++};
++
++/**
++ * struct x1isp_pipe_dev - abstraction of isp pipeline
++ *
++ * @dev_num: belongs to which isp device.
++ * @open_cnt: the count of open isp pipe device.
++ * @pipedev_id: this pipeline's ID whose value is defined by &enum isp_pipe_dev_id. Notice that the isp
++ *      hardware has two pipelines, but the combined pipe(like HDR,RGBW) is abstracted by software.
++ * @stats_node_cnt: the count of stats node.
++ * @work_status: current work status of pipedev, defined by &enum isp_work_status.
++ * @work_type: current work type of pipedev, defined by enum isp_pipe_work_type
++ * @fd_buffer: use fd to describe buffer if true;
++ * @capture_client_num: the number of capture clinets on this pipe dev.
++ * @stream_restart: the stream restart and frameid comes for zero.
++ * @eof_task_hd_by_sof: eof task process at sof task(ae handle at startframe).
++ * @isp_reg_mem: the register buffer memory setted by user space.
++ * @frame_info_mem: the frame info buffer memory setted by user space.
++ * @pipe_task: info of pipe task.
++ * @stats_nodes: ae,awb,af,eis stat work of pipeline, combination pipe may have two nodes, like hdr mode.
++ * @hook: list hook.
++ * @isp_pipedev_mutex: mutex for isp pipe device.
++ * @pipedev_capture_mutex: mutex for isp pipe device do capture.
++ * @slice_reg_mem: the memory for a slice regs.
++ */
++struct x1isp_pipe_dev {
++	u32 dev_num;
++	u32 open_cnt;
++	u32 pipedev_id;
++	u32 stats_node_cnt;
++	u32 work_status;
++	u32 work_type;
++	u32 fd_buffer;
++	u32 capture_client_num;
++	u32 stream_restart;
++	u32 eof_task_hd_by_sof;
++	u32 frameinfo_get_by_eof;
++	struct isp_kmem_info isp_reg_mem[ISP_PIPE_WORK_TYPE_CAPTURE + 1];	//0:preview,1:capture_a, 2: capture_b
++	// struct isp_kmem_info frame_info_mem;
++	struct isp_pipe_task pipe_tasks[ISP_PIPE_TASK_TYPE_MAX];
++	struct x1isp_stats_node *stats_nodes;
++	struct x1isp_irq_context isp_irq_ctx;
++	struct list_head hook;
++	struct mutex isp_pipedev_mutex;
++	struct mutex pipedev_capture_mutex;
++	void *slice_reg_mem;
++};
++
++/**
++ * struct x1_isp_dev - abstraction of isp device.
++ *
++ * @dev_num: this isp device's ID, we may support two isp devices.;
++ * @open_cnt: the count of open isp device.
++ * @clk_ref: the reference of clock.
++ * @pdev: platform device.
++ * @isp_reg_source: isp registers from dts file.
++ * @ahb_clk: ahb clock of isp
++ * @fnc_clk: isp func clk
++ * @axi_clk: axi clock
++ * @pipe_devs: isp pipeline devices.
++ * @reset_irq_complete: global reset irq done complete
++ * @restart_complete: restart done complete, which called by vi moudles.
++ * @isp_dev_lock: spinlock for isp device.
++ */
++struct x1isp_dev {
++	u8 dev_num;
++	u32 open_cnt;
++	atomic_t clk_ref;
++	struct platform_device *plat_dev;
++	struct resource *isp_reg_source;
++	ulong __iomem isp_regbase;
++	ulong __iomem isp_regend;
++//	struct clk *ahb_clk;
++	struct reset_control *ahb_reset;
++	struct reset_control *isp_reset;
++	struct reset_control *isp_ci_reset;
++	struct reset_control *lcd_mclk_reset;
++
++	struct clk *fnc_clk;
++	struct clk *axi_clk;
++	struct clk *dpu_clk;
++	struct x1isp_pipe_dev *pipe_devs[ISP_PIPE_DEV_ID_MAX];
++	struct completion reset_irq_complete;
++	struct completion restart_complete;
++	struct spm_camera_vi_ops *vi_funs;
++};
++
++int x1isp_dev_clock_set(int enable);
++int x1isp_dev_open(void);
++int x1isp_dev_release(void);
++long x1isp_dev_copy_user(struct file *file, unsigned int cmd, void *arg,
++			  x1isp_ioctl_func func);
++int x1isp_dev_get_pipedev(u32 hw_pipe_id, struct x1isp_pipe_dev **pp_pipedev);
++int x1isp_dev_get_viraddr_from_dma_buf(struct dma_buf *dma_buffer, void **pp_vir_addr);
++int x1isp_dev_put_viraddr_to_dma_buf(struct dma_buf *dma_buffer, void *vir_addr);
++int x1isp_dev_get_phyaddr_from_dma_buf(int fd, __u64 *phy_addr);
++int x1isp_dev_get_vi_ops(struct spm_camera_vi_ops **pp_vi_ops);
++#endif
+diff --git a/drivers/media/platform/spacemit/camera/isp/x1_isp_pipe.c b/drivers/media/platform/spacemit/camera/isp/x1_isp_pipe.c
+new file mode 100644
+index 000000000..0a67e36e6
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/isp/x1_isp_pipe.c
+@@ -0,0 +1,1847 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Description on this file
++ *
++ * Copyright (C) 2023 KY Micro Limited
++ */
++
++#include "x1_isp_drv.h"
++#include "x1_isp_statistic.h"
++#include "x1_isp_pipe.h"
++#include <cam_plat.h>
++
++#include <linux/fs.h>
++#include <linux/slab.h>
++#include <linux/compat.h>
++#include <linux/dma-buf.h>
++
++#define PIPE_DEVID_TO_HW_PIPELINE_ID(dev_id, hw_pipe_id) ({ \
++		if (dev_id <= ISP_PIPE_DEV_ID_1)		\
++			hw_pipe_id = dev_id;			\
++		else						\
++			hw_pipe_id = ISP_HW_PIPELINE_ID_0;	\
++	})
++
++#define PIPE_WORK_TYPE_TO_MEM_INDEX(type, mem_index) {	\
++		mem_index = type - ISP_PIPE_WORK_TYPE_PREVIEW;	\
++	}
++
++int isp_pipe_sof_irq_handler(struct isp_irq_func_params *param);
++int isp_pipe_irq_err_print_handler(struct isp_irq_func_params *param);
++int isp_pipe_sde_sof_irq_handler(struct isp_irq_func_params *param);
++int isp_pipe_sde_eof_irq_handler(struct isp_irq_func_params *param);
++int isp_pipe_reset_done_irq_handler(struct isp_irq_func_params *param);
++int isp_pipe_afc_eof_irq_handler(struct isp_irq_func_params *param);
++int isp_pipe_aem_eof_irq_handler(struct isp_irq_func_params *param);
++
++int isp_pipe_task_job_init(struct isp_pipe_task *pipe_task);
++int _isp_pipe_job_clear(struct x1isp_pipe_dev *pipe_dev);
++int isp_pipe_task_vote_handler(struct x1isp_pipe_dev *pipe_dev,
++			       struct isp_pipe_task *pipe_task, u32 frame_num,
++			       u32 voter_type);
++
++struct isp_irq_handler_info {
++	u32 irq_bit;
++	x1isp_irq_handler irq_handler;
++};
++
++static struct isp_irq_handler_info g_host_irq_handler_infos[] = {
++	{ ISP_IRQ_BIT_PIPE_SOF, isp_pipe_sof_irq_handler },
++	{ ISP_IRQ_BIT_STAT_ERR, isp_pipe_irq_err_print_handler },
++	{ ISP_IRQ_BIT_SDE_SOF, isp_pipe_sde_sof_irq_handler },
++	{ ISP_IRQ_BIT_SDE_EOF, isp_pipe_sde_eof_irq_handler },
++	// {ISP_IRQ_BIT_RESET_DONE, isp_pipe_reset_done_irq_handler}, //always pipe0, vi do it
++	{ ISP_IRQ_BIT_AEM_EOF, isp_pipe_aem_eof_irq_handler },
++	{ ISP_IRQ_BIT_AFC_EOF, isp_pipe_afc_eof_irq_handler },
++	// {ISP_IRQ_BIT_ISP_ERR, isp_pipe_irq_err_print_handler},
++};
++
++struct isp_task_stat_map_info {
++	u8 count;
++	char stat_ids[3];	//max 3 stat at once
++};
++
++static struct isp_task_stat_map_info g_task_stat_map_infos[ISP_PIPE_TASK_TYPE_MAX] = {
++	{ 3, { ISP_STAT_ID_AWB, ISP_STAT_ID_LTM, ISP_STAT_ID_EIS} },	//sof firmware calc task
++	{ 1, { ISP_STAT_ID_AE, -1, -1} },	//eof firmware calc task
++	{ 1, { ISP_STAT_ID_AF, -1, -1} },	// af
++};
++
++__maybe_unused static int isp_pipe_get_task_type_by_stat_id(u32 stat_id)
++{
++	int task_type = -1;
++
++	if (stat_id == ISP_STAT_ID_AE || stat_id == ISP_STAT_ID_AWB)
++		task_type = ISP_PIPE_TASK_TYPE_SOF;
++	else if (stat_id == ISP_STAT_ID_AF)
++		task_type = ISP_PIPE_TASK_TYPE_AF;
++	else
++		isp_log_err("%s:unsupported stat id(%d) for task type!", __func__, stat_id);
++
++	return task_type;
++}
++
++/*
++ * The functions prefixed with x1isp are all exposed to other blocks.
++ */
++
++static int isp_pipe_config_irqmask(struct x1isp_pipe_dev *pipe_dev)
++{
++	int ret = 0;
++	u32 reg_addr = 0, reg_value = 0, reg_mask = 0;
++	u32 hw_pipe_id;
++
++	/*
++	 * need irq:
++	 * bit[0]:host_isp_pipe_sof_irq_mask
++	 * bit[11]:host_isp_statistics_err_irq_mask
++	 * bit[12]:host_isp_sde_sof_irq_mask
++	 * bit[26]:host_isp_aem_eof_irq
++	 * bit[29]:host_isp_afc_eof_irq_mask
++	 */
++
++	hw_pipe_id = pipe_dev->isp_irq_ctx.hw_pipe_id;
++	if (pipe_dev->pipedev_id <= ISP_PIPE_DEV_ID_1) {
++		//1. clear irq raw status
++		reg_addr = ISP_REG_OFFSET_TOP_PIPE(hw_pipe_id) + ISP_REG_IRQ_STATUS;
++		x1isp_reg_writel(reg_addr, 0xffffffff, 0xffffffff);
++
++		if (pipe_dev->frameinfo_get_by_eof || !pipe_dev->eof_task_hd_by_sof)
++			reg_value = BIT(0) | BIT(11) | BIT(12) | BIT(26) | BIT(29);
++		else
++			reg_value = BIT(0) | BIT(11) | BIT(12) | BIT(29);
++
++		if (pipe_dev->eof_task_hd_by_sof)
++			bitmap_set(&pipe_dev->pipe_tasks[ISP_PIPE_TASK_TYPE_SOF].
++				   stat_bitmap, ISP_STAT_ID_AE, 1);
++
++		reg_mask = reg_value;
++		reg_addr = ISP_REG_OFFSET_TOP_PIPE(hw_pipe_id) + ISP_REG_IRQ_MASK;
++		x1isp_reg_writel(reg_addr, reg_value, reg_mask);
++	} else {
++		ret = -1;
++		isp_log_err("unsupport x1isp pipe dev%d!", pipe_dev->pipedev_id);
++	}
++
++	return ret;
++}
++
++static int isp_pipe_clear_irqmask(struct x1isp_pipe_dev *pipe_dev)
++{
++	u32 reg_addr = 0, reg_value = 0, reg_mask = 0;
++	u32 hw_pipe_id;
++
++	hw_pipe_id = pipe_dev->isp_irq_ctx.hw_pipe_id;
++	if (pipe_dev->pipedev_id <= ISP_PIPE_DEV_ID_1) {
++		reg_value = 0;
++		reg_mask = BIT(0) | BIT(11) | BIT(12) | BIT(26) | BIT(29);
++		reg_addr = ISP_REG_OFFSET_TOP_PIPE(hw_pipe_id) + ISP_REG_IRQ_MASK;
++		x1isp_reg_writel(reg_addr, reg_value, reg_mask);
++	}
++
++	if (pipe_dev->eof_task_hd_by_sof)
++		bitmap_clear(&pipe_dev->pipe_tasks[ISP_PIPE_TASK_TYPE_SOF].stat_bitmap,
++			     ISP_STAT_ID_AE, 1);
++
++	return 0;
++}
++
++static int _isp_pipe_prepare_capture_memory(struct x1isp_pipe_dev *pipe_dev)
++{
++	pipe_dev->slice_reg_mem =
++	    kzalloc(X1ISP_SLICE_REG_MAX_NUM * sizeof(struct isp_reg_unit), GFP_KERNEL);
++	if (!pipe_dev->slice_reg_mem) {
++		isp_log_err("%s: alloc memory for slice regs failed!", __func__);
++		return -ENOMEM;
++	}
++
++	return 0;
++}
++
++static int _isp_pipe_free_capture_memory(struct x1isp_pipe_dev *pipe_dev)
++{
++	if (pipe_dev->slice_reg_mem) {
++		kfree(pipe_dev->slice_reg_mem);
++		pipe_dev->slice_reg_mem = NULL;
++	}
++
++	return 0;
++}
++
++static int x1isp_pipe_open(struct inode *inode, struct file *filp)
++{
++	int ret = 0;
++	struct isp_cdev_info *cdev_info =
++	    container_of(inode->i_cdev, struct isp_cdev_info, isp_cdev);
++	struct x1isp_pipe_dev *pipe_dev = NULL;
++
++	pipe_dev = (struct x1isp_pipe_dev *)(cdev_info->p_dev);
++	ISP_DRV_CHECK_POINTER(pipe_dev);
++	mutex_lock(&pipe_dev->isp_pipedev_mutex);
++	pipe_dev->open_cnt++;
++	if (1 == pipe_dev->open_cnt) {
++		x1isp_dev_open();
++		ret = x1isp_dev_clock_set(1);
++		if (ret)
++			goto fail_close_dev;;
++		ret = _isp_pipe_prepare_capture_memory(pipe_dev);
++		if (ret)
++			goto fail_clock;
++	}
++
++	filp->private_data = pipe_dev;
++	mutex_unlock(&pipe_dev->isp_pipedev_mutex);
++	isp_log_dbg("open x1isp pipe dev%d!", pipe_dev->pipedev_id);
++	return ret;
++
++fail_clock:
++	x1isp_dev_clock_set(0);
++fail_close_dev:
++	x1isp_dev_release();
++	pipe_dev->open_cnt--;
++	mutex_unlock(&pipe_dev->isp_pipedev_mutex);
++	return ret;
++}
++
++static int _isp_pipe_undeploy_driver(struct x1isp_pipe_dev *pipe_dev)
++{
++	int mem_index = 0;
++
++	for (mem_index = 0; mem_index < ISP_PIPE_WORK_TYPE_CAPTURE + 1; mem_index++) {
++		if (pipe_dev->isp_reg_mem[mem_index].config) {
++			if (pipe_dev->fd_buffer) {
++				x1isp_dev_put_viraddr_to_dma_buf(pipe_dev->isp_reg_mem[mem_index].dma_buffer,
++								  pipe_dev->isp_reg_mem[mem_index].kvir_addr);
++				dma_buf_put(pipe_dev->isp_reg_mem[mem_index].dma_buffer);
++			} else {
++				//phy addr to viraddr in kernel.
++				isp_log_err("%s: need to realize!", __func__);
++				return -EPERM;
++			}
++
++			pipe_dev->isp_reg_mem[mem_index].config = false;
++			memset(&pipe_dev->isp_reg_mem[mem_index], 0, sizeof(struct isp_kmem_info));
++		}
++	}
++
++	return 0;
++}
++
++static int _isp_pipe_close_with_exception(struct x1isp_pipe_dev *pipe_dev)
++{
++	int i, __maybe_unused cur_work_type = 0;
++
++	if (ISP_WORK_STATUS_START == pipe_dev->work_status) {
++		//stop and clear job first.
++		cur_work_type = pipe_dev->work_type;
++		_isp_pipe_job_clear(pipe_dev);
++	}
++	//try flush buffers when exit by unusual.
++	for (i = 0; i < pipe_dev->stats_node_cnt; i++)
++		x1isp_stat_try_flush_buffer(&pipe_dev->stats_nodes[i]);
++
++	if (atomic_read(&pipe_dev->isp_irq_ctx.cur_frame_num) > 0)
++		atomic_set(&pipe_dev->isp_irq_ctx.cur_frame_num, 0);
++
++	return 0;
++}
++
++static int x1isp_pipe_release(struct inode *inode, struct file *filp)
++{
++	int ret = 0, i;
++	struct isp_cdev_info *cdev_info =
++	    container_of(inode->i_cdev, struct isp_cdev_info, isp_cdev);
++	struct x1isp_pipe_dev *pipe_dev = NULL;
++
++	pipe_dev = (struct x1isp_pipe_dev *)(cdev_info->p_dev);
++	ISP_DRV_CHECK_POINTER(pipe_dev);
++	mutex_lock(&pipe_dev->isp_pipedev_mutex);
++	pipe_dev->open_cnt--;
++	if (0 == pipe_dev->open_cnt) {
++		_isp_pipe_close_with_exception(pipe_dev);
++		for (i = ISP_PIPE_TASK_TYPE_SOF; i <= ISP_PIPE_TASK_TYPE_AF; i++)
++			isp_pipe_task_job_init(&pipe_dev->pipe_tasks[i]);
++		_isp_pipe_undeploy_driver(pipe_dev);
++		x1isp_dev_clock_set(0);
++		x1isp_dev_release();
++		_isp_pipe_free_capture_memory(pipe_dev);
++		pipe_dev->capture_client_num = 0;
++	}
++
++	filp->private_data = NULL;
++	mutex_unlock(&pipe_dev->isp_pipedev_mutex);
++	isp_log_dbg("close x1isp pipe dev%d!", pipe_dev->pipedev_id);
++	return ret;
++}
++
++static void isp_pipe_fill_user_task_stat_result(struct isp_ubuf_uint *ubuf_uint,
++					 struct isp_kbuffer_info *kbuf_info)
++{
++	int plane_size = 0;
++
++	if (ubuf_uint) {
++		if (kbuf_info) {
++			ubuf_uint->plane_count = kbuf_info->plane_count;
++			ubuf_uint->buf_index = kbuf_info->buf_index;
++			plane_size = kbuf_info->plane_count * sizeof(struct isp_buffer_plane);
++			memcpy(ubuf_uint->buf_planes, kbuf_info->buf_planes, plane_size);
++		} else {
++			memset(ubuf_uint, 0, sizeof(struct isp_ubuf_uint));
++		}
++	}
++}
++
++static void isp_pipe_fill_user_task_data(struct isp_user_task_info *user_task, struct isp_kbuffer_info *kbuf_info, u32 stat_id)
++{
++	if (ISP_PIPE_TASK_TYPE_AF == user_task->task_type) {
++		if (ISP_STAT_ID_AF == stat_id)
++			isp_pipe_fill_user_task_stat_result(&user_task->stats_result.af_task.af_result, kbuf_info);
++		else if (ISP_STAT_ID_PDC == stat_id)
++			isp_pipe_fill_user_task_stat_result(&user_task->stats_result.af_task.pdc_result, kbuf_info);
++	} else if (ISP_PIPE_TASK_TYPE_SOF == user_task->task_type) {
++		if (ISP_STAT_ID_AWB == stat_id)
++			isp_pipe_fill_user_task_stat_result(&user_task->stats_result.sof_task.awb_result, kbuf_info);
++		else if (ISP_STAT_ID_EIS == stat_id)
++			isp_pipe_fill_user_task_stat_result(&user_task->stats_result.sof_task.eis_result, kbuf_info);
++		else if (ISP_STAT_ID_LTM == stat_id)
++			isp_pipe_fill_user_task_stat_result(&user_task->stats_result.sof_task.ltm_result, kbuf_info);
++		else if (ISP_STAT_ID_AE == stat_id)
++			isp_pipe_fill_user_task_stat_result(&user_task->stats_result.sof_task.ae_result, kbuf_info);
++	} else if (ISP_PIPE_TASK_TYPE_EOF == user_task->task_type) {
++		isp_pipe_fill_user_task_stat_result(&user_task->stats_result.eof_task.ae_result, kbuf_info);
++	}
++}
++
++static void isp_pipe_task_get_stats_result(struct x1isp_pipe_dev *pipe_dev,
++				    struct isp_pipe_task *pipe_task,
++				    struct isp_user_task_info *user_task, u32 frame_num,
++				    u32 discard)
++{
++	int set_bit = -1, node_index = 0, stat_id = 0;
++	struct isp_kbuffer_info *kbuf_info = NULL;
++	u32 find_frame = 0;
++	struct x1isp_stats_node *stats_node = NULL;
++
++	for_each_set_bit(set_bit, &pipe_task->stat_bitmap, ISP_STAT_ID_MAX) {
++		if (set_bit > ISP_STAT_ID_MAX) {
++			//slave pipe stat
++			if (pipe_dev->stats_node_cnt < 2) {
++				isp_log_err
++				    ("fatal error:stat bitmap use slave pipe, but stat node count is %d!",
++				     pipe_dev->stats_node_cnt);
++				continue;
++			}
++			node_index = 1;
++		} else {
++			node_index = 0;
++		}
++
++		stat_id = set_bit - (node_index * ISP_SLAVE_STAT_ID_AE);
++		stats_node = &pipe_dev->stats_nodes[node_index];
++		if (stat_id == ISP_STAT_ID_EIS)
++			find_frame = frame_num - 1;	//EIS must find the previous frame.
++		else
++			find_frame = frame_num;
++		if (discard) {
++			x1isp_stat_get_donebuf_by_frameid(stats_node, stat_id, find_frame, true);
++		} else {
++			kbuf_info = x1isp_stat_get_donebuf_by_frameid(stats_node, stat_id,
++								       find_frame, false);
++			isp_pipe_fill_user_task_data(user_task, kbuf_info, stat_id);
++		}
++	}
++}
++
++int isp_pipe_task_job_init(struct isp_pipe_task *pipe_task)
++{
++	int i;
++
++	atomic_set(&pipe_task->frame_num, 0);
++	pipe_task->complete_cnt = 0;
++	pipe_task->complete_frame_num = 0;
++	reinit_completion(&pipe_task->wait_complete);
++
++	pipe_task->task_trigger = false;
++
++	pipe_task->vote_system.cur_ticket_cnt = 0;
++	pipe_task->use_vote_sys = false;
++	for (i = 0; i < pipe_task->vote_system.sys_trigger_num; i++)
++		pipe_task->vote_system.voter_validity[i] = false;
++
++	return 0;
++}
++
++static int x1isp_pipe_wait_interrupts(struct x1isp_pipe_dev *pipe_dev,
++				struct isp_user_task_info *user_task)
++{
++	int ret = 0, hw_pipe_id = 0, task_type = -1, work_cnt = 0;
++	struct completion *wait_complete = NULL;
++	struct isp_pipe_task *cur_pipe_task = NULL;
++	unsigned long timeout = 0;
++	int frame_num = 0;
++
++	PIPE_DEVID_TO_HW_PIPELINE_ID(pipe_dev->pipedev_id, hw_pipe_id);
++	if (hw_pipe_id >= ISP_HW_PIPELINE_ID_MAX) {
++		isp_log_err("%s: Please check the pipeline id(%d)!", __func__,
++			    hw_pipe_id);
++		return -EINVAL;
++	}
++
++	task_type = user_task->task_type;
++	if (task_type >= ISP_PIPE_TASK_TYPE_MAX) {
++		isp_log_err("%s: Invalid task type(%d)!", __func__, task_type);
++		return -EINVAL;
++	}
++
++	cur_pipe_task = &pipe_dev->pipe_tasks[task_type];
++	wait_complete = &cur_pipe_task->wait_complete;
++
++	timeout = msecs_to_jiffies(3000);
++	ret = wait_for_completion_timeout(wait_complete, timeout);
++	if (0 == ret) {
++		if (ISP_PIPE_WORK_TYPE_PREVIEW == pipe_dev->work_type)
++			isp_log_warn
++			    ("wait for isp(p%d) interrupt irq timeout for task(%d), state=%ld,%ld!",
++			     hw_pipe_id, task_type,
++			     pipe_dev->isp_irq_ctx.isp_irq_tasklet.state,
++			     pipe_dev->isp_irq_ctx.isp_dma_irq_tasklet.state);
++		//wakeup user
++		return -EAGAIN;
++	}
++	//lock used only between thread and soft irq.
++	spin_lock_bh(&cur_pipe_task->complete_lock);
++	work_cnt = cur_pipe_task->complete_cnt--;
++	frame_num = cur_pipe_task->complete_frame_num;
++	spin_unlock_bh(&cur_pipe_task->complete_lock);
++	//get stat result.
++	if (work_cnt > 0) {
++		user_task->result_valid = true;
++		user_task->frame_number = frame_num;
++		user_task->work_status = pipe_dev->work_status;
++		if (ISP_WORK_STATUS_START == pipe_dev->work_status) {
++			isp_pipe_task_get_stats_result(pipe_dev, cur_pipe_task,
++						       user_task, frame_num, false);
++		} else if (ISP_WORK_STATUS_STOP == pipe_dev->work_status) {
++			//clear some flag during job.
++		}
++		ret = 0;
++	} else {
++		isp_log_err("%s: fatal error! the complete count is %d!", __func__,
++			    work_cnt);
++		ret = -EPERM;
++	}
++
++	return ret;
++}
++
++static int isp_pipe_start_task_vote(struct x1isp_pipe_dev *pipe_dev, unsigned int enable)
++{
++	int ret = 0;
++	struct isp_pipe_task *af_task = NULL;
++
++	af_task = &pipe_dev->pipe_tasks[ISP_PIPE_TASK_TYPE_AF];
++	if (enable) {
++		//atomic bitops
++		set_bit(ISP_STAT_ID_PDC, &af_task->stat_bitmap);
++		af_task->use_vote_sys = true;
++		af_task->stat_bits_cnt++;
++		isp_log_dbg("enable pdc voter,bitmap=0x%lx!", af_task->stat_bitmap);
++	} else {
++		clear_bit(ISP_STAT_ID_PDC, &af_task->stat_bitmap);
++		af_task->stat_bits_cnt--;
++		af_task->use_vote_sys = false;
++		isp_log_dbg("disable pdc voter,bitmap=0x%lx!", af_task->stat_bitmap);
++	}
++
++	return ret;
++}
++
++//tasklet context
++static int x1isp_pipe_notify_event(void *pdev, u32 event, void *payload, u32 load_len)
++{
++	int ret = 0;
++	struct x1isp_pipe_dev *pipe_dev = (struct x1isp_pipe_dev *)pdev;
++	struct stats_notify_params *event_params = NULL;
++
++	ISP_DRV_CHECK_POINTER(pipe_dev);
++	ISP_DRV_CHECK_POINTER(payload);
++
++	event_params = (struct stats_notify_params *)payload;
++	if (event_params->stat_id != ISP_STAT_ID_PDC) {
++		isp_log_err("only support pdc dma trigger vote system!");
++		return -EPERM;
++	}
++
++	switch (event) {
++	case PIPE_EVENT_TRIGGER_VOTE_SYS:
++		ret = isp_pipe_start_task_vote(pipe_dev, event_params->event_enable);
++		break;
++	case PIPE_EVENT_CAST_VOTE:
++		ret = isp_pipe_task_vote_handler(pipe_dev,
++						 &pipe_dev->pipe_tasks[ISP_PIPE_TASK_TYPE_AF],
++						 event_params->frame_id,
++						 TASK_VOTER_PDC_EOF);
++		break;
++	default:
++		isp_log_err("unknown this envent:%d!", event);
++		return -EINVAL;
++	}
++	return ret;
++}
++
++static int x1isp_pipe_enable_pdc_af(struct x1isp_pipe_dev *pipe_dev, u32 *enable)
++{
++	int ret = 0, i;
++	u32 pdc_enable = *enable;
++
++	for (i = 0; i < pipe_dev->stats_node_cnt; i++) {
++		ret = x1isp_stat_dma_dynamic_enable(&pipe_dev->stats_nodes[i],
++						     ISP_STAT_ID_PDC, pdc_enable);
++	}
++
++	return ret;
++}
++
++static int __isp_pipe_start_preview_job(struct x1isp_pipe_dev *pipe_dev, u32 switch_stream)
++{
++	int i, ret = 0;
++
++	//preview need all stats while capture don't
++	for (i = 0; i < pipe_dev->stats_node_cnt; i++) {
++		if (!switch_stream) {
++			ret = x1isp_stat_node_streamon_dma_port(&pipe_dev->stats_nodes[i]);
++			if (ret)
++				return ret;
++		}
++
++		x1isp_stat_node_cfg_dma_irqmask(&pipe_dev->stats_nodes[i]);
++	}
++
++	isp_pipe_config_irqmask(pipe_dev);
++
++	return 0;
++}
++
++static int isp_pipe_start_job(struct x1isp_pipe_dev *pipe_dev, u32 work_type)
++{
++	int ret = 0;
++
++	mutex_lock(&pipe_dev->isp_pipedev_mutex);
++	if (ISP_WORK_STATUS_START == pipe_dev->work_status) {
++		isp_log_err("the isp pipedev(%d) is already start work at type:%d!",
++			    pipe_dev->pipedev_id, pipe_dev->work_type);
++		ret = -EPERM;
++		goto Safe_Exit;
++	}
++
++	if (ISP_PIPE_WORK_TYPE_PREVIEW == work_type) {
++		ret = __isp_pipe_start_preview_job(pipe_dev, false);
++		if (ret)
++			goto Safe_Exit;
++	}
++
++	pipe_dev->work_type = work_type;
++	pipe_dev->work_status = ISP_WORK_STATUS_START;
++
++Safe_Exit:
++	mutex_unlock(&pipe_dev->isp_pipedev_mutex);
++
++	return ret;
++}
++
++static int __isp_pipe_clear_preview_job(struct x1isp_pipe_dev *pipe_dev, u32 switch_stream)
++{
++	int i = 0;
++
++	//wait tasklet run and disable it.
++	tasklet_disable(&pipe_dev->isp_irq_ctx.isp_irq_tasklet);
++	tasklet_disable(&pipe_dev->isp_irq_ctx.isp_dma_irq_tasklet);
++
++	for (i = 0; i < pipe_dev->stats_node_cnt; i++) {
++		x1isp_stat_node_clear_dma_irqmask(&pipe_dev->stats_nodes[i]);
++		x1isp_stat_reset_dma_busybuf_frameid(&pipe_dev->stats_nodes[i]);
++		if (!switch_stream) {
++			x1isp_stat_node_streamoff_dma_port(&pipe_dev->stats_nodes[i]);
++			x1isp_stat_job_flags_init(&pipe_dev->stats_nodes[i]);
++		}
++	}
++
++	isp_pipe_clear_irqmask(pipe_dev);
++	//enable tasklet, make sure enable/disable tasklet operation is symmetric.
++	tasklet_enable(&pipe_dev->isp_irq_ctx.isp_irq_tasklet);
++	tasklet_enable(&pipe_dev->isp_irq_ctx.isp_dma_irq_tasklet);
++	atomic_set(&pipe_dev->isp_irq_ctx.cur_frame_num, 0);
++
++	return 0;
++}
++
++int _isp_pipe_job_clear(struct x1isp_pipe_dev *pipe_dev)
++{
++	//declare stop work flag first.
++	pipe_dev->work_status = ISP_WORK_STATUS_STOP;
++
++	if (ISP_PIPE_WORK_TYPE_PREVIEW == pipe_dev->work_type)
++		__isp_pipe_clear_preview_job(pipe_dev, false);
++
++	pipe_dev->work_type = ISP_PIPE_WORK_TYPE_INIT;
++	return 0;
++}
++
++static int isp_pipe_switch_stream_job(struct x1isp_pipe_dev *pipe_dev, u32 work_type)
++{
++	int ret = 0;
++
++	if (pipe_dev->open_cnt == 1)
++		return ret;	//needn't switch
++
++	mutex_lock(&pipe_dev->isp_pipedev_mutex);
++	//clear last work
++	if (work_type != pipe_dev->work_type)
++		if (ISP_PIPE_WORK_TYPE_PREVIEW == pipe_dev->work_type)
++			__isp_pipe_clear_preview_job(pipe_dev, true);
++	//start next work
++	if (ISP_PIPE_WORK_TYPE_CAPTURE == work_type) {
++		pipe_dev->capture_client_num++;
++		if (1 == pipe_dev->capture_client_num) {
++			pipe_dev->work_type = work_type;
++			pipe_dev->work_status = ISP_WORK_STATUS_START;
++		}
++	} else {
++		//start preview wait all capture client done
++		pipe_dev->capture_client_num--;
++		if (0 == pipe_dev->capture_client_num) {
++			__isp_pipe_start_preview_job(pipe_dev, true);
++			pipe_dev->work_type = work_type;
++			pipe_dev->work_status = ISP_WORK_STATUS_START;
++		}
++	}
++	mutex_unlock(&pipe_dev->isp_pipedev_mutex);
++
++	return ret;
++}
++
++static int isp_pipe_stop_job(struct x1isp_pipe_dev *pipe_dev, u32 work_type)
++{
++	int ret = 0, i;
++	struct isp_pipe_task *pipe_task = NULL;
++
++	mutex_lock(&pipe_dev->isp_pipedev_mutex);
++	if (pipe_dev->work_status != ISP_WORK_STATUS_START) {
++		isp_log_err("the isp pipedev(%d) isn't start work!", pipe_dev->pipedev_id);
++		ret = -EPERM;
++		goto Safe_Exit;
++	}
++
++	if (pipe_dev->work_type != work_type) {
++		isp_log_warn("the isp pipedev(%d) worktype(%d) isn't match your's(%d)!",
++			     pipe_dev->pipedev_id, pipe_dev->work_type, work_type);
++	}
++
++	_isp_pipe_job_clear(pipe_dev);
++
++	//wakeup user to stop work
++	if (ISP_PIPE_WORK_TYPE_PREVIEW == work_type) {
++		for (i = ISP_PIPE_TASK_TYPE_SOF; i <= ISP_PIPE_TASK_TYPE_AF; i++) {
++			pipe_task = &pipe_dev->pipe_tasks[i];
++			//lock used only between thread and soft irq.
++			spin_lock_bh(&pipe_task->complete_lock);
++			pipe_task->complete_cnt++;
++			complete(&pipe_task->wait_complete);
++			spin_unlock_bh(&pipe_task->complete_lock);
++		}
++	}
++
++Safe_Exit:
++	mutex_unlock(&pipe_dev->isp_pipedev_mutex);
++
++	return ret;
++}
++
++static int x1isp_pipe_notify_jobs(struct x1isp_pipe_dev *pipe_dev,
++			    struct isp_job_describer *job_action)
++{
++	int ret = 0;
++
++	ISP_DRV_CHECK_POINTER(job_action);
++	ISP_DRV_CHECK_PARAMETERS(job_action->work_type, ISP_PIPE_WORK_TYPE_PREVIEW,
++				 ISP_PIPE_WORK_TYPE_CAPTURE, "job type");
++
++	if (ISP_JOB_ACTION_START == job_action->action) {
++		ret = isp_pipe_start_job(pipe_dev, job_action->work_type);
++	} else if (ISP_JOB_ACTION_STOP == job_action->action) {
++		ret = isp_pipe_stop_job(pipe_dev, job_action->work_type);
++	} else if (ISP_JOB_ACTION_RESTART == job_action->action) {
++
++	} else if (ISP_JOB_ACTION_SWITCH == job_action->action) {
++		ret = isp_pipe_switch_stream_job(pipe_dev, job_action->work_type);
++	}
++
++	return ret;
++}
++
++static int x1isp_pipe_deploy_driver(struct x1isp_pipe_dev *pipe_dev, struct isp_drv_deployment *drv_deploy)
++{
++	int ret = 0, mem_index = 0;
++	struct dma_buf *dma_buffer = NULL;
++
++	//such as reg mem,we should map kvir_addr?
++	ISP_DRV_CHECK_POINTER(drv_deploy);
++	ISP_DRV_CHECK_PARAMETERS(drv_deploy->work_type, ISP_PIPE_WORK_TYPE_PREVIEW,
++				 ISP_PIPE_WORK_TYPE_CAPTURE, "pipe_work_type");
++	PIPE_WORK_TYPE_TO_MEM_INDEX(drv_deploy->work_type, mem_index);
++	mutex_lock(&pipe_dev->isp_pipedev_mutex);
++	if (ISP_PIPE_WORK_TYPE_PREVIEW == drv_deploy->work_type) {
++		if (pipe_dev->isp_reg_mem[mem_index].config) {
++			isp_log_err("%s:redeploy isp pipe(%d), index:%d!", __func__, pipe_dev->pipedev_id, mem_index);
++			ret = -EPERM;
++			goto Safe_Exit;
++		}
++	} else {
++		if (pipe_dev->isp_reg_mem[mem_index].config
++			&& pipe_dev->isp_reg_mem[mem_index + 1].config) {
++			isp_log_err("%s:redeploy isp pipe(%d), index:%d!", __func__, pipe_dev->pipedev_id, mem_index);
++			ret = -EPERM;
++			goto Safe_Exit;
++		}
++
++		if (pipe_dev->isp_reg_mem[mem_index].config)
++			mem_index += 1;
++	}
++
++	pipe_dev->fd_buffer = drv_deploy->fd_buffer;
++	if (pipe_dev->fd_buffer) {
++		dma_buffer = dma_buf_get(drv_deploy->reg_mem.fd);
++		if (IS_ERR(dma_buffer)) {
++			isp_log_err("%s: get dma buffer failed!", __func__);
++			ret = -EBADF;
++			goto Safe_Exit;
++		}
++		pipe_dev->isp_reg_mem[mem_index].mem.fd = drv_deploy->reg_mem.fd;
++		pipe_dev->isp_reg_mem[mem_index].dma_buffer = dma_buffer;
++		pipe_dev->isp_reg_mem[mem_index].mem_size = drv_deploy->reg_mem_size;
++		ret = x1isp_dev_get_viraddr_from_dma_buf(dma_buffer, &pipe_dev->isp_reg_mem[mem_index].kvir_addr);
++		if (ret)
++			goto Safe_Exit;
++	} else {
++		//phy addr to viraddr in kernel.
++		isp_log_err("%s: need to realize!", __func__);
++		ret = -EPERM;
++		goto Safe_Exit;
++	}
++
++	pipe_dev->isp_reg_mem[mem_index].config = true;
++	drv_deploy->reg_mem_index = mem_index;
++
++Safe_Exit:
++	mutex_unlock(&pipe_dev->isp_pipedev_mutex);
++	return ret;
++}
++
++static int x1isp_pipe_undeploy_driver(struct x1isp_pipe_dev *pipe_dev, u32 mem_index)
++{
++	ISP_DRV_CHECK_MAX_PARAMETERS(mem_index, ISP_PIPE_WORK_TYPE_CAPTURE, "pipe mem index");
++	if (pipe_dev->isp_reg_mem[mem_index].config) {
++		if (pipe_dev->fd_buffer) {
++			x1isp_dev_put_viraddr_to_dma_buf(pipe_dev->isp_reg_mem[mem_index].dma_buffer,
++							  pipe_dev->isp_reg_mem[mem_index].kvir_addr);
++			dma_buf_put(pipe_dev->isp_reg_mem[mem_index].dma_buffer);
++		} else {
++			//phy addr to viraddr in kernel.
++			isp_log_err("%s: need to realize!", __func__);
++			return -EPERM;
++		}
++
++		pipe_dev->isp_reg_mem[mem_index].config = false;
++		memset(&pipe_dev->isp_reg_mem[mem_index], 0, sizeof(struct isp_kmem_info));
++	}
++
++	return 0;
++}
++
++static int x1isp_pipe_request_stats_buffer(struct x1isp_pipe_dev *pipe_dev,
++				     struct isp_buffer_request_info *request_info)
++{
++	int ret = 0, i;
++
++	for (i = 0; i < pipe_dev->stats_node_cnt; i++)	//normal 1
++		ret = x1isp_stat_reqbuffer(&pipe_dev->stats_nodes[i], request_info);
++
++	return ret;
++}
++
++static int x1isp_pipe_enqueue_stats_buffer(struct x1isp_pipe_dev *pipe_dev,
++				     struct isp_buffer_enqueue_info *enqueue_info)
++{
++	int ret = 0, i;
++
++	for (i = 0; i < pipe_dev->stats_node_cnt; i++)	//normal 1
++		ret = x1isp_stat_qbuffer(&pipe_dev->stats_nodes[i], enqueue_info);
++
++	return ret;
++}
++
++static int x1isp_pipe_flush_stats_buffer(struct x1isp_pipe_dev *pipe_dev)
++{
++	int ret = 0, i;
++
++	for (i = 0; i < pipe_dev->stats_node_cnt; i++)	//normal 1
++		ret = x1isp_stat_flush_buffer(&pipe_dev->stats_nodes[i]);
++
++	return ret;
++}
++
++static int _isp_pipe_set_slice_regs(void *kreg_mem, struct isp_slice_regs *slice_reg,
++			     int slice_index)
++{
++	int ret = 0, reg_count;
++
++	reg_count = slice_reg->reg_count;
++	if (reg_count > X1ISP_SLICE_REG_MAX_NUM) {
++		isp_log_err("%s:slice reg count:%d is greater than maxnum(%d)!",
++			    __func__, reg_count, X1ISP_SLICE_REG_MAX_NUM);
++		return -EINVAL;
++	}
++
++	if (copy_from_user(kreg_mem, (void __user *)slice_reg->data,
++			   sizeof(struct isp_reg_unit) * reg_count)) {
++		isp_log_err("failed to copy slice(%d) reg from user", slice_index);
++		return -EFAULT;
++	}
++
++	ret = x1isp_reg_write_brust(kreg_mem, reg_count, false, NULL);
++	memset(kreg_mem, 0, sizeof(struct isp_reg_unit) * reg_count);
++
++	return ret;
++}
++
++static int x1isp_pipe_trigger_capture(struct x1isp_pipe_dev *pipe_dev,
++				struct isp_capture_package *capture_package)
++{
++	int ret = 0, slice_count, i, stop_job = 0, switch_job = 0;
++	struct camera_capture_slice_info camera_slice_info;
++	struct spm_camera_vi_ops *vi_ops = NULL;
++	u32 wait_time = 5000, vi_exit = 0;
++
++	ISP_DRV_CHECK_POINTER(capture_package);
++	slice_count = capture_package->slice_count;
++	if (slice_count > X1ISP_SLICE_MAX_NUM) {
++		isp_log_err("%s:slice count:%d is greater than maxnum(%d)!", __func__,
++			    slice_count, X1ISP_SLICE_MAX_NUM);
++		return -EINVAL;
++	}
++
++	if (ISP_WORK_STATUS_START == pipe_dev->work_status
++	    && ISP_PIPE_WORK_TYPE_PREVIEW == pipe_dev->work_type) {
++		isp_log_err("%s:isp pipedev%d is working on preview!", __func__,
++			    pipe_dev->pipedev_id);
++		return -EPERM;
++	}
++
++	x1isp_dev_get_vi_ops(&vi_ops);
++	if (vi_ops == NULL) {
++		isp_log_err("%s:isp pipedev%d get vi operation failed!", __func__,
++			    pipe_dev->pipedev_id);
++		// return -EPERM;
++	}
++
++	mutex_lock(&pipe_dev->pipedev_capture_mutex);
++	if (pipe_dev->work_status != ISP_WORK_STATUS_START) {
++		isp_pipe_start_job(pipe_dev, ISP_PIPE_WORK_TYPE_CAPTURE);
++		stop_job = true;
++	} else {
++		switch_job = true;
++	}
++
++	memset(&camera_slice_info, 0, sizeof(struct camera_capture_slice_info));
++	camera_slice_info.total_slice_cnt = slice_count;
++	for (i = 0; i < slice_count; i++) {
++		//1. set slice regs
++		ret = _isp_pipe_set_slice_regs(pipe_dev->slice_reg_mem,
++					       &capture_package->capture_slice_packs[i].slice_reg,
++					       i);
++		if (ret)
++			goto vi_fail;
++		//2. notify vi start and wait done
++		camera_slice_info.hw_pipe_id = pipe_dev->pipedev_id;
++		camera_slice_info.slice_width =
++		    capture_package->capture_slice_packs[i].slice_width;
++		camera_slice_info.raw_read_offset =
++		    capture_package->capture_slice_packs[i].raw_read_offset;
++		camera_slice_info.yuv_out_offset =
++		    capture_package->capture_slice_packs[i].yuv_out_offset;
++		camera_slice_info.dwt_offset[0] =
++		    capture_package->capture_slice_packs[i].dwt_offset[0];
++		camera_slice_info.dwt_offset[1] =
++		    capture_package->capture_slice_packs[i].dwt_offset[1];
++		camera_slice_info.dwt_offset[2] =
++		    capture_package->capture_slice_packs[i].dwt_offset[2];
++		camera_slice_info.dwt_offset[3] =
++		    capture_package->capture_slice_packs[i].dwt_offset[3];
++		if (vi_ops) {
++			ret = vi_ops->notify_caputre_until_done(i, &camera_slice_info, wait_time);	//ms
++			if (ret) {
++				isp_log_err("isp pipedev%d capture slice%d failed!",
++					    pipe_dev->pipedev_id, i);
++				goto job_exit;
++			}
++
++			if (0 == vi_exit)
++				vi_exit = 1;
++		}
++	}
++
++	isp_log_dbg("isp pipe(%d) capture done!", pipe_dev->pipedev_id);
++	if (stop_job)
++		isp_pipe_stop_job(pipe_dev, ISP_PIPE_WORK_TYPE_CAPTURE);
++
++	if (switch_job)
++		isp_pipe_switch_stream_job(pipe_dev, ISP_PIPE_WORK_TYPE_PREVIEW);
++
++	mutex_unlock(&pipe_dev->pipedev_capture_mutex);
++	return ret;
++
++vi_fail:
++	if (vi_exit) {
++		camera_slice_info.exception_exit = 1;
++		vi_ops->notify_caputre_until_done(0, &camera_slice_info, wait_time);
++	}
++job_exit:
++	if (stop_job)
++		isp_pipe_stop_job(pipe_dev, ISP_PIPE_WORK_TYPE_CAPTURE);
++
++	if (switch_job)
++		isp_pipe_switch_stream_job(pipe_dev, ISP_PIPE_WORK_TYPE_PREVIEW);
++
++	mutex_unlock(&pipe_dev->pipedev_capture_mutex);
++	return ret;
++}
++
++static int x1isp_pipe_set_endframe_work(struct x1isp_pipe_dev *pipe_dev,
++				  struct isp_endframe_work_info *end_info)
++{
++	int ret = 0;
++
++	pipe_dev->eof_task_hd_by_sof = end_info->process_ae_by_sof;
++	pipe_dev->frameinfo_get_by_eof = end_info->get_frameinfo_by_eof;
++	return ret;
++}
++
++static long x1isp_pipe_ioctl_core(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	int ret = 0;
++	struct x1isp_pipe_dev *pipe_dev = file->private_data;
++	struct isp_regs_info *user_regs;
++
++	ISP_DRV_CHECK_POINTER(pipe_dev);
++	switch (cmd) {
++	case ISP_IOC_DEPLOY_DRV:
++		ret = x1isp_pipe_deploy_driver(pipe_dev, (struct isp_drv_deployment*)arg);
++		break;
++	case ISP_IOC_UNDEPLOY_DRV:
++		ret = x1isp_pipe_undeploy_driver(pipe_dev, *((u32*)arg));
++		break;
++	case ISP_IOC_SET_REG:
++		user_regs = (struct isp_regs_info*)arg;
++
++		if (pipe_dev->isp_reg_mem[user_regs->mem_index].config) {
++			if (pipe_dev->isp_reg_mem[user_regs->mem_index].mem.fd != user_regs->mem.fd) {
++				isp_log_err("please use deploy isp driver reg memory(fd:%d), your's %d!",
++					pipe_dev->isp_reg_mem[user_regs->mem_index].mem.fd, user_regs->mem.fd);
++				ret = -EINVAL;
++			} else {
++				ret = x1isp_reg_write_brust(user_regs->data, user_regs->size, true,
++						pipe_dev->isp_reg_mem[user_regs->mem_index].kvir_addr);
++			}
++		} else {
++			isp_log_err("please deploy isp driver first, index:%d!", user_regs->mem_index);
++			ret = -EPERM;
++		}
++		break;
++	case ISP_IOC_GET_REG:
++		ret =  x1isp_reg_read_brust((struct isp_regs_info*)arg);
++		break;
++	case ISP_IOC_SET_PDC:
++		ret = x1isp_pipe_enable_pdc_af(pipe_dev, (u32*)arg);
++		break;
++	case ISP_IOC_SET_JOB:
++		ret = x1isp_pipe_notify_jobs(pipe_dev, (struct isp_job_describer*)arg);
++		break;
++	case ISP_IOC_GET_INTERRUPT:
++		ret = x1isp_pipe_wait_interrupts(pipe_dev, (struct isp_user_task_info*)arg);
++		break;
++	case ISP_IOC_REQUEST_BUFFER:
++		ret = x1isp_pipe_request_stats_buffer(pipe_dev, (struct isp_buffer_request_info*)arg);
++		break;
++	case ISP_IOC_ENQUEUE_BUFFER:
++		ret = x1isp_pipe_enqueue_stats_buffer(pipe_dev, (struct isp_buffer_enqueue_info*)arg);
++		break;
++	case ISP_IOC_FLUSH_BUFFER:
++		ret = x1isp_pipe_flush_stats_buffer(pipe_dev);
++		break;
++	case ISP_IOC_TRIGGER_CAPTURE:
++		ret = x1isp_pipe_trigger_capture(pipe_dev, (struct isp_capture_package*)arg);
++		break;
++	case ISP_IOC_SET_SINGLE_REG:
++		ret = x1isp_reg_write_single((struct isp_reg_unit*)arg);
++		break;
++	case ISP_IOC_SET_END_FRAME_WORK:
++		ret = x1isp_pipe_set_endframe_work(pipe_dev, ((struct isp_endframe_work_info*)arg));
++		break;
++	default:
++		isp_log_err("unsupport the cmd: %d!", cmd);
++		ret = -ENOIOCTLCMD;
++		break;
++	}
++
++	if (ret)
++		isp_log_dbg("the cmd: %d! ioctl failed, ret=%d!", cmd, ret);
++
++	return ret;
++}
++
++static long x1isp_pipe_unlocked_ioctl(struct file *file, unsigned int cmd,
++				       unsigned long arg)
++{
++	long ret = 0;
++
++	ret = x1isp_dev_copy_user(file, cmd, (void *)arg, x1isp_pipe_ioctl_core);
++	return ret;
++}
++
++//fixme: add compat in the future
++#if 0
++//#ifdef CONFIG_COMPAT
++
++struct isp_regs_info32 {
++	union {
++		__u64 phy_addr;
++		__s32 fd;
++	} mem;
++	__u32 size;
++	compat_caddr_t data;	/* contains some isp_reg_unit */
++	__u32 mem_index;
++};
++
++struct isp_slice_regs32 {
++	__u32 reg_count;
++	compat_caddr_t data;	/* contains some isp_reg_unit */
++};
++
++struct isp_capture_slice_pack32 {
++	__s32 slice_width;
++	__s32 raw_read_offset;
++	__s32 yuv_out_offset;
++	__s32 dwt_offset[4];
++	struct isp_slice_regs32 slice_reg;
++};
++
++struct isp_capture_package32 {
++	__u32 slice_count;
++	struct isp_capture_slice_pack32 capture_slice_packs[X1ISP_SLICE_MAX_NUM];
++};
++
++#define ISP_IOC_SET_REG32 _IOW(IOC_X1_ISP_TYPE, ISP_IOC_NR_SET_REG, struct isp_regs_info32)
++#define ISP_IOC_GET_REG32 _IOWR(IOC_X1_ISP_TYPE, ISP_IOC_NR_GET_REG, struct isp_regs_info32)
++#define ISP_IOC_TRIGGER_CAPTURE32 _IOWR(IOC_X1_ISP_TYPE, ISP_IOC_NR_TRIGGER_CAPTURE, struct isp_capture_package32)
++
++/* Use the same argument order as copy_in_user */
++#define assign_in_user(to, from)					\
++({									\
++	typeof(*from) __assign_tmp;					\
++									\
++	get_user(__assign_tmp, from) || put_user(__assign_tmp, to);	\
++})
++
++static int x1isp_alloc_userspace(unsigned int size, u32 aux_space,
++				  void __user **up_native)
++{
++	*up_native = compat_alloc_user_space(size + aux_space);
++	if (!*up_native)
++		return -ENOMEM;
++	if (clear_user(*up_native, size))
++		return -EFAULT;
++	return 0;
++}
++
++static int x1isp_get_user_regs(struct isp_regs_info __user *kp,
++				struct isp_regs_info32 __user *up)
++{
++	compat_uptr_t tmp;
++
++	if (!access_ok(up, sizeof(struct isp_regs_info32)) ||
++	    assign_in_user(&kp->size, &up->size) ||
++	    assign_in_user(&kp->mem_index, &up->mem_index) ||
++	    get_user(tmp, &up->data) ||
++	    put_user(compat_ptr(tmp), &kp->data) ||
++	    copy_in_user(&kp->mem, &up->mem, sizeof(kp->mem)))
++		return -EFAULT;
++
++	return 0;
++}
++
++static int x1isp_put_user_regs(struct isp_regs_info __user *kp,
++				struct isp_regs_info32 __user *up)
++{
++	void *edid;
++
++	if (!access_ok(up, sizeof(*up)) ||
++	    assign_in_user(&up->size, &kp->size) ||
++	    assign_in_user(&up->mem_index, &kp->mem_index) ||
++	    get_user(edid, &kp->data) ||
++	    put_user(ptr_to_compat(edid), &up->data) ||
++	    copy_in_user(&up->mem, &kp->mem, sizeof(kp->mem)))
++		return -EFAULT;
++
++	return 0;
++}
++
++static int x1isp_get_user_capture_package(struct isp_capture_package __user *kp,
++					   struct isp_capture_package32 __user *up)
++{
++	compat_uptr_t tmp;
++	__u32 i, count;
++
++	if (!access_ok(up, sizeof(struct isp_capture_package32)) ||
++	    assign_in_user(&kp->slice_count, &up->slice_count) ||
++	    get_user(count, &up->slice_count))
++		return -EFAULT;
++
++	for (i = 0; i < count; i++) {
++		if (assign_in_user(&kp->capture_slice_packs[i].slice_width, &up->capture_slice_packs[i].slice_width) ||
++			assign_in_user(&kp->capture_slice_packs[i].raw_read_offset, &up->capture_slice_packs[i].raw_read_offset) ||
++			assign_in_user(&kp->capture_slice_packs[i].yuv_out_offset, &up->capture_slice_packs[i].yuv_out_offset) ||
++			copy_in_user(&kp->capture_slice_packs[i].dwt_offset, &up->capture_slice_packs[i].dwt_offset,
++				sizeof(kp->capture_slice_packs[i].dwt_offset)))
++			return -EFAULT;
++
++		if (assign_in_user(&kp->capture_slice_packs[i].slice_reg.reg_count, &up->capture_slice_packs[i].slice_reg.reg_count) ||
++			get_user(tmp, &up->capture_slice_packs[i].slice_reg.data) ||
++			put_user(compat_ptr(tmp), &kp->capture_slice_packs[i].slice_reg.data))
++			return -EFAULT;
++	}
++
++	return 0;
++}
++
++static long x1isp_pipe_compat_ioctl(struct file *file, unsigned int cmd,
++				     unsigned long arg)
++{
++	long ret = 0;
++	void __user *up_native = NULL;
++	void __user *up = compat_ptr(arg);
++	int compatible_arg = 1;
++
++	/* maybe do some convention, like user space memeory or 64bit to 32bit */
++
++	switch (cmd) {
++	case ISP_IOC_SET_REG32:
++		cmd = ISP_IOC_SET_REG;
++		ret =
++		    x1isp_alloc_userspace(sizeof(struct isp_regs_info), 0, &up_native);
++		if (!ret)
++			x1isp_get_user_regs(up_native, up);
++		else
++			isp_log_err("alloc userspace for ISP_IOC_SET_REG failed!");
++		compatible_arg = 0;
++		break;
++	case ISP_IOC_GET_REG32:
++		cmd = ISP_IOC_GET_REG;
++		ret =
++		    x1isp_alloc_userspace(sizeof(struct isp_regs_info), 0, &up_native);
++		if (!ret)
++			x1isp_get_user_regs(up_native, up);
++		else
++			isp_log_err("alloc userspace for ISP_IOC_GET_REG failed!");
++		compatible_arg = 0;
++		break;
++	case ISP_IOC_TRIGGER_CAPTURE32:
++		cmd = ISP_IOC_TRIGGER_CAPTURE;
++		ret =
++		    x1isp_alloc_userspace(sizeof(struct isp_capture_package), 0,
++					   &up_native);
++		if (!ret)
++			x1isp_get_user_capture_package(up_native, up);
++		else
++			isp_log_err
++			    ("alloc userspace for ISP_IOC_TRIGGER_CAPTURE failed!");
++		compatible_arg = 0;
++		break;
++	case ISP_IOC_DEPLOY_DRV:
++	case ISP_IOC_UNDEPLOY_DRV:
++	case ISP_IOC_SET_PDC:
++	case ISP_IOC_SET_JOB:
++	case ISP_IOC_GET_INTERRUPT:
++	case ISP_IOC_REQUEST_BUFFER:
++	case ISP_IOC_ENQUEUE_BUFFER:
++	case ISP_IOC_FLUSH_BUFFER:
++	case ISP_IOC_SET_SINGLE_REG:
++	case ISP_IOC_SET_END_FRAME_WORK:
++		break;
++	default:
++		isp_log_err("unsupport the cmd: %d!", cmd);
++		ret = -ENOIOCTLCMD;
++		break;
++	}
++
++	if (ret)
++		return ret;
++
++	if (compatible_arg)
++		ret = x1isp_dev_copy_user(file, cmd, up, x1isp_pipe_ioctl_core);
++	else
++		ret = x1isp_dev_copy_user(file, cmd, up_native, x1isp_pipe_ioctl_core);
++
++	if (ret) {
++		isp_log_err("x1_isp_copy_user for cmd 0x%x failed!", cmd);
++		goto ERROR_EXIT;
++	}
++	// TODO:if need to copy to user space pointer, should do more things.
++	switch (cmd) {
++	case ISP_IOC_GET_REG:
++		ret = x1isp_put_user_regs(up_native, up);
++		if (ret)
++			isp_log_err("x1_isp_put_user_regs for cmd 0x%x failed!", cmd);
++		break;
++	}
++
++ERROR_EXIT:
++	return ret;
++}
++
++#endif
++
++static struct file_operations g_isp_pipe_fops = {
++	.owner = THIS_MODULE,
++	.open = x1isp_pipe_open,
++	.release = x1isp_pipe_release,
++	.unlocked_ioctl = x1isp_pipe_unlocked_ioctl,
++#ifdef CONFIG_COMPAT
++	//fixme: add compat in the future
++	//.compat_ioctl   = x1isp_pipe_compat_ioctl,
++#endif
++};
++
++struct file_operations *x1isp_pipe_get_fops(void)
++{
++	return &g_isp_pipe_fops;
++}
++
++static int isp_pipe_task_wakeup_user(struct x1isp_pipe_dev *pipe_dev,
++			      struct isp_pipe_task *pipe_task, u32 frame_num)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 6);
++	u32 last_num = 0;
++
++	spin_lock(&pipe_task->complete_lock);	//lock used only between thread and soft irq.
++	pipe_task->complete_cnt++;
++	last_num = pipe_task->complete_frame_num;
++	pipe_task->complete_frame_num = frame_num;
++	if (pipe_task->complete_cnt >= 2) {
++		//user task may delay, needn't wakeup this time.
++		if (__ratelimit(&rs))
++			isp_log_warn("%s:task(%d) delay at frame%d,now frame%d !",
++				     __func__, pipe_task->task_type, last_num,
++				     frame_num);
++
++		pipe_task->complete_cnt--;
++		spin_unlock(&pipe_task->complete_lock);
++		//return the previous buffer because they have no chance to deal.
++		isp_pipe_task_get_stats_result(pipe_dev, pipe_task, NULL, frame_num - 1, true);
++	} else {
++		complete(&pipe_task->wait_complete);
++		spin_unlock(&pipe_task->complete_lock);
++	}
++
++	return 0;
++}
++
++static void isp_pipe_task_ignore_a_vote(struct x1isp_stats_node *stats_node, u32 voter_type,
++				 u32 frame_num)
++{
++	u32 stat_id = 0;
++
++	if (TASK_VOTER_AF_EOF == voter_type)
++		stat_id = ISP_STAT_ID_AF;
++	else if (TASK_VOTER_PDC_EOF == voter_type)
++		stat_id = ISP_STAT_ID_PDC;
++
++	x1isp_stat_get_donebuf_by_frameid(stats_node, stat_id, frame_num - 1, true);
++}
++
++int isp_pipe_task_vote_handler(struct x1isp_pipe_dev *pipe_dev,
++			       struct isp_pipe_task *pipe_task, u32 frame_num,
++			       u32 voter_type)
++{
++	int ret = 0, vote_index, system_trigger = 0, i, j;
++	struct task_voting_system *voting_sys = NULL;
++	static DEFINE_RATELIMIT_STATE(limt_print, 5 * HZ, 3);
++	u32 ticket_frame = 0, fail_vote = 0;
++
++	voting_sys = &pipe_task->vote_system;
++	ISP_DRV_CHECK_POINTER(voting_sys);
++	ISP_DRV_CHECK_MAX_PARAMETERS(voter_type, TASK_VOTER_PDC_EOF, "voter_type");
++
++	if (false == pipe_task->use_vote_sys) {
++		//user disable vote system.
++		pr_err_ratelimited("user disable vote system, ignore this result!");
++		//frame_num+1:discard the current frame.
++		isp_pipe_task_ignore_a_vote(&pipe_dev->stats_nodes[0], voter_type,
++					    frame_num + 1);
++		//clear flag
++		spin_lock(&voting_sys->vote_lock);
++		voting_sys->cur_ticket_cnt = 0;
++		for (i = 0; i < voting_sys->sys_trigger_num; i++)
++			voting_sys->voter_validity[i] = false;
++		spin_unlock(&voting_sys->vote_lock);
++		return ret;
++	}
++
++	vote_index = voting_sys->voter_index[voter_type];
++	if (vote_index < 0) {
++		isp_log_err("valide index(%d) for task voter(%d)!", vote_index, voter_type);
++		return -EPERM;
++	}
++
++	if (true == voting_sys->voter_validity[vote_index]) {
++		if (__ratelimit(&limt_print)) {
++			isp_log_warn
++			    ("voter(%d)'s previous isn't clear at frame%d, pdc's status:0x%lx!",
++			     voter_type, frame_num,
++			     x1isp_reg_readl(REG_ISP_PDC_BASE(pipe_dev->pipedev_id)));
++		}
++		spin_lock(&voting_sys->vote_lock);
++		voting_sys->voter_frameID[vote_index] = frame_num;
++		spin_unlock(&voting_sys->vote_lock);
++		isp_pipe_task_ignore_a_vote(&pipe_dev->stats_nodes[0], voter_type, frame_num);
++	} else {
++		spin_lock(&voting_sys->vote_lock);
++		voting_sys->voter_validity[vote_index] = true;
++		voting_sys->voter_frameID[vote_index] = frame_num;
++		voting_sys->cur_ticket_cnt++;
++		if (voting_sys->cur_ticket_cnt == voting_sys->sys_trigger_num) {
++			ticket_frame = voting_sys->voter_frameID[0];
++			for (i = 1; i < voting_sys->sys_trigger_num; i++) {
++				if (ticket_frame < voting_sys->voter_frameID[i]) {
++					voting_sys->voter_validity[i - 1] = false;
++					fail_vote = true;
++				} else if (ticket_frame > voting_sys->voter_frameID[i]) {
++					voting_sys->voter_validity[i] = false;
++					fail_vote = true;
++				}
++				ticket_frame = voting_sys->voter_frameID[i];
++			}
++
++			//trigger system
++			if (fail_vote)
++				voting_sys->cur_ticket_cnt--;
++			else {
++				system_trigger = 1;
++				//clear flag
++				voting_sys->cur_ticket_cnt = 0;
++				for (i = 0; i < voting_sys->sys_trigger_num; i++)
++					voting_sys->voter_validity[i] = false;
++			}
++		}
++		spin_unlock(&voting_sys->vote_lock);
++	}
++
++	if (system_trigger)
++		isp_pipe_task_wakeup_user(pipe_dev, pipe_task, frame_num);
++
++	if (fail_vote) {
++		for (i = 0; i < voting_sys->sys_trigger_num; i++) {
++			if (voting_sys->voter_validity[i] == false) {
++				for (j = TASK_VOTER_SDE_SOF; j < TASK_VOTER_TYP_MAX; j++) {
++					if (i == voting_sys->voter_index[j])
++						break;
++				}
++				//discard current frame
++				isp_pipe_task_ignore_a_vote(&pipe_dev->stats_nodes[0],
++							    j,
++							    voting_sys->voter_frameID[i] + 1);
++			}
++		}
++	}
++
++	return ret;
++}
++
++//tasklet context
++static int isp_pipe_task_mem_stat_handler(struct x1isp_pipe_dev *pipe_dev, u32 task_type, u32 frame_num)
++{
++	int i = 0, ret = 0;
++
++	ISP_DRV_CHECK_POINTER(pipe_dev);
++
++	for (i = 0; i < pipe_dev->stats_node_cnt; i++) {
++		if (task_type == ISP_PIPE_TASK_TYPE_SOF) {
++			x1isp_stat_mem_lower_half_irq(&pipe_dev->stats_nodes[i], ISP_STAT_ID_AWB, frame_num);
++			x1isp_stat_mem_lower_half_irq(&pipe_dev->stats_nodes[i], ISP_STAT_ID_LTM, frame_num);
++			if (pipe_dev->eof_task_hd_by_sof)
++				x1isp_stat_mem_lower_half_irq(&pipe_dev->stats_nodes[i], ISP_STAT_ID_AE, frame_num);
++		} else if (task_type == ISP_PIPE_TASK_TYPE_EOF) {
++			x1isp_stat_mem_lower_half_irq(&pipe_dev->stats_nodes[i], ISP_STAT_ID_AE, frame_num);
++		} else if (task_type == ISP_PIPE_TASK_TYPE_AF) {
++			x1isp_stat_mem_lower_half_irq(&pipe_dev->stats_nodes[i], ISP_STAT_ID_AF, frame_num);
++		}
++	}
++
++	return ret;
++}
++
++static void isp_pipe_tasklet_handler(unsigned long data)
++{
++	struct x1isp_pipe_dev *pipe_dev = (struct x1isp_pipe_dev *)data;
++	u8 trigger_task = false;
++	int type_index = 0, frame_num = 0, i;
++	__maybe_unused struct x1isp_irq_context *isp_irq_ctx = NULL;
++	struct isp_pipe_task *pipe_task = NULL;
++	unsigned long flags = 0;
++
++	if (!pipe_dev) {
++		isp_log_err("%s: invalid pointer!", __func__);
++		return;
++	}
++
++	if (ISP_PIPE_WORK_TYPE_PREVIEW != pipe_dev->work_type) {
++		pr_err_ratelimited("isp pipe tasklet triggered by none-preview work!");
++		return;
++	}
++
++	if (pipe_dev->stream_restart) {
++		for (i = 0; i < pipe_dev->stats_node_cnt; i++)
++			x1isp_stat_reset_dma_busybuf_frameid(&pipe_dev->stats_nodes[i]);
++		pipe_dev->stream_restart = false;
++	}
++	isp_irq_ctx = &pipe_dev->isp_irq_ctx;
++
++	//handle af and ae first duing to their done may come together with next sof
++	for (type_index = ISP_PIPE_TASK_TYPE_AF; type_index >= 0; type_index--) {
++		pipe_task = &pipe_dev->pipe_tasks[type_index];
++		frame_num = atomic_read(&pipe_task->frame_num);
++		spin_lock_irqsave(&pipe_task->task_lock, flags);
++		trigger_task = pipe_task->task_trigger;
++		if (trigger_task == true)
++			pipe_task->task_trigger = false;
++		spin_unlock_irqrestore(&pipe_task->task_lock, flags);
++		if (trigger_task) {
++			isp_pipe_task_mem_stat_handler(pipe_dev, type_index, frame_num);
++			//wakeup user
++
++			if (pipe_task->use_vote_sys) {
++				if (ISP_PIPE_TASK_TYPE_AF != type_index) {
++					isp_log_err("%s: Only AF task use voting system", __func__);
++					return;
++				}
++				isp_pipe_task_vote_handler(pipe_dev, pipe_task, frame_num, TASK_VOTER_AF_EOF);
++			} else {
++				isp_pipe_task_wakeup_user(pipe_dev, pipe_task, frame_num);
++			}
++		}
++	}
++}
++
++//the upper half irq context
++static void isp_pipe_dev_call_each_irqbit_handler(u32 irq_status, u32 hw_pipe_id, u32 frame_id)
++{
++	struct x1isp_pipe_dev *pipe_dev = NULL;
++	struct x1isp_irq_context *isp_irq_ctx = NULL;
++	int set_bit = -1, schedule_lower_irq = 0;
++	struct isp_irq_func_params irq_func_param;
++
++	x1isp_dev_get_pipedev(hw_pipe_id, &pipe_dev);
++	if (!pipe_dev) {
++		isp_log_err("Can't find work pipe device for hw pipeline%d!", hw_pipe_id);
++		return;
++	}
++
++	if (pipe_dev->work_status != ISP_WORK_STATUS_START) {
++		pr_err_ratelimited("irq(fn%d) with isp pipedev(%d) doesn't start work!",
++				   frame_id, hw_pipe_id);
++		return;
++	}
++
++	isp_irq_ctx = &pipe_dev->isp_irq_ctx;
++	irq_func_param.pipe_dev = pipe_dev;
++	irq_func_param.frame_num = frame_id;
++	irq_func_param.irq_status = irq_status;
++	irq_func_param.hw_pipe_id = hw_pipe_id;
++	for_each_set_bit(set_bit, &isp_irq_ctx->isp_irq_bitmap, ISP_IRQ_BIT_MAX_NUM) {
++		if (irq_status & BIT(set_bit)) {
++			if (isp_irq_ctx->isp_irq_handler[set_bit])
++				schedule_lower_irq |= isp_irq_ctx->isp_irq_handler[set_bit](&irq_func_param);
++		}
++	}
++
++	if (schedule_lower_irq)
++		tasklet_hi_schedule(&isp_irq_ctx->isp_irq_tasklet);
++}
++
++//the upper half irq context
++void x1isp_pipe_dev_irq_handler(void *irq_data)
++{
++	struct isp_irq_data *isp_irq = (struct isp_irq_data *)irq_data;
++
++	if (isp_irq->pipe0_irq_status)
++		isp_pipe_dev_call_each_irqbit_handler(isp_irq->pipe0_irq_status,
++						      ISP_HW_PIPELINE_ID_0,
++						      isp_irq->pipe0_frame_id);
++
++	if (isp_irq->pipe1_irq_status)
++		isp_pipe_dev_call_each_irqbit_handler(isp_irq->pipe1_irq_status,
++						      ISP_HW_PIPELINE_ID_1,
++						      isp_irq->pipe1_frame_id);
++}
++
++//the upper half irq context
++void x1isp_pipe_dma_irq_handler(struct x1isp_pipe_dev *pipe_dev, void *irq_data)
++{
++	int i = 0;
++	u32 schedule_lower_irq = 0;
++	struct x1isp_irq_context *isp_irq_ctx = NULL;
++
++	if (pipe_dev) {
++		if (ISP_WORK_STATUS_START != pipe_dev->work_status)
++			return;
++
++		for (i = 0; i < pipe_dev->stats_node_cnt; i++) // max is 2.
++			schedule_lower_irq |= x1isp_stat_dma_irq_handler(&pipe_dev->stats_nodes[i], irq_data);
++
++		if (schedule_lower_irq) {
++			isp_irq_ctx = &pipe_dev->isp_irq_ctx;
++			tasklet_hi_schedule(&isp_irq_ctx->isp_dma_irq_tasklet);
++		}
++	}
++}
++
++static void isp_dma_tasklet_handler(unsigned long data)
++{
++	int i = 0;
++	struct x1isp_pipe_dev *pipe_dev = (struct x1isp_pipe_dev *)data;
++	u32 frame_id = 0;
++
++	if (!pipe_dev) {
++		isp_log_err("Invalid pipe dev pointer for isp dma tasklet!");
++		return;
++	}
++
++	frame_id = atomic_read(&pipe_dev->isp_irq_ctx.cur_frame_num);
++	for (i = 0; i < pipe_dev->stats_node_cnt; i++)
++		x1isp_stat_dma_lower_half_irq(&pipe_dev->stats_nodes[i], frame_id);
++}
++
++//pipe sof irq handler:get frame id from vi
++int isp_pipe_sof_irq_handler(struct isp_irq_func_params *param)
++{
++	int schedule_lower_irq = 0;
++	struct x1isp_pipe_dev *pipe_dev = NULL;
++	struct x1isp_irq_context *irq_ctx = NULL;
++	u32 hw_pipe_id = 0, last_frame_num = 0;
++
++	ISP_DRV_CHECK_POINTER(param);
++	pipe_dev = param->pipe_dev;
++	if (ISP_PIPE_WORK_TYPE_PREVIEW != pipe_dev->work_type)
++		return 0;
++	irq_ctx = &pipe_dev->isp_irq_ctx;
++	last_frame_num = atomic_read(&irq_ctx->cur_frame_num);
++	atomic_set(&irq_ctx->cur_frame_num, param->frame_num);
++
++	if (last_frame_num != 0 && (last_frame_num != param->frame_num - 1)) {
++		hw_pipe_id = param->hw_pipe_id;
++		if (0 == param->frame_num) {	//stream restart and frameid comes from zero.
++			pipe_dev->stream_restart = true;
++			schedule_lower_irq = 1;
++		} else {
++			pr_err_ratelimited ("the frameID is not serial on pipe%d,%d to %d!",
++					    hw_pipe_id, last_frame_num, param->frame_num);
++		}
++	}
++
++	return schedule_lower_irq;
++}
++
++//just print err log.
++int isp_pipe_irq_err_print_handler(struct isp_irq_func_params *param)
++{
++	int schedule_lower_irq = 0;
++	u32 irq_value = 0, hw_pipe_id = 0;
++
++	ISP_DRV_CHECK_POINTER(param);
++	irq_value = param->irq_status;
++	hw_pipe_id = param->hw_pipe_id;
++
++	// if (irq_value & BIT(ISP_IRQ_BIT_STAT_ERR))
++	//      isp_log_err("host_isp_statistics_err in pipe:%d!", hw_pipe_id);
++
++	if (irq_value & BIT(ISP_IRQ_BIT_ISP_ERR))
++		isp_log_err("host_isp_err_irq in pipe%d!", hw_pipe_id);
++
++	return schedule_lower_irq;
++}
++
++int isp_pipe_sde_sof_irq_handler(struct isp_irq_func_params *param)
++{
++	int schedule_lower_irq = 1, frame_num = 0;
++	struct x1isp_pipe_dev *pipe_dev = NULL;
++	struct isp_pipe_task *pipe_task = NULL;
++	int i = 0;
++
++	ISP_DRV_CHECK_POINTER(param);
++	pipe_dev = param->pipe_dev;
++	frame_num = atomic_read(&pipe_dev->isp_irq_ctx.cur_frame_num);
++	pipe_task = &pipe_dev->pipe_tasks[ISP_PIPE_TASK_TYPE_SOF];
++	atomic_set(&pipe_task->frame_num, frame_num);
++	spin_lock(&pipe_task->task_lock);
++	// use_frame_id = pipe_task->user_stat_cfg.frame_num;
++	pipe_task->task_trigger = true;
++	spin_unlock(&pipe_task->task_lock);
++
++	//get awb ltm read sof
++	for (i = 0; i < pipe_dev->stats_node_cnt; i++) {
++		x1isp_stat_mem_set_irq_flag(&pipe_dev->stats_nodes[i], ISP_STAT_ID_AWB,
++					     param->hw_pipe_id);
++		x1isp_stat_mem_set_irq_flag(&pipe_dev->stats_nodes[i], ISP_STAT_ID_LTM,
++					     param->hw_pipe_id);
++		if (pipe_dev->eof_task_hd_by_sof)
++			x1isp_stat_mem_set_irq_flag(&pipe_dev->stats_nodes[i],
++						     ISP_STAT_ID_AE, param->hw_pipe_id);
++	}
++
++	return schedule_lower_irq;
++}
++
++int isp_pipe_sde_eof_irq_handler(struct isp_irq_func_params *param)
++{
++	int schedule_lower_irq = 0;
++
++	return schedule_lower_irq;
++}
++
++int isp_pipe_aem_eof_irq_handler(struct isp_irq_func_params *param)
++{
++	int schedule_lower_irq = 1, frame_num = 0;
++	struct x1isp_pipe_dev *pipe_dev = NULL;
++	struct isp_pipe_task *pipe_task = NULL;
++
++	ISP_DRV_CHECK_POINTER(param);
++	pipe_dev = param->pipe_dev;
++	frame_num = atomic_read(&pipe_dev->isp_irq_ctx.cur_frame_num);
++	pipe_task = &pipe_dev->pipe_tasks[ISP_PIPE_TASK_TYPE_EOF];
++	atomic_set(&pipe_task->frame_num, frame_num);
++
++	if (pipe_dev->stats_node_cnt == 1)
++		x1isp_stat_mem_set_irq_flag(pipe_dev->stats_nodes, ISP_STAT_ID_AE, param->hw_pipe_id);
++	// else {
++	//      //combine pipe
++	//      x1isp_stat_mem_set_irq_flag(&pipe_dev->stats_nodes[param->hw_pipe_id], ISP_STAT_ID_AF, param->hw_pipe_id);
++	// }
++
++	spin_lock(&pipe_task->task_lock);
++	pipe_task->task_trigger = true;
++	spin_unlock(&pipe_task->task_lock);
++
++	return schedule_lower_irq;
++}
++
++int isp_pipe_afc_eof_irq_handler(struct isp_irq_func_params *param)
++{
++	int schedule_lower_irq = 1, frame_num = 0;
++	struct x1isp_pipe_dev *pipe_dev = NULL;
++	struct isp_pipe_task *pipe_task = NULL;
++
++	ISP_DRV_CHECK_POINTER(param);
++	pipe_dev = param->pipe_dev;
++	frame_num = atomic_read(&pipe_dev->isp_irq_ctx.cur_frame_num);
++	pipe_task = &pipe_dev->pipe_tasks[ISP_PIPE_TASK_TYPE_AF];
++	atomic_set(&pipe_task->frame_num, frame_num);
++
++	if (pipe_dev->stats_node_cnt == 1)
++		x1isp_stat_mem_set_irq_flag(pipe_dev->stats_nodes, ISP_STAT_ID_AF, param->hw_pipe_id);
++	// else {
++	//      //combine pipe
++	//      x1isp_stat_mem_set_irq_flag(&pipe_dev->stats_nodes[param->hw_pipe_id], ISP_STAT_ID_AF, param->hw_pipe_id);
++	// }
++
++	spin_lock(&pipe_task->task_lock);
++	pipe_task->task_trigger = true;
++	spin_unlock(&pipe_task->task_lock);
++
++	return schedule_lower_irq;
++}
++
++static int isp_pipe_irq_ctx_constructed(struct x1isp_pipe_dev *pipe_dev, u32 pipedev_id)
++{
++	int ret = 0, i = 0, irq_bit = 0;
++	u32 hw_pipe_id = 0;
++	struct x1isp_irq_context *irq_ctx = NULL;
++
++	PIPE_DEVID_TO_HW_PIPELINE_ID(pipedev_id, hw_pipe_id);
++	irq_ctx = &pipe_dev->isp_irq_ctx;
++	irq_ctx->hw_pipe_id = hw_pipe_id;
++
++	//define isp irq we need.
++	bitmap_zero(&irq_ctx->isp_irq_bitmap, ISP_IRQ_BIT_MAX_NUM);
++	memset(irq_ctx->isp_irq_handler, 0, sizeof(irq_ctx->isp_irq_handler));
++
++	for (i = 0; i < ISP_DRV_ARRAY_LENGTH(g_host_irq_handler_infos); i++) {
++		irq_bit = g_host_irq_handler_infos[i].irq_bit;
++		bitmap_set(&irq_ctx->isp_irq_bitmap, irq_bit, 1);
++		irq_ctx->isp_irq_handler[irq_bit] =
++		    g_host_irq_handler_infos[i].irq_handler;
++	}
++
++	//init tasklet for the bottom of interrupt handler.
++	tasklet_init(&irq_ctx->isp_irq_tasklet, isp_pipe_tasklet_handler,
++		     (unsigned long)pipe_dev);
++	tasklet_init(&irq_ctx->isp_dma_irq_tasklet, isp_dma_tasklet_handler,
++		     (unsigned long)pipe_dev);
++
++	atomic_set(&irq_ctx->cur_frame_num, 0);
++	isp_log_dbg("construct pipe irq_ctx, bitmap=0x%lx", irq_ctx->isp_irq_bitmap);
++	return ret;
++}
++
++static int isp_pipe_dev_stats_node_create(struct x1isp_pipe_dev *pipe_dev)
++{
++	int ret = -1, count = 1;
++
++	if (pipe_dev) {
++		// if (pipe_dev->pipedev_id > ISP_PIPE_DEV_ID_1 && pipe_dev->pipedev_id < ISP_PIPE_DEV_ID_MAX) {
++		//      count = ISP_HW_PIPELINE_ID_MAX;
++		// }
++
++		pipe_dev->stats_nodes =
++		    kzalloc(sizeof(struct x1isp_stats_node) * count, GFP_KERNEL);
++		if (unlikely(pipe_dev->stats_nodes == NULL)) {
++			isp_log_err("could not allocate memory for isp stats node!");
++			return -ENOMEM;
++		}
++
++		pipe_dev->stats_nodes->private_dev = (void *)pipe_dev;
++		pipe_dev->stats_nodes->notify_event = x1isp_pipe_notify_event;
++		pipe_dev->stats_node_cnt = count;
++		ret = 0;
++	}
++
++	return ret;
++}
++
++static int isp_pipe_task_constructed(struct isp_pipe_task *pipe_tasks)
++{
++	int ret = 0, task_type, i = 0;
++
++	for (task_type = ISP_PIPE_TASK_TYPE_SOF; task_type < ISP_PIPE_TASK_TYPE_MAX; task_type++) {
++		pipe_tasks[task_type].task_type = task_type;
++
++		memset(&pipe_tasks[task_type].vote_system, 0, sizeof(struct task_voting_system));
++		for (i = 0; i < TASK_VOTER_TYP_MAX; i++)
++			pipe_tasks[task_type].vote_system.voter_index[i] = -1;
++
++		if (ISP_PIPE_TASK_TYPE_AF == task_type) {
++			pipe_tasks[task_type].vote_system.sys_trigger_num = 2; //af eof and pdc eof
++			pipe_tasks[task_type].vote_system.voter_index[TASK_VOTER_AF_EOF] = 0;
++			pipe_tasks[task_type].vote_system.voter_index[TASK_VOTER_PDC_EOF] = 1;
++			spin_lock_init(&pipe_tasks[task_type].vote_system.vote_lock);
++		}
++		//define stat bitmap for task.
++		bitmap_zero(&pipe_tasks[task_type].stat_bitmap, ISP_STAT_ID_MAX);
++		for (i = 0; i < g_task_stat_map_infos[task_type].count; i++) {
++			bitmap_set(&pipe_tasks[task_type].stat_bitmap,
++				   g_task_stat_map_infos[task_type].stat_ids[i], 1);
++		}
++		pipe_tasks[task_type].stat_bits_cnt = g_task_stat_map_infos[task_type].count;
++
++		// memset(&pipe_tasks[task_type].user_stat_cfg, 0, sizeof(struct pipe_task_stat_config));
++
++		init_completion(&pipe_tasks[task_type].wait_complete);
++		spin_lock_init(&pipe_tasks[task_type].task_lock);
++		spin_lock_init(&pipe_tasks[task_type].complete_lock);
++	}
++
++	return ret;
++}
++
++static void isp_pipe_task_exit(struct isp_pipe_task *pipe_tasks)
++{
++	if (pipe_tasks)
++		memset(pipe_tasks, 0, sizeof(struct isp_pipe_task) * ISP_PIPE_TASK_TYPE_MAX);
++}
++
++int x1isp_pipe_dev_init(struct platform_device *pdev,
++			 struct x1isp_pipe_dev *isp_pipe_dev[])
++{
++	int ret = 0, i = 0, j = 0;
++	struct x1isp_pipe_dev *pipe_dev = NULL;
++	u32 hw_pipe_id = 0;
++
++	for (i = ISP_PIPE_DEV_ID_0; i < ISP_PIPE_DEV_ID_MAX; i++) {
++		pipe_dev =
++		    devm_kzalloc(&pdev->dev, sizeof(struct x1isp_pipe_dev), GFP_KERNEL);
++		if (unlikely(pipe_dev == NULL)) {
++			dev_err(&pdev->dev, "could not allocate memory");
++			ret = -ENOMEM;
++			return ret;
++		}
++
++		pipe_dev->dev_num = 0;
++		pipe_dev->pipedev_id = i;
++		isp_pipe_task_constructed(pipe_dev->pipe_tasks);
++		for (j = ISP_PIPE_TASK_TYPE_SOF; j < ISP_PIPE_TASK_TYPE_MAX; j++)
++			isp_pipe_task_job_init(&pipe_dev->pipe_tasks[j]);
++		isp_pipe_irq_ctx_constructed(pipe_dev, i);
++
++		//isp stats node create and init.
++		ret = isp_pipe_dev_stats_node_create(pipe_dev);
++		if (ret)
++			return ret;
++
++		PIPE_DEVID_TO_HW_PIPELINE_ID(i, hw_pipe_id);
++		for (j = 0; j < pipe_dev->stats_node_cnt; j++) {
++			if (j > 0)
++				hw_pipe_id = ISP_HW_PIPELINE_ID_1;	//combine pipe, need stats of another pipeline
++			x1isp_stat_node_init(&pipe_dev->stats_nodes[j], hw_pipe_id);
++			x1isp_stat_job_flags_init(&pipe_dev->stats_nodes[j]);
++		}
++
++		mutex_init(&pipe_dev->isp_pipedev_mutex);
++		mutex_init(&pipe_dev->pipedev_capture_mutex);
++		isp_pipe_dev[i] = pipe_dev;
++	}
++
++	return ret;
++}
++
++static int isp_pipe_irq_ctx_exit(struct x1isp_irq_context *isp_irq_ctx)
++{
++	int ret = 0;
++
++	bitmap_zero(&isp_irq_ctx->isp_irq_bitmap, ISP_IRQ_BIT_MAX_NUM);
++	memset(isp_irq_ctx->isp_irq_handler, 0, sizeof(isp_irq_ctx->isp_irq_handler));
++	tasklet_kill(&isp_irq_ctx->isp_irq_tasklet);
++	tasklet_kill(&isp_irq_ctx->isp_dma_irq_tasklet);
++
++	return ret;
++}
++
++int x1isp_pipe_dev_exit(struct platform_device *pdev,
++			 struct x1isp_pipe_dev *isp_pipe_dev[])
++{
++	int ret = 0, i = 0;
++	struct x1isp_pipe_dev *pipe_dev = NULL;
++
++	for (i = ISP_PIPE_DEV_ID_0; i < ISP_PIPE_DEV_ID_MAX; i++) {
++		pipe_dev = isp_pipe_dev[i];
++		if (pipe_dev) {
++			kfree((void *)pipe_dev->stats_nodes);
++			pipe_dev->stats_nodes = NULL;
++			isp_pipe_irq_ctx_exit(&pipe_dev->isp_irq_ctx);
++			isp_pipe_task_exit(pipe_dev->pipe_tasks);
++			devm_kfree(&pdev->dev, (void *)pipe_dev);
++			mutex_destroy(&pipe_dev->isp_pipedev_mutex);
++			mutex_destroy(&pipe_dev->pipedev_capture_mutex);
++			isp_pipe_dev[i] = NULL;
++		}
++	}
++
++	return ret;
++}
+diff --git a/drivers/media/platform/spacemit/camera/isp/x1_isp_pipe.h b/drivers/media/platform/spacemit/camera/isp/x1_isp_pipe.h
+new file mode 100644
+index 000000000..dffa11cd6
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/isp/x1_isp_pipe.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef X1_ISP_PIPE_DEV_H
++#define X1_ISP_PIPE_DEV_H
++
++struct file_operations *x1isp_pipe_get_fops(void);
++int x1isp_pipe_dev_init(struct platform_device *pdev,
++			 struct x1isp_pipe_dev *isp_pipe_dev[]);
++int x1isp_pipe_dev_exit(struct platform_device *pdev,
++			 struct x1isp_pipe_dev *isp_pipe_dev[]);
++void x1isp_pipe_dev_irq_handler(void *irq_data);
++void x1isp_pipe_dma_irq_handler(struct x1isp_pipe_dev *pipe_dev, void *irq_data);
++#endif
+diff --git a/drivers/media/platform/spacemit/camera/isp/x1_isp_reg.c b/drivers/media/platform/spacemit/camera/isp/x1_isp_reg.c
+new file mode 100644
+index 000000000..b65e6fefe
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/isp/x1_isp_reg.c
+@@ -0,0 +1,171 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Description on this file
++ *
++ * Copyright (C) 2023 KY Micro Limited
++ */
++
++#include "x1_isp_reg.h"
++#include "x1_isp_drv.h"
++
++#include <linux/uaccess.h>
++#include <linux/slab.h>
++#include <linux/i2c.h>
++
++ulong __iomem g_base_addr = 0, g_end_addr = 0;
++
++void x1isp_reg_set_base_addr(ulong __iomem base_reg_addr, ulong __iomem end_reg_addr)
++{
++	g_base_addr = base_reg_addr;
++	g_end_addr = end_reg_addr;
++}
++
++/*
++ * This function must make sure the addr is subtraction ISP_REG_BASE_OFFSET(0x30000)
++ */
++ulong x1isp_reg_readl(ulong __iomem addr)
++{
++	ulong value = 0, temp_addr = 0;
++	ulong __iomem reg_addr = 0;
++
++	temp_addr = (addr & ISP_REG_MASK) - ISP_REG_BASE_OFFSET;
++	reg_addr = g_base_addr + temp_addr;
++
++	if (reg_addr > g_end_addr) {
++		isp_log_err
++		    ("read the reg_addr(0x%lx) is beyond the range[0x%lx-0x%lx]!",
++		     reg_addr, g_base_addr, g_end_addr);
++		return 0;
++	}
++
++	value = readl((void __iomem *)reg_addr);
++//      isp_log_dbg("reg[addr:0x%lx] read, reg_addr=0x%lx!", addr, reg_addr);
++
++	return value;
++}
++
++/*
++* This function must make sure the addr is subtraction ISP_REG_BASE_OFFSET(0x30000)
++*/
++int x1isp_reg_writel(ulong __iomem addr, ulong value, ulong mask)
++{
++	ulong temp_value = 0, temp_addr = 0;
++	ulong __iomem reg_addr = 0;
++	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 20);
++
++	if (0 == mask && __ratelimit(&rs)) {
++		isp_log_err("reg[addr:0x%lx] mask is zeor!", addr);
++		return -1;
++	}
++
++	temp_addr = (addr & ISP_REG_MASK) - ISP_REG_BASE_OFFSET;
++	reg_addr = g_base_addr + temp_addr;
++
++	if (reg_addr < g_base_addr || reg_addr > g_end_addr) {
++		isp_log_err
++		    ("write the reg_addr(0x%lx) is beyond the range[0x%lx-0x%lx]!",
++		     reg_addr, g_base_addr, g_end_addr);
++		return -1;
++	}
++
++	if (mask != 0xffffffff) {
++		temp_value = readl((void __iomem *)reg_addr);
++		temp_value = (temp_value & ~mask) | (value & mask);
++	} else
++		temp_value = value;
++
++	writel(temp_value, (void __iomem *)reg_addr);
++//      isp_log_dbg("reg[addr:0x%lx] write=0x%lx, mask=0x%lx, temp_addr=0x%lx, reg_addr=0x%lx!", addr, value, mask, temp_addr, reg_addr);
++
++#ifdef ISP_REG_DEBUG
++	ulong after = 0;
++	after = readl(reg_addr);
++	if (after != temp_value) {
++		isp_log_info
++		    ("reg[addr:0x%llx] write may be failed, write=0x%x, after=0x%x!",
++		     addr, value, after);
++	}
++#endif
++
++	return 0;
++}
++
++int x1isp_reg_write_single(struct isp_reg_unit *reg_unit)
++{
++	int ret = 0;
++
++	if (!reg_unit)
++		return -EINVAL;
++
++	ret = x1isp_reg_writel(reg_unit->reg_addr, reg_unit->reg_value, reg_unit->reg_mask);
++
++	return ret;
++}
++
++int x1isp_reg_write_brust(void *reg_data, u32 reg_size, bool user_space,
++			   void *kvir_addr)
++{
++	int i = 0, ret = 0;
++	struct isp_reg_unit *reg_list = NULL;
++
++	if (!reg_data)
++		return -EINVAL;
++
++	if (user_space) {
++		reg_list = (struct isp_reg_unit *)kvir_addr;
++		if (!reg_list) {
++			isp_log_err("the reg mem hasn't been kmap!");
++			return -EPERM;
++		}
++	} else {
++		reg_list = (struct isp_reg_unit *)reg_data;
++	}
++
++	for (i = 0; i < reg_size; i++) {
++		//	isp_log_info("the reg_addr(0x%x),value=0x%x, mask=0x%x!", reg_list->reg_addr, reg_list->reg_value, reg_list->reg_mask);
++		x1isp_reg_writel(reg_list->reg_addr, reg_list->reg_value, reg_list->reg_mask);
++		reg_list++;
++	}
++
++	return ret;
++}
++
++int x1isp_reg_read_brust(struct isp_regs_info *regs_info)
++{
++	int i = 0, ret = 0;
++	struct isp_reg_unit *reg_list = NULL;
++	void *temp_buf = NULL;
++	ulong buf_size = 0;
++
++	if (!regs_info)
++		return -EINVAL;
++
++	buf_size = regs_info->size * sizeof(struct isp_reg_unit);
++	temp_buf = kmalloc(buf_size, GFP_KERNEL);
++	if (NULL == temp_buf)
++		return -ENOMEM;
++
++	reg_list = (struct isp_reg_unit *)temp_buf;
++	if (copy_from_user((void *)reg_list, regs_info->data, buf_size)) {
++		isp_log_err("copy isp reg from user failed!");
++		kfree(temp_buf);
++		temp_buf = NULL;
++		return -EPERM;
++	}
++
++	for (i = 0; i < regs_info->size; i++) {
++		reg_list->reg_value = x1isp_reg_readl(reg_list->reg_addr);
++		//      isp_log_info("the reg_addr(0x%x),value=0x%x, mask=0x%x!", reg_list->reg_addr, reg_list->reg_value, reg_list->reg_mask);
++		reg_list++;
++	}
++
++	if (copy_to_user(regs_info->data, temp_buf, buf_size)) {
++		isp_log_err("copy isp reg to user failed!");
++		ret = -EPERM;
++	}
++
++	kfree(temp_buf);
++	temp_buf = NULL;
++	return ret;
++}
++
+diff --git a/drivers/media/platform/spacemit/camera/isp/x1_isp_reg.h b/drivers/media/platform/spacemit/camera/isp/x1_isp_reg.h
+new file mode 100644
+index 000000000..4edee443a
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/isp/x1_isp_reg.h
+@@ -0,0 +1,117 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef X1_ISP_REG_H
++#define X1_ISP_REG_H
++
++#include "../spacemit-camera-vendor-abi.h"
++
++#include <linux/types.h>
++
++#define ISP_REG_MASK		0x7ffff
++#define ISP_REG_BASE_OFFSET	0x30000
++
++#define ISP_REG_OFFSET_TOP_PIPE(n) (0x31700 + 0x8000 * (n))
++#define ISP_REG_OFFSET_GLOBALRESET 0x158
++#define ISP_REG_IRQ_STATUS	0x80
++#define ISP_REG_IRQ_MASK	0x84
++#define ISP_RE_IRQ_RAW		0x88
++#define ISP_REG_IDI_GAP_OFFSET	0x134
++
++//RGBIR AVG
++#define ISP_REG_OFFSET_AVG0	0x150
++#define ISP_REG_OFFSET_AVG1	0x154
++
++//dma base addr 0xc0241000, isp base 0xc0230000
++#define REG_ISP_OFFSET_DMASYS	0x41000
++//dma mux ctrl
++#define REG_ISP_OFFSET_DMA_MUX_CTRL	0x40038
++//dma channel master
++#define REG_ISP_DMA_CHANNEL_MASTER(n)	(0x410d0 + 4 * (n))
++//pdc dma master
++#define REG_ISP_PDC_DMA_MASTER		(REG_ISP_OFFSET_DMASYS + 0x108)
++
++//write pitch
++#define REG_ISP_DMA_CHANNEL_WR_PITCH(n)	(0x41098 + 4 * (n))
++//dma irq mask
++#define REG_ISP_DMA_IRQ_MASK1		(REG_ISP_OFFSET_DMASYS + 0x124)	//ch0~ch10(except ch10 err)
++#define REG_ISP_DMA_IRQ_MASK2		(REG_ISP_OFFSET_DMASYS + 0x128)	//ch10(only err)~ch15, read ch0~ch2
++
++//dma channel addr, ch0 ~ ch13
++#define REG_ISP_DMA_Y_ADDR(n)		(REG_ISP_OFFSET_DMASYS + ((n) * 0x8))
++
++//dma channel high addr, ch0 ~ ch13
++#define REG_ISP_DMA_Y_HIGH_ADDR(n)	(REG_ISP_OFFSET_DMASYS + 0X158 + ((n) * 0x8))
++
++//pdc dma channel addr, p0 and p1
++#define REG_ISP_PDC_DMA_BASE_ADDR(n)	(REG_ISP_OFFSET_DMASYS + 0x70 + ((n) * 0x10))
++#define REG_ISP_PDC_DMA_HIGH_BASE_ADDR(n)	(REG_ISP_OFFSET_DMASYS + 0X1c8 + ((n) * 0x10))
++
++//stat mem result
++#define REG_STAT_AEM_RESULT_MEM(n)	(0x34000 + ((n) * 0x8000) + 0x50)
++#define REG_STAT_AFC_RESULT_MEM(n)	(0x32000 + ((n) * 0x8000) + 0x2c)
++#define REG_STAT_WBM_RESULT_MEM(n)	(0x32800 + ((n) * 0x8000) + 0x46c)
++#define REG_STAT_LTM_RESULT_MEM(n)	(0x35000 + ((n) * 0x8000) + 0xc14)
++
++#define REG_ISP_PDC_BASE(n)		(0x30100 + ((n) * 0x8000))
++
++/*isp irq info*/
++enum isp_host_irq_bit {
++	ISP_IRQ_BIT_PIPE_SOF = 0,
++	ISP_IRQ_BIT_PDC_SOF,
++	ISP_IRQ_BIT_PDF_SOF,
++	ISP_IRQ_BIT_BPC_SOF,
++	ISP_IRQ_BIT_LSC_SOF,
++	ISP_IRQ_BIT_DENOISE_SOF,
++	ISP_IRQ_BIT_BINNING_SOF,
++	ISP_IRQ_BIT_DEMOSAIC_SOF,
++	ISP_IRQ_BIT_HDR_SOF,
++	ISP_IRQ_BIT_LTM_SOF,
++	ISP_IRQ_BIT_MCU_TRIGGER,
++	ISP_IRQ_BIT_STAT_ERR,	// 11
++	ISP_IRQ_BIT_SDE_SOF,	// 12
++	ISP_IRQ_BIT_SDE_EOF,	// 13
++	ISP_IRQ_BIT_RESET_DONE,
++	ISP_IRQ_BIT_IDI_SHADOW_DONE,
++	ISP_IRQ_BIT_PIPE_EOF,
++	ISP_IRQ_BIT_PDC_EOF,
++	ISP_IRQ_BIT_PDF_EOF,
++	ISP_IRQ_BIT_BPC_EOF,
++	ISP_IRQ_BIT_LSC_EOF,
++	ISP_IRQ_BIT_DENOISE_EOF,
++	ISP_IRQ_BIT_BINNING_EOF,
++	ISP_IRQ_BIT_DEMOSAIC_EOF,
++	ISP_IRQ_BIT_HDR_EOF,
++	ISP_IRQ_BIT_LTM_EOF,	//25
++	ISP_IRQ_BIT_AEM_EOF,
++	ISP_IRQ_BIT_WBM_EOF,
++	ISP_IRQ_BIT_LSCM_EOF,
++	ISP_IRQ_BIT_AFC_EOF,	// 29
++	ISP_IRQ_BIT_FICKER_EOF,
++	ISP_IRQ_BIT_ISP_ERR,
++	ISP_IRQ_BIT_MAX_NUM,
++};
++
++void x1isp_reg_set_base_addr(ulong __iomem base_reg_addr, ulong __iomem end_reg_addr);
++
++/**
++ * x1isp_reg_write_brust - write some registers together.
++ * @reg_data: pointer to reg memory contains some struct isp_reg_unit, come from user space or ourself.
++ * @reg_size: the number of struct isp_reg_unit.
++ * @user_space: true if the regs come from user space.
++ * @kvir_addr: the kernel virtual addr for reg memory which alloced by userspace. Only valid when
++ *      user_space is true.
++ *
++ * The return values:
++ * 0  : success.
++ * <0 : failed.
++ */
++int x1isp_reg_write_brust(void *reg_data, u32 reg_size, bool user_space, void *kvir_addr);
++
++int x1isp_reg_read_brust(struct isp_regs_info *regs_info);
++
++int x1isp_reg_write_single(struct isp_reg_unit *reg_unit);
++
++ulong x1isp_reg_readl(ulong __iomem addr);
++
++int x1isp_reg_writel(ulong __iomem addr, ulong value, ulong mask);
++
++#endif //X1_ISP_REG_H
+diff --git a/drivers/media/platform/spacemit/camera/isp/x1_isp_statistic.c b/drivers/media/platform/spacemit/camera/isp/x1_isp_statistic.c
+new file mode 100644
+index 000000000..f5aa8a3eb
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/isp/x1_isp_statistic.c
+@@ -0,0 +1,1256 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Description on this file
++ *
++ * Copyright (C) 2023 KY Micro Limited
++ */
++#include "x1_isp_drv.h"
++#include "x1_isp_reg.h"
++#include "x1_isp_statistic.h"
++#include <cam_plat.h>
++
++#include <linux/dma-buf.h>
++
++#define PIPE0_EIS_DMA_CH_ID 9
++#define PIPE1_EIS_DMA_CH_ID 10
++
++#define PIPE0_PDC_DMA_CH_ID 14
++#define PIPE1_PDC_DMA_CH_ID 15
++
++static struct stat_dma_irq_bits g_dma_irq_bits_p0[ISP_STAT_THROUGH_DMA_COUNT] = {
++	{ ISP_STAT_ID_PDC, PIPE0_PDC_DMA_CH_ID, { 44, 43, 42} },	//> 32 means locate at another dma status register.
++	{ ISP_STAT_ID_EIS, PIPE0_EIS_DMA_CH_ID, { 29, 28, 27} },
++};
++
++static struct stat_dma_irq_bits g_dma_irq_bits_p1[ISP_STAT_THROUGH_DMA_COUNT] = {
++	{ ISP_STAT_ID_PDC, PIPE1_PDC_DMA_CH_ID, { 47, 46, 45} },	//> 32 means locate at another dma status register.
++	{ ISP_STAT_ID_EIS, PIPE1_EIS_DMA_CH_ID, { 32, 31, 30} },	//> 32 means locate at another dma status register.
++};
++
++static int g_mem_stat_ids[ISP_STAT_THROUGH_MEM_COUNT] = {
++	ISP_STAT_ID_AE,
++	ISP_STAT_ID_AWB,
++	ISP_STAT_ID_AF,
++	ISP_STAT_ID_LTM,
++};
++
++int isp_stat_dma_sof_handler(struct x1isp_stats_node *stats_node, u32 stat_id,
++			     u32 dma_ch_id, u32 frame_id);
++
++static void x1isp_stat_bufqueue_init(struct x1isp_stats_node *isp_stats_node)
++{
++	int i = 0;
++	struct isp_stat_buffer_queue *stat_bufqueue = NULL;
++
++	for (i = 0; i < ISP_STAT_ID_MAX; i++) {
++		/* array of bufferque is  AE,AWB,EIS,AF */
++		stat_bufqueue = &isp_stats_node->stat_bufqueue[i];
++		stat_bufqueue->stat_id = i;
++		stat_bufqueue->buf_count = 0;
++		stat_bufqueue->busy_bufcnt = 0;
++		stat_bufqueue->idle_bufcnt = 0;
++		stat_bufqueue->fd_memory = true;
++		if (i != ISP_STAT_ID_PDC && i != ISP_STAT_ID_EIS)
++			stat_bufqueue->fill_by_cpu = true;
++		else
++			stat_bufqueue->fill_by_cpu = false;
++		spin_lock_init(&stat_bufqueue->queue_lock);
++		INIT_LIST_HEAD(&stat_bufqueue->busy_buflist);
++		INIT_LIST_HEAD(&stat_bufqueue->idle_buflist);
++		memset((void *)stat_bufqueue->buf_info, 0, sizeof(stat_bufqueue->buf_info));
++
++		//done list init.
++		isp_stats_node->stat_done_info[i].done_cnt = 0;
++		INIT_LIST_HEAD(&isp_stats_node->stat_done_info[i].done_list);
++		spin_lock_init(&isp_stats_node->stat_done_info[i].done_lock);
++	}
++}
++
++int x1isp_stat_job_flags_init(struct x1isp_stats_node *stats_node)
++{
++	int i, j;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++	//dma irq flag init
++	for (i = 0; i < ISP_STAT_THROUGH_DMA_COUNT; i++) {
++		for (j = 0; j < ISP_DMA_IRQ_TYPE_NUM; j++) {
++			stats_node->dma_irq_info[i].irq_flag[j] = false;
++			stats_node->dma_irq_info[i].dynamic_switch = 0;
++			stats_node->dma_irq_info[i].dynamic_trigger = 0;
++		}
++	}
++
++	//mem stat irq flag init.
++	for (i = 0; i < ISP_STAT_THROUGH_MEM_COUNT; i++)
++		stats_node->mem_irq_info[i].start_read = false;
++
++	return 0;
++}
++
++int x1isp_stat_node_init(struct x1isp_stats_node *stats_node, u32 hw_pipe_id)
++{
++	int i = 0, stat_id = 0;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++
++	stats_node->hw_pipe_id = hw_pipe_id;
++	for (i = 0; i < ISP_STAT_ID_MAX; i++) {
++		stats_node->stat_active[i] = true;
++		stats_node->mem_irq_index[i] = -1;
++	}
++
++	x1isp_stat_bufqueue_init(stats_node);
++
++	//irq bit init.
++	if (ISP_HW_PIPELINE_ID_0 == hw_pipe_id)
++		memcpy(stats_node->stat_dma_irq_bitmap, g_dma_irq_bits_p0, sizeof(g_dma_irq_bits_p0));
++	else if (ISP_HW_PIPELINE_ID_1 == hw_pipe_id)
++		memcpy(stats_node->stat_dma_irq_bitmap, g_dma_irq_bits_p1, sizeof(g_dma_irq_bits_p1));
++	//dma irq info init.
++	memset(&stats_node->dma_irq_info, 0, sizeof(stats_node->dma_irq_info));
++	for (i = 0; i < ISP_STAT_THROUGH_DMA_COUNT; i++) {
++		stats_node->dma_irq_info[i].stat_id =
++		    stats_node->stat_dma_irq_bitmap[i].stat_id;
++		spin_lock_init(&stats_node->dma_irq_info[i].flag_lock);
++	}
++
++	//mem stat irq info init.
++	for (i = 0; i < ISP_STAT_THROUGH_MEM_COUNT; i++) {
++		stat_id = g_mem_stat_ids[i];
++		stats_node->mem_irq_info[i].stat_id = stat_id;
++		stats_node->mem_irq_index[stat_id] = i;
++		spin_lock_init(&stats_node->mem_irq_info[i].mem_flag_lock);
++	}
++
++	return 0;
++}
++
++int x1isp_stat_node_streamon_dma_port(struct x1isp_stats_node *stats_node)
++{
++	int ret = 0, array_index = 0, dma_cnt, dma_ch_id;
++	struct isp_reg_unit reg_unit[10] = { 0 };
++	struct isp_stat_buffer_queue *stat_bufqueue = NULL;
++	u32 reg_tmp_value = 0;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++	for (dma_cnt = 0; dma_cnt < ISP_STAT_THROUGH_DMA_COUNT; dma_cnt++) { // normal is 2.
++		dma_ch_id = stats_node->stat_dma_irq_bitmap[dma_cnt].dma_ch_id;
++		if (PIPE0_EIS_DMA_CH_ID == dma_ch_id || PIPE1_EIS_DMA_CH_ID == dma_ch_id) {
++			//dma mux only for eis
++			reg_unit[array_index].reg_addr = REG_ISP_OFFSET_DMA_MUX_CTRL;
++			reg_unit[array_index].reg_value = 3 << (6 + ((dma_ch_id - PIPE0_EIS_DMA_CH_ID) * 2));
++			reg_unit[array_index].reg_mask = reg_unit[array_index].reg_value;
++			array_index++;
++
++			//pitch
++			stat_bufqueue = &stats_node->stat_bufqueue[ISP_STAT_ID_EIS];
++			if (0 == stat_bufqueue->buf_count) {
++				isp_log_err("no buffer for eis stat queue on pipe%d!", stats_node->hw_pipe_id);
++				return -EPERM;
++			}
++			reg_tmp_value = stat_bufqueue->buf_info[0].buf_planes[0].pitch & 0xffff;
++			reg_tmp_value |= (stat_bufqueue->buf_info[0].buf_planes[1].pitch << 16) & 0xffff0000;
++			reg_unit[array_index].reg_addr = REG_ISP_DMA_CHANNEL_WR_PITCH(dma_ch_id);
++			reg_unit[array_index].reg_value = reg_tmp_value;
++			reg_unit[array_index].reg_mask = 0xffffffff;
++			array_index++;
++		}
++
++		//for the first frame addr and ready.
++		ret = isp_stat_dma_sof_handler(stats_node, stats_node->stat_dma_irq_bitmap[dma_cnt].stat_id, dma_ch_id, 0);
++		if (ret)
++			return ret;
++	}
++
++	if (array_index > 0)
++		x1isp_reg_write_brust(reg_unit, array_index, false, NULL);
++
++	return ret;
++}
++
++static int isp_stat_node_clear_dma_ready(u32 dma_ch_id)
++{
++	int ret = 0, i, array_index = 0;
++	u32 reg_base_addr = 0, plane_count = 0;
++	struct isp_reg_unit reg_unit[10] = { 0 };
++
++	if (dma_ch_id < PIPE0_PDC_DMA_CH_ID) {
++		//dma channel y and uv addr.
++		reg_base_addr = REG_ISP_DMA_Y_ADDR(dma_ch_id);
++		plane_count = 2;
++	} else if (dma_ch_id <= PIPE1_PDC_DMA_CH_ID) {
++		//pdc dma
++		reg_base_addr = REG_ISP_PDC_DMA_BASE_ADDR(dma_ch_id - PIPE0_PDC_DMA_CH_ID);
++		plane_count = 4;
++	} else {
++		isp_log_err("unknown this dma ch ID:%d!", dma_ch_id);
++		return -EINVAL;
++	}
++
++	for (i = 0; i < plane_count; i++) {
++		reg_unit[array_index].reg_addr = reg_base_addr + (i * 0x4);
++		reg_unit[array_index].reg_value = 0;
++		reg_unit[array_index].reg_mask = 0xffffffff;
++		array_index++;
++	}
++
++	//dma channel ready.
++	if (dma_ch_id < PIPE0_PDC_DMA_CH_ID) {
++		reg_unit[array_index].reg_addr = REG_ISP_DMA_CHANNEL_MASTER(dma_ch_id);
++		reg_unit[array_index].reg_value = 0;
++		reg_unit[array_index].reg_mask = BIT(31);
++		array_index++;
++	} else if (dma_ch_id <= PIPE1_PDC_DMA_CH_ID) {
++		reg_unit[array_index].reg_addr = REG_ISP_PDC_DMA_MASTER;
++		if (PIPE0_PDC_DMA_CH_ID == dma_ch_id)
++			reg_unit[array_index].reg_mask = BIT(30);
++		else
++			reg_unit[array_index].reg_mask = BIT(31);
++		reg_unit[array_index].reg_value = 0;
++		array_index++;
++	}
++
++	x1isp_reg_write_brust(reg_unit, array_index, false, NULL);
++
++	return ret;
++}
++
++int x1isp_stat_node_streamoff_dma_port(struct x1isp_stats_node *stats_node)
++{
++	int ret = 0, array_index = 0, dma_cnt, dma_ch_id;
++	struct isp_reg_unit reg_unit[10] = { 0 };
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++	for (dma_cnt = 0; dma_cnt < ISP_STAT_THROUGH_DMA_COUNT; dma_cnt++) {	// normal is 2.
++		dma_ch_id = stats_node->stat_dma_irq_bitmap[dma_cnt].dma_ch_id;
++		if (PIPE0_EIS_DMA_CH_ID == dma_ch_id
++		    || PIPE1_EIS_DMA_CH_ID == dma_ch_id) {
++			//dma mux only for eis
++			reg_unit[array_index].reg_addr = REG_ISP_OFFSET_DMA_MUX_CTRL;
++			reg_unit[array_index].reg_value = 0;
++			reg_unit[array_index].reg_mask =
++			    3 << (6 + ((dma_ch_id - PIPE0_EIS_DMA_CH_ID) * 2));
++			array_index++;
++
++			//pitch
++			reg_unit[array_index].reg_addr =
++			    REG_ISP_DMA_CHANNEL_WR_PITCH(dma_ch_id);
++			reg_unit[array_index].reg_value = 0;
++			reg_unit[array_index].reg_mask = 0xffffffff;
++			array_index++;
++		}
++		//clear  addr and ready.
++		isp_stat_node_clear_dma_ready(dma_ch_id);
++	}
++
++	if (array_index > 0)
++		x1isp_reg_write_brust(reg_unit, array_index, false, NULL);
++
++	return ret;
++}
++
++int x1isp_stat_node_cfg_dma_irqmask(struct x1isp_stats_node *stats_node)
++{
++	int ret = 0, array_index = 0, dma_cnt, dma_ch_id;
++	struct isp_reg_unit reg_unit[10] = { 0 };
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++	for (dma_cnt = 0; dma_cnt < ISP_STAT_THROUGH_DMA_COUNT; dma_cnt++) {	// normal is 2.
++		dma_ch_id = stats_node->stat_dma_irq_bitmap[dma_cnt].dma_ch_id;
++		if (PIPE0_EIS_DMA_CH_ID == dma_ch_id) {
++			reg_unit[array_index].reg_addr = REG_ISP_DMA_IRQ_MASK1;
++			reg_unit[array_index].reg_value = BIT(27) | BIT(28) | BIT(29);
++			reg_unit[array_index].reg_mask =
++			    reg_unit[array_index].reg_value;
++		} else if (PIPE1_EIS_DMA_CH_ID == dma_ch_id) {
++			reg_unit[array_index].reg_addr = REG_ISP_DMA_IRQ_MASK1;
++			reg_unit[array_index].reg_value = BIT(30) | BIT(31);
++			reg_unit[array_index].reg_mask =
++			    reg_unit[array_index].reg_value;
++			array_index++;
++			//error
++			reg_unit[array_index].reg_addr = REG_ISP_DMA_IRQ_MASK2;
++			reg_unit[array_index].reg_value = BIT(0);
++			reg_unit[array_index].reg_mask =
++			    reg_unit[array_index].reg_value;
++		} else if (PIPE0_PDC_DMA_CH_ID == dma_ch_id) {
++			reg_unit[array_index].reg_addr = REG_ISP_DMA_IRQ_MASK2;
++			reg_unit[array_index].reg_value = BIT(10) | BIT(11) | BIT(12);
++			reg_unit[array_index].reg_mask =
++			    reg_unit[array_index].reg_value;
++		} else if (PIPE1_PDC_DMA_CH_ID == dma_ch_id) {
++			reg_unit[array_index].reg_addr = REG_ISP_DMA_IRQ_MASK2;
++			reg_unit[array_index].reg_value = BIT(13) | BIT(14) | BIT(15);
++			reg_unit[array_index].reg_mask =
++			    reg_unit[array_index].reg_value;
++		}
++
++		array_index++;
++	}
++
++	x1isp_reg_write_brust(reg_unit, array_index, false, NULL);
++
++	return ret;
++}
++
++int x1isp_stat_node_clear_dma_irqmask(struct x1isp_stats_node *stats_node)
++{
++	int ret = 0, array_index = 0, dma_cnt, dma_ch_id;
++	struct isp_reg_unit reg_unit[10] = { 0 };
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++	for (dma_cnt = 0; dma_cnt < ISP_STAT_THROUGH_DMA_COUNT; dma_cnt++) {	// normal is 2.
++		dma_ch_id = stats_node->stat_dma_irq_bitmap[dma_cnt].dma_ch_id;
++		if (PIPE0_EIS_DMA_CH_ID == dma_ch_id) {
++			reg_unit[array_index].reg_addr = REG_ISP_DMA_IRQ_MASK1;
++			reg_unit[array_index].reg_mask = BIT(27) | BIT(28) | BIT(29);
++		} else if (PIPE1_EIS_DMA_CH_ID == dma_ch_id) {
++			reg_unit[array_index].reg_addr = REG_ISP_DMA_IRQ_MASK1;
++			reg_unit[array_index].reg_mask = BIT(30) | BIT(31);
++			array_index++;
++			//error
++			reg_unit[array_index].reg_addr = REG_ISP_DMA_IRQ_MASK2;
++			reg_unit[array_index].reg_mask = BIT(0);
++		} else if (PIPE0_PDC_DMA_CH_ID == dma_ch_id) {
++			reg_unit[array_index].reg_addr = REG_ISP_DMA_IRQ_MASK2;
++			reg_unit[array_index].reg_mask = BIT(10) | BIT(11) | BIT(12);
++		} else if (PIPE1_PDC_DMA_CH_ID == dma_ch_id) {
++			reg_unit[array_index].reg_addr = REG_ISP_DMA_IRQ_MASK2;
++			reg_unit[array_index].reg_mask = BIT(13) | BIT(14) | BIT(15);
++		}
++
++		reg_unit[array_index].reg_value = 0;
++		array_index++;
++	}
++
++	x1isp_reg_write_brust(reg_unit, array_index, false, NULL);
++
++	return ret;
++}
++
++//thread context
++int x1isp_stat_dma_dynamic_enable(struct x1isp_stats_node *stats_node, u32 stat_id,
++				   u32 enable)
++{
++	int ret = 0, i;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++	ISP_DRV_CHECK_PARAMETERS(stat_id, ISP_STAT_ID_PDC, ISP_STAT_ID_EIS,
++				 "dma stat id");
++
++	for (i = 0; i < ISP_STAT_THROUGH_DMA_COUNT; i++) {
++		if (stat_id == stats_node->dma_irq_info[i].stat_id) {
++			if (enable)
++				stats_node->dma_irq_info[i].dynamic_switch =
++				    STAT_DMA_SWITCH_DYNAMIC_ON;
++			else
++				stats_node->dma_irq_info[i].dynamic_switch =
++				    STAT_DMA_SWITCH_DYNAMIC_OFF;
++			break;
++		}
++	}
++
++	return ret;
++}
++
++static int x1isp_stat_put_idlebuffer(struct isp_stat_buffer_queue *stat_bufqueue,
++			       struct isp_kbuffer_info *kbuf_info)
++{
++	int ret = 0;
++
++	ISP_DRV_CHECK_POINTER(stat_bufqueue);
++	ISP_DRV_CHECK_POINTER(kbuf_info);
++
++	//lock used only between thread and soft irq.
++	spin_lock_bh(&stat_bufqueue->queue_lock);
++	kbuf_info->frame_id = -1;
++	kbuf_info->buf_status = ISP_BUFFER_STATUS_IDLE;
++	list_add_tail(&kbuf_info->hook, &stat_bufqueue->idle_buflist);
++	stat_bufqueue->idle_bufcnt++;
++	spin_unlock_bh(&stat_bufqueue->queue_lock);
++
++	return ret;
++}
++
++int x1isp_stat_reqbuffer(struct x1isp_stats_node *stats_node,
++			  struct isp_buffer_request_info *req_info)
++{
++	int i = 0, buf_index = 0;
++	struct isp_stat_buffer_queue *stat_bufqueue = NULL;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++	ISP_DRV_CHECK_POINTER(req_info);
++
++	stat_bufqueue = stats_node->stat_bufqueue;
++	for (i = 0; i < ISP_STAT_ID_MAX; i++) {
++		if (req_info->stat_buf_count[i] > X1_ISP_MAX_BUFFER_NUM)
++			req_info->stat_buf_count[i] = X1_ISP_MAX_BUFFER_NUM;
++
++		stat_bufqueue[i].buf_count = req_info->stat_buf_count[i];
++		if (req_info->stat_buf_count[i] == 0 && stats_node->stat_active[i]) {
++			isp_log_err("zero buffer count, but we need this stat(%d)!", i);
++			return -EPERM;
++		}
++
++		for (buf_index = 0; buf_index < stat_bufqueue[i].buf_count; buf_index++) {
++			stat_bufqueue[i].buf_info[buf_index].buf_status = ISP_BUFFER_STATUS_DONE;
++			INIT_LIST_HEAD(&stat_bufqueue[i].buf_info[buf_index].hook);
++			stat_bufqueue[i].buf_info[buf_index].buf_index = buf_index;
++		}
++	}
++
++	return 0;
++}
++
++static int isp_stat_buffer_verfied(struct isp_kbuffer_info *kbuf_info, struct isp_ubuf_uint *ubuf_uint, u8 fd_memory)
++{
++	int verified = 1, i = 0;
++
++	if (kbuf_info->plane_count != ubuf_uint->plane_count)
++		return 0;
++
++	if (fd_memory) {
++		for (i = 0; i < ubuf_uint->plane_count; i++) {
++			if ((kbuf_info->buf_planes[i].m.fd != ubuf_uint->buf_planes[i].m.fd)
++				|| (kbuf_info->buf_planes[i].length != ubuf_uint->buf_planes[i].length)) {
++				verified = 0;
++				break;
++			}
++		}
++	} else {
++		for (i = 0; i < ubuf_uint->plane_count; i++) {
++			if ((kbuf_info->buf_planes[i].m.phy_addr != ubuf_uint->buf_planes[i].m.phy_addr)
++				|| (kbuf_info->buf_planes[i].length != ubuf_uint->buf_planes[i].length)) {
++				verified = 0;
++				break;
++			}
++		}
++	}
++
++	return verified;
++}
++
++static void _isp_stat_put_kvir_addr(u8 fd_memory, struct isp_kbuffer_info *kbuf_info)
++{
++	if (kbuf_info->kvir_addr) {
++		if (fd_memory) {
++			x1isp_dev_put_viraddr_to_dma_buf(kbuf_info->dma_buffer,
++				(char*)kbuf_info->kvir_addr - kbuf_info->buf_planes[0].offset);
++			kbuf_info->kvir_addr = NULL;
++			dma_buf_put(kbuf_info->dma_buffer);
++			kbuf_info->dma_buffer = NULL;
++		}
++	}
++}
++
++static int _isp_stat_get_kvir_addr(u8 fd_memory, struct isp_kbuffer_info *kbuf_info)
++{
++	int ret = 0;
++	void *vir_addr = NULL;
++	struct dma_buf *dma_buffer = NULL;
++
++	if (fd_memory) {
++		if (kbuf_info->kvir_addr)
++			_isp_stat_put_kvir_addr(fd_memory, kbuf_info);
++
++		dma_buffer = dma_buf_get(kbuf_info->buf_planes[0].m.fd);
++		if (IS_ERR(dma_buffer)) {
++			isp_log_err("%s: get dma buffer failed!", __func__);
++			return -EBADF;
++		}
++
++		kbuf_info->dma_buffer = dma_buffer;
++		ret = x1isp_dev_get_viraddr_from_dma_buf(dma_buffer, &vir_addr);
++		if (ret)
++			kbuf_info->kvir_addr = NULL;
++		else
++			kbuf_info->kvir_addr = (void*)((char*)vir_addr + kbuf_info->buf_planes[0].offset);
++	} else {
++		isp_log_err("%s:we get viraddr just only support fd memory!", __func__);
++		ret = -1;
++	}
++
++	return ret;
++}
++
++static int _isp_stat_get_phy_addr(u8 fd_memory, struct isp_kbuffer_info *kbuf_info)
++{
++	int ret = 0;
++	u64 phy_addr = 0;
++
++	if (fd_memory) {
++		ret = x1isp_dev_get_phyaddr_from_dma_buf(kbuf_info->buf_planes[0].m.fd, &phy_addr);
++		if (ret)
++			kbuf_info->phy_addr = 0;
++		else
++			//multi stats alloc a whole buffer together, so we need offset.x
++			kbuf_info->phy_addr = phy_addr + kbuf_info->buf_planes[0].offset;
++	} else {
++		isp_log_err("%s:we get phyaddr just only support fd memory!", __func__);
++		ret = -1;
++	}
++
++	return ret;
++}
++
++int x1isp_stat_qbuffer(struct x1isp_stats_node *stats_node,
++			struct isp_buffer_enqueue_info *qbuf_info)
++{
++	struct isp_stat_buffer_queue *buf_queue = NULL;
++	struct isp_kbuffer_info *kbuf_info = NULL;
++	int i = 0, buf_index = -1, ret = 0, plane_size = 0, verified = 0;
++	struct isp_ubuf_uint *ubuf_uint = NULL;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++	ISP_DRV_CHECK_POINTER(qbuf_info);
++
++	for (i = 0; i < ISP_STAT_ID_MAX; i++) {
++		buf_queue = &stats_node->stat_bufqueue[i];
++		ubuf_uint = &qbuf_info->ubuf_uint[i];
++		buf_index = ubuf_uint->buf_index;
++
++		//this stat may have no buffer this time.
++		if (ubuf_uint->plane_count == 0)
++			continue;
++
++		//this stat may have no buffer this time.
++		if (buf_index >= buf_queue->buf_count || buf_index < 0)
++			continue;
++
++		if (ubuf_uint->plane_count > X1_ISP_MAX_PLANE_NUM) {
++			isp_log_err
++			    ("the planeNum(%d) is valid in stat(%d) for enqueue on pipe%d!",
++			     ubuf_uint->plane_count, i, stats_node->hw_pipe_id);
++			return -EINVAL;
++		}
++
++		if (ubuf_uint->buf_planes[0].m.fd == 0) {
++			isp_log_err
++			    ("the buffer(%d) fd is zeor in stat(%d) for enqueue on pipe%d!",
++			     buf_index, i, stats_node->hw_pipe_id);
++			return -EINVAL;
++		}
++
++		kbuf_info = &buf_queue->buf_info[buf_index];
++		if (kbuf_info->buf_status != ISP_BUFFER_STATUS_DONE) {
++			isp_log_err
++			    ("the status(%d) of buffer(%d) isn't dequeued on bufque(%d)!",
++			     kbuf_info->buf_status, buf_index, i);
++			return -EPERM;
++		}
++
++		verified = isp_stat_buffer_verfied(kbuf_info, ubuf_uint, buf_queue->fd_memory);
++		if (!verified) {
++			//buffer has not been already verified
++			// kbuf_info->buf_index = buf_index;
++			kbuf_info->plane_count = ubuf_uint->plane_count;
++			plane_size = sizeof(struct isp_buffer_plane) * ubuf_uint->plane_count;
++			memcpy(kbuf_info->buf_planes, ubuf_uint->buf_planes, plane_size);
++
++			if (buf_queue->fill_by_cpu) {
++				//some stat result read from regs,so we need kernel virtual addr.
++				ret = _isp_stat_get_kvir_addr(buf_queue->fd_memory, kbuf_info);
++			} else {
++				//dma fill, need phy addr
++				ret = _isp_stat_get_phy_addr(buf_queue->fd_memory, kbuf_info);
++			}
++
++			if (ret) {
++				isp_log_err
++				    ("get kaddr or phyaddr failed in stat(%d) for pipe%d!",
++				     i, stats_node->hw_pipe_id);
++				ret = -EPERM;
++				goto Error_Exit;
++			}
++		}
++
++		x1isp_stat_put_idlebuffer(buf_queue, kbuf_info);
++		isp_log_dbg
++		    ("the %d stat has index(%d) buffer,fd=%d, kaddr=0x%lx, phy=0x%llx!\n",
++		     i, buf_index, kbuf_info->buf_planes[0].m.fd,
++		     (unsigned long)kbuf_info->kvir_addr, kbuf_info->phy_addr);
++	}
++
++	return ret;
++
++Error_Exit:
++	for (i = 0; i < ISP_STAT_ID_MAX; i++) {
++		buf_queue = &stats_node->stat_bufqueue[i];
++		ubuf_uint = &qbuf_info->ubuf_uint[i];
++		if (ubuf_uint->plane_count > 0 && buf_queue->fill_by_cpu) {
++			kbuf_info = &buf_queue->buf_info[ubuf_uint->buf_index];
++			_isp_stat_put_kvir_addr(buf_queue->fd_memory, kbuf_info);
++		}
++	}
++
++	return ret;
++}
++
++int x1isp_stat_flush_buffer(struct x1isp_stats_node *stats_node)
++{
++	int i = 0, j = 0;
++	struct isp_stat_buffer_queue *buf_queue = NULL;
++	struct isp_kbuffer_info *kbuf_info = NULL;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++
++	for (i = 0; i < ISP_STAT_ID_MAX; i++) {
++		buf_queue = &stats_node->stat_bufqueue[i];
++		if (buf_queue->fill_by_cpu) {
++			for (j = 0; j < buf_queue->buf_count; j++) {
++				kbuf_info = &buf_queue->buf_info[j];
++				_isp_stat_put_kvir_addr(buf_queue->fd_memory, kbuf_info);
++				kbuf_info->buf_status = ISP_BUFFER_STATUS_INVALID;
++			}
++		}
++		isp_log_dbg("flush the %d stat bufferque!", i);
++	}
++
++	x1isp_stat_bufqueue_init(stats_node);
++	return 0;
++}
++
++//call at close pipe dev for abnormal
++int x1isp_stat_try_flush_buffer(struct x1isp_stats_node *stats_node)
++{
++	int i, j, reinit = 0;
++	struct isp_stat_buffer_queue *buf_queue = NULL;
++	struct isp_kbuffer_info *kbuf_info = NULL;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++	for (i = 0; i < ISP_STAT_ID_MAX; i++) {
++		buf_queue = &stats_node->stat_bufqueue[i];
++		if (buf_queue->buf_count > 0 && buf_queue->fill_by_cpu) {
++			for (j = 0; j < buf_queue->buf_count; j++) {
++				kbuf_info = &buf_queue->buf_info[j];
++				_isp_stat_put_kvir_addr(buf_queue->fd_memory, kbuf_info);
++				kbuf_info->buf_status = ISP_BUFFER_STATUS_INVALID;
++			}
++			reinit = 1;
++		}
++	}
++
++	if (reinit) {
++		x1isp_stat_bufqueue_init(stats_node);
++		isp_log_info("flush stat bufferque for abnormal situation!");
++	}
++
++	return 0;
++}
++
++/*get idle buffer and put into busy queue.*/
++static struct isp_kbuffer_info *x1isp_stat_get_idlebuffer(struct isp_stat_buffer_queue
++						    *buffer_queue, u32 hw_pipe_id)
++{
++	struct isp_kbuffer_info *kbuf_info = NULL;
++
++	//lock used only between thread and soft irq.
++	spin_lock_bh(&buffer_queue->queue_lock);
++
++	if (buffer_queue->busy_bufcnt > 1) {
++		/* the previous eof may lost, use this busy buffer. */
++		kbuf_info =
++		    list_first_entry(&buffer_queue->busy_buflist, struct isp_kbuffer_info, hook);
++		list_del_init(&kbuf_info->hook);
++		buffer_queue->busy_bufcnt--;
++		isp_log_warn
++		    ("pre eof lost in stat(%d) on pipeid: %d, bufindex:%d,status:%d,fn:%d,cnt=%d!",
++		     buffer_queue->stat_id, hw_pipe_id, kbuf_info->buf_index,
++		     kbuf_info->buf_status, kbuf_info->frame_id,
++		     buffer_queue->busy_bufcnt);
++	} else {
++		if (buffer_queue->idle_bufcnt) {
++			kbuf_info =
++			    list_first_entry(&buffer_queue->idle_buflist, struct isp_kbuffer_info, hook);
++			list_del_init(&kbuf_info->hook);
++			buffer_queue->idle_bufcnt--;
++		}
++	}
++
++	spin_unlock_bh(&buffer_queue->queue_lock);
++	return kbuf_info;
++}
++
++static int x1isp_stat_put_busybuffer(struct isp_stat_buffer_queue *stat_bufqueue,
++			       struct isp_kbuffer_info *kbuf_info)
++{
++	int ret = 0;
++
++	ISP_DRV_CHECK_POINTER(stat_bufqueue);
++	ISP_DRV_CHECK_POINTER(kbuf_info);
++
++	//lock used only between thread and soft irq.
++	spin_lock_bh(&stat_bufqueue->queue_lock);
++	kbuf_info->buf_status = ISP_BUFFER_STATUS_BUSY;
++	list_add_tail(&kbuf_info->hook, &stat_bufqueue->busy_buflist);
++	stat_bufqueue->busy_bufcnt++;
++	spin_unlock_bh(&stat_bufqueue->queue_lock);
++
++	return ret;
++}
++
++static struct isp_kbuffer_info* x1isp_stat_get_busybuffer(struct isp_stat_buffer_queue *stat_bufqueue, u32 wr_err, u32 hw_pipe_id)
++{
++	struct isp_kbuffer_info *kbuf_info = NULL;
++
++	if (!stat_bufqueue) {
++		isp_log_err("%s: Invalid pointer!", __func__);
++		return NULL;
++	}
++	//lock used only between thread and soft irq.
++	spin_lock_bh(&stat_bufqueue->queue_lock);
++
++	if (stat_bufqueue->busy_bufcnt) {
++		kbuf_info = list_first_entry(&stat_bufqueue->busy_buflist, struct isp_kbuffer_info, hook);
++		if (!wr_err) {
++			//eof: just take out from list.
++			list_del_init(&kbuf_info->hook);
++			stat_bufqueue->busy_bufcnt--;
++			if (kbuf_info->buf_status != ISP_BUFFER_STATUS_BUSY && kbuf_info->buf_status != ISP_BUFFER_STATUS_ERROR) {
++				isp_log_err("buffer(%d,%d) busy status can't match(%d) on stat%d!", kbuf_info->buf_index,
++					    kbuf_info->frame_id, kbuf_info->buf_status, stat_bufqueue->stat_id);
++				kbuf_info->buf_status = ISP_BUFFER_STATUS_ERROR;
++			}
++		} else {
++			/* dma write err: keep the buffer on the list, because eof may come out after err.
++			 * If no eof come out, we should find lost pre eof at the next sof.
++			 */
++			kbuf_info->buf_status = ISP_BUFFER_STATUS_ERROR;
++		}
++	} else
++		isp_log_err("there is no buffer in stat(%d) busy queue on pipe%d!", stat_bufqueue->stat_id, hw_pipe_id);
++
++	spin_unlock_bh(&stat_bufqueue->queue_lock);
++
++	return kbuf_info;
++}
++
++static int x1isp_stat_put_donebuffer(u32 stat_id, struct isp_stat_done_info *stat_done_info,
++			       struct isp_kbuffer_info *kbuf_info)
++{
++	int ret = 0;
++
++	ISP_DRV_CHECK_POINTER(stat_done_info);
++	ISP_DRV_CHECK_POINTER(kbuf_info);
++
++	//lock used only between thread and soft irq.
++	spin_lock_bh(&stat_done_info->done_lock);
++	kbuf_info->buf_status = ISP_BUFFER_STATUS_DONE;
++	list_add_tail(&kbuf_info->hook, &stat_done_info->done_list);
++	stat_done_info->done_cnt++;
++	spin_unlock_bh(&stat_done_info->done_lock);
++
++	if (stat_done_info->done_cnt > 1) {
++		isp_log_dbg("previous stat(%d) buffer may not deal on time,count=%d!",
++			    stat_id, stat_done_info->done_cnt);
++	}
++
++	return ret;
++}
++
++struct isp_kbuffer_info* x1isp_stat_get_donebuf_by_frameid(struct x1isp_stats_node *stats_node,
++							u32 stat_id, u32 frame_num, u32 return_idle)
++{
++	struct isp_stat_done_info *stat_done_info = NULL;
++	struct isp_kbuffer_info *kbuf_info = NULL;
++	struct isp_kbuffer_info *kbuf_idle[X1_ISP_MAX_BUFFER_NUM] = {NULL, NULL, NULL, NULL};
++	struct list_head *pos, *n;
++	int find_item = 0, idle_buf_cnt = 0, i = 0;
++
++	if (!stats_node) {
++		return NULL;
++	}
++
++	stat_done_info = &stats_node->stat_done_info[stat_id];
++	//lock used only between thread and soft irq.
++	spin_lock_bh(&stat_done_info->done_lock);
++
++	list_for_each_safe(pos, n, &stat_done_info->done_list) {
++		kbuf_info = list_entry(pos, struct isp_kbuffer_info, hook);
++		if (kbuf_info->frame_id <= frame_num) {
++			list_del_init(&kbuf_info->hook);
++			stat_done_info->done_cnt--;
++			if (kbuf_info->frame_id == frame_num) {
++				if (!return_idle) {
++					find_item = 1;
++				} else {
++					kbuf_idle[idle_buf_cnt] = kbuf_info;
++					idle_buf_cnt++;
++				}
++
++				break;
++			} else {
++				// we have to put the buffer whose frameid is less than frame_num to idle list.
++				isp_log_dbg
++				    ("find stat%d buf(frame%d,index%d,cnt=%d), but we need frame%d!",
++				     stat_id, kbuf_info->frame_id, kbuf_info->buf_index,
++				     stat_done_info->done_cnt, frame_num);
++				kbuf_idle[idle_buf_cnt] = kbuf_info;
++				idle_buf_cnt++;
++			}
++		}
++	}
++
++	if (!find_item) {
++		kbuf_info = NULL;
++		isp_log_dbg("there is no buffer in stat(%d) done queue on pipe%d!",
++			    stat_id, stats_node->hw_pipe_id);
++	}
++
++	spin_unlock_bh(&stat_done_info->done_lock);
++
++	for (i = 0; i < idle_buf_cnt; i ++)
++		x1isp_stat_put_idlebuffer(&stats_node->stat_bufqueue[stat_id], kbuf_idle[i]);
++
++	return kbuf_info;
++}
++
++int x1isp_stat_reset_dma_busybuf_frameid(struct x1isp_stats_node *stats_node)
++{
++	struct isp_kbuffer_info *kbuf_info = NULL;
++	struct list_head *pos, *n;
++	u32 stat_id, dma_cnt;
++	struct isp_stat_buffer_queue *buffer_queue = NULL;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++
++	for (dma_cnt = 0; dma_cnt < ISP_STAT_THROUGH_DMA_COUNT; dma_cnt++) {	// normal is 2.
++		stat_id = stats_node->stat_dma_irq_bitmap[dma_cnt].stat_id;
++		buffer_queue = &stats_node->stat_bufqueue[stat_id];
++		//lock used only between thread and soft irq.
++		spin_lock_bh(&buffer_queue->queue_lock);
++		list_for_each_safe(pos, n, &buffer_queue->busy_buflist) {
++			kbuf_info = list_entry(pos, struct isp_kbuffer_info, hook);
++			kbuf_info->frame_id = 0;
++		}
++		spin_unlock_bh(&buffer_queue->queue_lock);
++	}
++
++	return 0;
++}
++
++// the upper half irq context
++int x1isp_stat_dma_irq_handler(struct x1isp_stats_node *stats_node, void *irq_data)
++{
++	struct stat_dma_irq_bits *dma_irq_bitmap = NULL;
++	struct stat_dma_irq_info *dma_irq_info = NULL;
++	int dma_cnt = 0, type_index = 0, irq_happen = 0;
++	u32 dma_status = 0, irq_bit = 0;
++	struct dma_irq_data *dma_irq = (struct dma_irq_data *)irq_data;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++
++	dma_irq_bitmap = stats_node->stat_dma_irq_bitmap;
++	dma_irq_info = stats_node->dma_irq_info;
++	for (dma_cnt = 0; dma_cnt < ISP_STAT_THROUGH_DMA_COUNT; dma_cnt++) {	// normal is 2.
++		spin_lock(&dma_irq_info[dma_cnt].flag_lock);
++		for (type_index = 0; type_index < ISP_DMA_IRQ_TYPE_NUM; type_index++) {
++			irq_bit = dma_irq_bitmap[dma_cnt].irq_bit[type_index];
++			if (irq_bit >= ISP_STAT_DMA_IRQ_BIT_MAX) {
++				//use dma1 status
++				irq_bit = irq_bit - ISP_STAT_DMA_IRQ_BIT_MAX;
++				dma_status = dma_irq->status2;
++			} else
++				dma_status = dma_irq->status1;
++
++			if (dma_status & BIT(irq_bit)) {
++				dma_irq_info[dma_cnt].irq_flag[type_index] = true;
++				if (!irq_happen)
++					irq_happen = true;
++			}
++		}
++		spin_unlock(&dma_irq_info[dma_cnt].flag_lock);
++	}
++
++	return irq_happen;
++}
++
++//tasklet context
++static int isp_stat_dma_err_handler(struct x1isp_stats_node *stats_node, u32 stat_id)
++{
++	int ret = 0;
++	struct isp_stat_buffer_queue *buffer_queue = NULL;
++
++	buffer_queue = &stats_node->stat_bufqueue[stat_id];
++	x1isp_stat_get_busybuffer(buffer_queue, 1, stats_node->hw_pipe_id);
++
++	return ret;
++}
++
++/*the actiual dma write size of pdc is changing by hardware*/
++static int isp_stat_get_pdc_real_ch_size(u32 hw_pipe_id, struct isp_kbuffer_info *kbuf_info)
++{
++	int ret = 0, i;
++	ulong reg_addr = 0;
++
++	ISP_DRV_CHECK_POINTER(kbuf_info);
++	if (X1_ISP_PDC_CHANNEL_NUM != kbuf_info->plane_count) {
++		isp_log_err("the error plane count(%d) for pdc buffer!", kbuf_info->plane_count);
++		ret = -EINVAL;
++	}
++
++	for (i = 0; i < kbuf_info->plane_count; i++) {
++		reg_addr = REG_ISP_PDC_BASE(hw_pipe_id) + 0x2f8 + i * 4;
++		//bytes peer channel(channel_cnt)
++		kbuf_info->buf_planes[i].reserved[0] = x1isp_reg_readl(reg_addr);
++		//width peer channel, channel_cnt = channel_width * height;
++		kbuf_info->buf_planes[i].reserved[1] = x1isp_reg_readl(reg_addr + 0x10);
++		isp_log_dbg("pdc channel%d: count=0x%x, width=0x%x!", i, kbuf_info->buf_planes[i].reserved[0],
++			kbuf_info->buf_planes[i].reserved[1]);
++	}
++
++	return ret;
++}
++
++//tasklet context:dma eof.
++static int isp_stat_dma_eof_handler(struct x1isp_stats_node *stats_node, u32 stat_id)
++{
++	int ret = 0, return_idle = 0;
++	struct isp_kbuffer_info *kbuf_info = NULL;
++	struct isp_stat_buffer_queue *buffer_queue = NULL;
++	struct stats_notify_params notify_param;
++
++	buffer_queue = &stats_node->stat_bufqueue[stat_id];
++	kbuf_info = x1isp_stat_get_busybuffer(buffer_queue, 0, stats_node->hw_pipe_id);
++
++	if (kbuf_info) {
++		if (kbuf_info->buf_status == ISP_BUFFER_STATUS_ERROR) {
++			//error status handle
++			x1isp_stat_put_idlebuffer(buffer_queue, kbuf_info);
++			isp_log_warn("the error buffer(%d) on stat%d return to idle!", kbuf_info->buf_index, stat_id);
++		} else {
++			if (ISP_STAT_ID_PDC == stat_id) {
++				if (stats_node->dma_irq_info[0].dynamic_switch != STAT_DMA_SWITCH_DYNAMIC_ON) {
++					//pdc hardware open, but software have no idea.
++					return_idle = 1;
++				} else {
++					isp_stat_get_pdc_real_ch_size(stats_node->hw_pipe_id, kbuf_info);
++				}
++			}
++
++			if (return_idle)
++				x1isp_stat_put_idlebuffer(buffer_queue, kbuf_info);
++			else
++				x1isp_stat_put_donebuffer(stat_id, &stats_node->stat_done_info[stat_id], kbuf_info);
++
++			if (ISP_STAT_ID_PDC == stat_id && !return_idle) {
++				notify_param.stat_id = stat_id;
++				notify_param.event_enable = true;
++				notify_param.frame_id = kbuf_info->frame_id;
++				stats_node->notify_event(stats_node->private_dev, PIPE_EVENT_CAST_VOTE, (void*)&notify_param,
++										sizeof(struct stats_notify_params));
++			}
++		}
++	} else
++		ret = -EPERM;
++
++	return ret;
++}
++
++//tasklet context and when streamon
++int isp_stat_dma_sof_handler(struct x1isp_stats_node *stats_node, u32 stat_id,
++			     u32 dma_ch_id, u32 frame_id)
++{
++	int ret = 0, array_index = 0, i = 0;
++	struct isp_kbuffer_info *kbuf_info = NULL;
++	struct isp_stat_buffer_queue *buffer_queue = NULL;
++	struct isp_reg_unit reg_unit[12] = { 0 };
++	u32 reg_base_addr = 0, addr_offset = 0;
++	u32 reg_high_addr = 0, low_addr = 0, high_addr = 0;
++
++	buffer_queue = &stats_node->stat_bufqueue[stat_id];
++	kbuf_info = x1isp_stat_get_idlebuffer(buffer_queue, stats_node->hw_pipe_id);
++	if (!kbuf_info) {
++		isp_log_dbg("no buffer in stat(%d) idle for pipe%d,frameID:%d!",
++			    stat_id, stats_node->hw_pipe_id, frame_id);
++		// pBufQue->bNextEofMiss = true;
++		return -EPERM;
++	}
++
++	kbuf_info->frame_id = frame_id;
++	if (dma_ch_id < PIPE0_PDC_DMA_CH_ID) {
++		//dma channel y and uv addr.
++		reg_base_addr = REG_ISP_DMA_Y_ADDR(dma_ch_id);
++		reg_high_addr = REG_ISP_DMA_Y_HIGH_ADDR(dma_ch_id);
++	} else if (dma_ch_id <= PIPE1_PDC_DMA_CH_ID) {
++		//pdc dma
++		reg_base_addr =
++		    REG_ISP_PDC_DMA_BASE_ADDR(dma_ch_id - PIPE0_PDC_DMA_CH_ID);
++		reg_high_addr =
++		    REG_ISP_PDC_DMA_HIGH_BASE_ADDR(dma_ch_id - PIPE0_PDC_DMA_CH_ID);
++	} else {
++		isp_log_err("unknown this dma ch ID:%d!", dma_ch_id);
++		return -EINVAL;
++	}
++
++	low_addr = kbuf_info->phy_addr & 0xffffffff;
++	high_addr = (kbuf_info->phy_addr >> 32) & 0x3;
++	for (i = 0; i < kbuf_info->plane_count; i++) {
++		reg_unit[array_index].reg_addr = reg_base_addr + (i * 0x4);
++		reg_unit[array_index].reg_value = low_addr + addr_offset;
++		reg_unit[array_index].reg_mask = 0xffffffff;
++		addr_offset += kbuf_info->buf_planes[i].length;
++		array_index++;
++
++		if (high_addr) {
++			reg_unit[array_index].reg_addr = reg_high_addr + (i * 0x4);
++			reg_unit[array_index].reg_value = high_addr;
++			reg_unit[array_index].reg_mask = 0x3;
++			array_index++;
++		}
++	}
++
++	//dma channel ready.
++	if (dma_ch_id < PIPE0_PDC_DMA_CH_ID) {
++		reg_unit[array_index].reg_addr = REG_ISP_DMA_CHANNEL_MASTER(dma_ch_id);
++		reg_unit[array_index].reg_value = BIT(31);
++		reg_unit[array_index].reg_mask = BIT(31);
++		array_index++;
++	} else if (dma_ch_id <= PIPE1_PDC_DMA_CH_ID) {
++		reg_unit[array_index].reg_addr = REG_ISP_PDC_DMA_MASTER;
++		if (PIPE0_PDC_DMA_CH_ID == dma_ch_id) {
++			reg_unit[array_index].reg_value = BIT(30);
++			reg_unit[array_index].reg_mask = BIT(30);
++		} else {
++			reg_unit[array_index].reg_value = BIT(31);
++			reg_unit[array_index].reg_mask = BIT(31);
++		}
++		array_index++;
++	}
++
++	ret = x1isp_reg_write_brust(reg_unit, array_index, false, NULL);
++	if (ret)
++		isp_log_err("isp stat dma sof config registers failed!");
++
++	x1isp_stat_put_busybuffer(buffer_queue, kbuf_info);
++
++	return ret;
++}
++
++static int isp_stat_get_dma_ch_id(struct x1isp_stats_node *stats_node, u32 stat_id)
++{
++	int ch_id = -1, i = 0;
++	struct stat_dma_irq_bits *dma_irq_bitmap = NULL;
++
++	if (stats_node) {
++		for (i = 0; i < ISP_STAT_THROUGH_DMA_COUNT; i++) {
++			dma_irq_bitmap = &stats_node->stat_dma_irq_bitmap[i];
++			if (stat_id == dma_irq_bitmap->stat_id)
++				ch_id = dma_irq_bitmap->dma_ch_id;
++		}
++	}
++
++	return ch_id;
++}
++
++static int isp_stat_dma_trigger_dynamic_condition(struct x1isp_stats_node *stats_node,
++					   u32 irq_info_index)
++{
++	int ret = 0;
++	struct stat_dma_irq_info *dma_irq_info = NULL;
++	struct stats_notify_params notify_param;
++
++	dma_irq_info = &stats_node->dma_irq_info[irq_info_index];
++	notify_param.stat_id = dma_irq_info->stat_id;
++	notify_param.frame_id = 0;
++	if (STAT_DMA_SWITCH_DYNAMIC_ON == dma_irq_info->dynamic_switch) {
++		if (dma_irq_info->dynamic_trigger != 1) {
++			notify_param.event_enable = true;
++			stats_node->notify_event(stats_node->private_dev,
++						 PIPE_EVENT_TRIGGER_VOTE_SYS,
++						 (void *)&notify_param,
++						 sizeof(struct stats_notify_params));
++			dma_irq_info->dynamic_trigger = 1;
++		}
++	} else if (STAT_DMA_SWITCH_DYNAMIC_OFF == dma_irq_info->dynamic_switch) {
++		if (dma_irq_info->dynamic_trigger != 2) {
++			notify_param.event_enable = false;
++			stats_node->notify_event(stats_node->private_dev,
++						 PIPE_EVENT_TRIGGER_VOTE_SYS,
++						 (void *)&notify_param,
++						 sizeof(struct stats_notify_params));
++			dma_irq_info->dynamic_trigger = 2;
++		}
++	}
++
++	return ret;
++}
++
++//tasklet context
++int x1isp_stat_dma_lower_half_irq(struct x1isp_stats_node *stats_node, u32 frame_id)
++{
++	int dma_cnt = 0, type_index = 0, ret = 0;
++	struct stat_dma_irq_info dest_irq_info[ISP_STAT_THROUGH_DMA_COUNT] = { 0 };
++	struct stat_dma_irq_info *dma_irq_info = NULL;
++	unsigned long flags = 0;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++	dma_irq_info = stats_node->dma_irq_info;
++	for (dma_cnt = 0; dma_cnt < ISP_STAT_THROUGH_DMA_COUNT; dma_cnt++) {	// normal is 2.
++		spin_lock_irqsave(&dma_irq_info[dma_cnt].flag_lock, flags);
++
++		for(type_index = 0; type_index < ISP_DMA_IRQ_TYPE_NUM; type_index++) {
++			dest_irq_info[dma_cnt].irq_flag[type_index] = dma_irq_info[dma_cnt].irq_flag[type_index];
++			dest_irq_info[dma_cnt].stat_id = dma_irq_info[dma_cnt].stat_id;
++			if (dest_irq_info[dma_cnt].irq_flag[type_index])
++				dma_irq_info[dma_cnt].irq_flag[type_index] = false;
++		}
++
++		spin_unlock_irqrestore(&dma_irq_info[dma_cnt].flag_lock, flags);
++	}
++
++	// handler the irq
++	for (dma_cnt = 0; dma_cnt < ISP_STAT_THROUGH_DMA_COUNT; dma_cnt++) {	// normal is 2.
++		for (type_index = 0; type_index < ISP_DMA_IRQ_TYPE_NUM; type_index++) {
++			if (dest_irq_info[dma_cnt].irq_flag[type_index]) {
++				switch (type_index) {
++				case ISP_DMA_IRQ_TYPE_ERR:
++					isp_stat_dma_err_handler(stats_node, dest_irq_info[dma_cnt].stat_id);
++					break;
++				case ISP_DMA_IRQ_TYPE_EOF:
++					isp_stat_dma_eof_handler(stats_node, dest_irq_info[dma_cnt].stat_id);
++					break;
++				case ISP_DMA_IRQ_TYPE_SOF:
++				{
++					int dma_ch = -1;
++					dma_ch = isp_stat_get_dma_ch_id(stats_node, dest_irq_info[dma_cnt].stat_id);
++					if (dma_ch < 0) {
++						isp_log_err("get isp stat(%d) dma channel ID failed!", dest_irq_info[dma_cnt].stat_id);
++						ret = -EPERM;
++					} else {
++						isp_stat_dma_trigger_dynamic_condition(stats_node, dma_cnt);
++						isp_stat_dma_sof_handler(stats_node, dest_irq_info[dma_cnt].stat_id, dma_ch, frame_id + 1);
++					}
++					break;
++				}
++				default:
++					isp_log_err("unsupport dma irq type:%d!", type_index);
++					ret = -EINVAL;
++					break;
++				}
++			}
++		}
++	}
++
++	return ret;
++}
++
++/*tasklet context: ae,af,awb result read from mem*/
++struct isp_kbuffer_info* x1isp_stat_read_from_mem(struct x1isp_stats_node *stats_node, u32 stat_id, u32 frame_num)
++{
++	struct isp_kbuffer_info *kbuf_info = NULL;
++	u32 *buf_temp = NULL;
++	int i = 0, read_cnt = 0;
++	ulong reg_addr = 0, reg_base = 0;
++
++	if (!stats_node) {
++		isp_log_err("%s: Invalid pointer!", __func__);
++		return NULL;
++	}
++
++	if (ISP_STAT_ID_AE == stat_id) {
++		reg_base = REG_STAT_AEM_RESULT_MEM(stats_node->hw_pipe_id) + 512 * 4;
++	} else if (ISP_STAT_ID_AF == stat_id) {
++		reg_base = REG_STAT_AFC_RESULT_MEM(stats_node->hw_pipe_id);
++	} else if (ISP_STAT_ID_AWB == stat_id) {
++		reg_base = REG_STAT_WBM_RESULT_MEM(stats_node->hw_pipe_id);
++	} else if (ISP_STAT_ID_LTM == stat_id) {
++		reg_base = REG_STAT_LTM_RESULT_MEM(stats_node->hw_pipe_id);
++	} else {
++		isp_log_err("%s: invalid stat(%d) for pipe%d!", __func__, stat_id, stats_node->hw_pipe_id);
++		return NULL;
++	}
++
++	kbuf_info = x1isp_stat_get_idlebuffer(&stats_node->stat_bufqueue[stat_id], stats_node->hw_pipe_id);
++	if (!kbuf_info) {
++		isp_log_info("no buffer in stat(%d) idle queue for pipe%d!", stat_id, stats_node->hw_pipe_id);
++		return NULL;
++	}
++
++	if (!kbuf_info->kvir_addr) {
++		isp_log_err("the kaddr is NULL in stat(%d) for pipe%d!", stat_id, stats_node->hw_pipe_id);
++		x1isp_stat_put_idlebuffer(&stats_node->stat_bufqueue[stat_id], kbuf_info);
++		return NULL;
++	}
++
++	read_cnt = kbuf_info->buf_planes[0].length / 4;
++	if (ISP_STAT_ID_AE == stat_id) {
++		read_cnt = read_cnt - 512;
++		kbuf_info->buf_planes[0].reserved[0] = read_cnt * 4;
++	}
++
++	kbuf_info->frame_id = frame_num;
++	isp_log_dbg("ready to read the addr(0x%lx),size=%d!", reg_base, read_cnt);
++	for (i = 0; i < read_cnt; i++) {
++		buf_temp = (u32 *) kbuf_info->kvir_addr + i;
++		reg_addr = reg_base + i * 4;
++		*buf_temp = x1isp_reg_readl(reg_addr);
++	}
++
++	return kbuf_info;
++}
++
++//isp tasklet context
++void x1isp_stat_mem_lower_half_irq(struct x1isp_stats_node *stats_node, u32 stat_id, u32 frame_num)
++{
++	unsigned long flags = 0;
++	struct isp_kbuffer_info *kbuf_info = NULL;
++	u8 start_read = false;
++	int info_index = 0;
++
++	if (!stats_node) {
++		isp_log_err("%s: Invalid pointer!", __func__);
++		return;
++	}
++
++	if (stat_id >= ISP_STAT_ID_MAX) {
++		isp_log_err("%s: Invalid stat id:%d!", __func__, stat_id);
++		return;
++	}
++
++	info_index = stats_node->mem_irq_index[stat_id];
++	if (stats_node->stat_active[stat_id]) {
++		spin_lock_irqsave(&stats_node->mem_irq_info[info_index].mem_flag_lock, flags);
++		start_read = stats_node->mem_irq_info[info_index].start_read;
++		if (start_read)
++			stats_node->mem_irq_info[info_index].start_read = false;
++		spin_unlock_irqrestore(&stats_node->mem_irq_info[info_index].mem_flag_lock, flags);
++	}
++
++	if (start_read) {
++		kbuf_info = x1isp_stat_read_from_mem(stats_node, stat_id, frame_num);
++		if (kbuf_info)
++			x1isp_stat_put_donebuffer(stat_id, &stats_node->stat_done_info[stat_id], kbuf_info);
++	}
++}
++
++/* the upper half irq context */
++int x1isp_stat_mem_set_irq_flag(struct x1isp_stats_node *stats_node, u32 stat_id, u32 hw_pipe_id)
++{
++	int info_index = -1;
++
++	ISP_DRV_CHECK_POINTER(stats_node);
++
++	if (hw_pipe_id != stats_node->hw_pipe_id) {
++		isp_log_err("%s: Invalid pipe:%d for stats node(%d)!", __func__,
++			    hw_pipe_id, stats_node->hw_pipe_id);
++		return -EINVAL;
++	}
++
++	if (!stats_node->stat_active[stat_id]) {
++		isp_log_err("%s: stat%d isn't active on pipe:%d!", __func__, stat_id, hw_pipe_id);
++		return -EINVAL;
++	}
++
++	info_index = stats_node->mem_irq_index[stat_id];
++	if (info_index < 0) {
++		isp_log_err("%s: stat%d isn't memregs on pipe:%d!", __func__, stat_id, hw_pipe_id);
++		return -EINVAL;
++	}
++
++	spin_lock(&stats_node->mem_irq_info[info_index].mem_flag_lock);
++	stats_node->mem_irq_info[info_index].start_read = true;
++	spin_unlock(&stats_node->mem_irq_info[info_index].mem_flag_lock);
++
++	return 0;
++}
+diff --git a/drivers/media/platform/spacemit/camera/isp/x1_isp_statistic.h b/drivers/media/platform/spacemit/camera/isp/x1_isp_statistic.h
+new file mode 100644
+index 000000000..3db3c0f41
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/isp/x1_isp_statistic.h
+@@ -0,0 +1,144 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef X1_ISP_STATISTIC_H
++#define X1_ISP_STATISTIC_H
++
++#include "x1_isp_drv.h"
++
++int x1isp_stat_node_init(struct x1isp_stats_node *stats_node, u32 hw_pipe_id);
++int x1isp_stat_job_flags_init(struct x1isp_stats_node *stats_node);
++
++/**
++ * x1isp_stat_node_streamon_dma_port - config the stats node when streamon
++ * @stats_node:	pointer to &struct x1isp_stats_node.
++ *
++ * Should be called after x1isp_stat_node_init.
++ *
++ * This function:
++ *
++ * 1) config dma port when streamon isp.
++ *
++ * The return values:
++ * 0  : success.
++ * <0 : failed.
++ */
++int x1isp_stat_node_streamon_dma_port(struct x1isp_stats_node *stats_node);
++int x1isp_stat_node_streamoff_dma_port(struct x1isp_stats_node *stats_node);
++
++int x1isp_stat_node_cfg_dma_irqmask(struct x1isp_stats_node *stats_node);
++int x1isp_stat_node_clear_dma_irqmask(struct x1isp_stats_node *stats_node);
++
++/**
++ * x1isp_stat_reqbuffer - the function of request buffer for user space.
++ * @stats_node:	pointer to &struct x1isp_stats_node.
++ * @req_info: pointer to &struct isp_buffer_request_info, filled by user space.
++ *
++ * The return values:
++ * 0  : success.
++ * <0 : failed.
++ */
++int x1isp_stat_reqbuffer(struct x1isp_stats_node *stats_node,
++			  struct isp_buffer_request_info *req_info);
++
++int x1isp_stat_qbuffer(struct x1isp_stats_node *stats_node,
++			struct isp_buffer_enqueue_info *qbuf_info);
++
++int x1isp_stat_flush_buffer(struct x1isp_stats_node *stats_node);
++int x1isp_stat_try_flush_buffer(struct x1isp_stats_node *stats_node);
++
++/**
++ * x1isp_stat_dma_irq_handler - the upper half of dma irq.
++ * @stats_node:	pointer to &struct x1isp_stats_node.
++ *
++ * This function: record some dma irq flag when them happen.
++ *
++ * The return values:
++ * <= 0 : no dma irq happens or some error.
++ * > 0  : some dma irq happens, at least one.
++ */
++int x1isp_stat_dma_irq_handler(struct x1isp_stats_node *stats_node, void *irq_data);
++
++/**
++ * x1isp_stat_dma_lower_half_irq - the lower half of dma irq realized by tasklet.
++ * @stats_node:	pointer to &struct x1isp_stats_node.
++ * @frame_id: the current frame number.
++ *
++ * This function: handle some dma irq.
++ *
++ * The return values:
++ * < 0 : some error happen.
++ */
++int x1isp_stat_dma_lower_half_irq(struct x1isp_stats_node *stats_node, u32 frame_id);
++
++/**
++ * x1isp_stat_get_donebuf_by_frameid - get done buffer by frameid from done queue.
++ *
++ * @stats_node:	pointer to &struct x1isp_stats_node.
++ * @stat_id: the stat id, defined by &enum isp_stat_id
++ * @frame_num: the frame number.
++ * @return_idle: find the buffer return to idle queue if ture.
++ *
++ * This function:
++ * 1. get the buffer whose frameid is equal to frame_num from done queue.
++ * 2. put the buffer whose frameid is less than frame_num to idle queue.
++ *
++ * The return values:
++ * NULL : have not found the buffer.
++ * pointer to the done buffer.
++ */
++struct isp_kbuffer_info* x1isp_stat_get_donebuf_by_frameid(struct x1isp_stats_node *stats_node,
++							    u32 stat_id, u32 frame_num, u32 return_idle);
++
++/**
++ * x1isp_stat_read_from_mem - read stat's result registers to fill the buffer.
++ *
++ * @stats_node:	pointer to &struct x1isp_stats_node.
++ * @stat_id: the stat id, defined by &enum isp_stat_id
++ * @frame_num: the frame number.
++ *
++ * This function likes dma sof and eof, but we do not need to busy queue:
++ * 1. get the buffer from idle list.
++ * 2. fill the stat result to this buffer.
++ *
++ * The return values:
++ *   the buffer or NULL.
++ */
++struct isp_kbuffer_info *x1isp_stat_read_from_mem(struct x1isp_stats_node *stats_node,
++						   u32 stat_id, u32 frame_num);
++
++/**
++ * x1isp_stat_mem_set_irq_flag - set start read for this stat.
++ *
++ * @stats_node:	pointer to &struct x1isp_stats_node.
++ * @stat_id: the stat id, defined by &enum isp_stat_id.
++ * @hw_pipe_id: hardware pipeline id.
++ *
++ * The return values:
++ * < 0 : some error happen.
++ */
++int x1isp_stat_mem_set_irq_flag(struct x1isp_stats_node *stats_node, u32 stat_id,
++				 u32 hw_pipe_id);
++
++/**
++ * x1isp_stat_mem_lower_half_irq - the lower half irq realized by tasklet for reading mem regs.
++ *
++ * @stats_node:	pointer to &struct x1isp_stats_node.
++ * @stat_id: the stat id, defined by &enum isp_stat_id.
++ * @frame_num: the current frame num.
++ *
++ */
++void x1isp_stat_mem_lower_half_irq(struct x1isp_stats_node *stats_node, u32 stat_id,
++				    u32 frame_num);
++
++int x1isp_stat_dma_dynamic_enable(struct x1isp_stats_node *stats_node, u32 stat_id,
++				   u32 enable);
++
++/**
++ * x1isp_stat_reset_dma_busybuf_frameid - reset frameid of busy buffer to zero.
++ *
++ * @stats_node:	pointer to &struct x1isp_stats_node.
++ * 
++ * This function calls when stream stop and start by frameid comes from zero.
++ */
++int x1isp_stat_reset_dma_busybuf_frameid(struct x1isp_stats_node *stats_node);
++
++#endif
+-- 
+2.47.3
+

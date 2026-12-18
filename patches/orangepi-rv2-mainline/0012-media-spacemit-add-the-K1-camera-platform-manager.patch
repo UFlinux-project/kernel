@@ -1,0 +1,1660 @@
+From 3747622cc0ab6f55bb815c171e319cbb86b863df Mon Sep 17 00:00:00 2001
+From: RV2 port <port@uflinux>
+Date: Fri, 18 Dec 2026 18:36:55 +0000
+Subject: [PATCH 12/26] media: spacemit: add the K1 camera platform manager
+
+Add the shared skeleton of a driver directory for the camera capture stack
+of the SpacemiT K1 SoC, ported from the vendor's 6.6.63 tree, together with
+the first block: the camera platform manager.
+
+K1 has exactly one v4l2_device and one media_device for the whole SoC, and
+every other camera block registers its subdevs into them rather than
+creating a media device of its own.  plat/cam_plat.c owns those two objects
+plus the lookup helper the other blocks use, so it has to probe before any
+of them; the matching "spacemit,k1-camera-plat" node arrives with the
+Devicetree patch of this series.  util/ holds the shared
+cam_err()/cam_warn()/cam_dbg() print helpers, which prefix the module tag of
+the calling block.
+
+The vendor exposed the userspace interface of the ISP and CPP blocks through
+seven headers in include/uapi/media/x1/.  They are merged into the single
+spacemit-camera-vendor-abi.h here and deliberately kept out of include/uapi:
+the ioctls pass register blobs whose layout only the vendor's closed
+provider library understands, so the interface is not ready to be a kernel
+ABI and installing it under include/uapi would suggest otherwise.  Nothing
+in it collides with upstream: the vendor's media bus codes (0x3104..0x3114)
+are unused by <linux/media-bus-format.h>, and the two pixel formats that
+upstream does define, V4L2_PIX_FMT_Y210 and V4L2_PIX_FMT_P010, are
+
+The porting work needed for 7.3, applied throughout this series:
+
+ - strlcpy() -> strscpy().
+ - platform_driver.remove() returns void now, so the drivers stop returning
+   0.
+ - MODULE_IMPORT_NS(DMA_BUF) -> MODULE_IMPORT_NS("DMA_BUF").
+ - vb2_ops.wait_prepare/wait_finish are gone; the affected queue setup
+   carries a TODO instead, see vi/vdev.c.
+ - vb2_queue.min_buffers_needed -> min_queued_buffers.
+ - <media/x1/*.h> includes now point at the merged vendor ABI header.
+ - The vendor's cam_ccic/, cam_cpp/, cam_isp/, cam_plat/, cam_sensor/,
+   cam_util/ and vi/x1vi/ directories are flattened into csi/, cpp/, isp/,
+   plat/, sensor/, util/ and isp-core/, so the relative includes are
+   rewritten.
+
+The vendor Makefile excluded cam_cpp/cpp_compat_ioctl32.c and
+vi/x1vi/hw-seq/hw_ccic.c from the build and nothing in the tree references
+them, so both are dropped rather than carried as dead code.  See the TODO in
+cpp/x1_cpp.c for what a 32-bit compat handler would take.
+
+Upstream status: new, needs the ISP provider library reworked before it is
+submittable; see the stage-2 notes in the porting report.
+
+(cherry picked from commit d371bfca3887e7a914372fa69d38f91b7d4e8b53)
+---
+ drivers/media/platform/spacemit/Kconfig       |   5 +-
+ drivers/media/platform/spacemit/Makefile      |   2 +
+ .../media/platform/spacemit/camera/Kconfig    |  35 +
+ .../media/platform/spacemit/camera/Makefile   |  21 +
+ .../platform/spacemit/camera/plat/cam_plat.c  | 297 +++++++
+ .../platform/spacemit/camera/plat/cam_plat.h  | 180 ++++
+ .../camera/spacemit-camera-vendor-abi.h       | 798 ++++++++++++++++++
+ .../platform/spacemit/camera/util/cam_dbg.c   |  90 ++
+ .../platform/spacemit/camera/util/cam_dbg.h   |  96 +++
+ 9 files changed, 1523 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/media/platform/spacemit/camera/Kconfig
+ create mode 100644 drivers/media/platform/spacemit/camera/Makefile
+ create mode 100644 drivers/media/platform/spacemit/camera/plat/cam_plat.c
+ create mode 100644 drivers/media/platform/spacemit/camera/plat/cam_plat.h
+ create mode 100644 drivers/media/platform/spacemit/camera/spacemit-camera-vendor-abi.h
+ create mode 100644 drivers/media/platform/spacemit/camera/util/cam_dbg.c
+ create mode 100644 drivers/media/platform/spacemit/camera/util/cam_dbg.h
+
+diff --git a/drivers/media/platform/spacemit/Kconfig b/drivers/media/platform/spacemit/Kconfig
+index 67a2b781a..daa73ace8 100644
+--- a/drivers/media/platform/spacemit/Kconfig
++++ b/drivers/media/platform/spacemit/Kconfig
+@@ -1,9 +1,12 @@
++# SPDX-License-Identifier: GPL-2.0
++
+ menuconfig V4L2_SPACEMIT_PLATFORM
+ 	bool "SpacemiT media platform drivers"
+ 	depends on MEDIA_SUPPORT && MEDIA_PLATFORM_SUPPORT
+ 	help
+-	  Media platform support for SpacemiT SoCs.
++	  Media platform drivers for SpacemiT SoCs.
+ 
+ if V4L2_SPACEMIT_PLATFORM
+ source "drivers/media/platform/spacemit/k1-jpeg/Kconfig"
++source "drivers/media/platform/spacemit/camera/Kconfig"
+ endif
+diff --git a/drivers/media/platform/spacemit/Makefile b/drivers/media/platform/spacemit/Makefile
+index 813a37389..eef3f5955 100644
+--- a/drivers/media/platform/spacemit/Makefile
++++ b/drivers/media/platform/spacemit/Makefile
+@@ -1,2 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
++
+ obj-$(CONFIG_V4L2_SPACEMIT_PLATFORM) += k1-jpeg/
++obj-$(CONFIG_V4L2_SPACEMIT_PLATFORM) += camera/
+diff --git a/drivers/media/platform/spacemit/camera/Kconfig b/drivers/media/platform/spacemit/camera/Kconfig
+new file mode 100644
+index 000000000..94dd32b56
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/Kconfig
+@@ -0,0 +1,35 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# SpacemiT K1 ("Kylin X1") camera capture stack.
++#
++# Each hardware block is a separate option so that a board can build only the
++# blocks it actually uses, and so that a block that is still unfinished is
++# visibly optional rather than blocking the rest of the tree.
++
++menuconfig VIDEO_SPACEMIT_CAMERA
++	bool "SpacemiT K1 camera capture support"
++	depends on MEDIA_SUPPORT && OF
++	help
++	  Say Y here to enable support for the camera capture pipeline of the
++	  SpacemiT K1 SoC (marketed by the vendor as "Kylin X1"): the MIPI
++	  CSI-2 D-PHY and CSI-2 receiver/combiner (CCIC), the video input
++	  aggregator (VI) with its ISP front end, the ISP back end, the camera
++	  post processor (CPP) and the sensor helper.
++
++	  The stack was ported from the vendor's 6.6 tree.  Its userspace ABI is
++	  vendor-private and unofficial; see
++	  drivers/media/platform/spacemit/camera/spacemit-camera-vendor-abi.h.
++
++if VIDEO_SPACEMIT_CAMERA
++
++comment "Camera blocks"
++
++config VIDEO_SPACEMIT_CAM_PLAT
++	tristate "Camera platform manager (spacemit,k1-camera-plat)"
++	depends on MEDIA_CONTROLLER
++	select VIDEO_V4L2_SUBDEV_API
++	help
++	  The top level v4l2_device and media_device that every other K1 camera
++	  block registers its subdev into.  Required by all the blocks below.
++
++endif # VIDEO_SPACEMIT_CAMERA
+diff --git a/drivers/media/platform/spacemit/camera/Makefile b/drivers/media/platform/spacemit/camera/Makefile
+new file mode 100644
+index 000000000..492405975
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/Makefile
+@@ -0,0 +1,21 @@
++# SPDX-License-Identifier: GPL-2.0
++#
++# SpacemiT K1 camera capture stack.
++#
++# One module per hardware block, mirroring the Kconfig options.  The vendor
++# linked the ISP front end into the VI module because both drive the same MMIO
++# region, so that grouping is kept.
++#
++# The vendor tree passed -I flags for cam_util/ and cam_plat/ and every file
++# includes those headers unqualified; the same scheme is kept so the ported
++# sources stay close to their vendor form.
++
++ccflags-y += -I$(src)/util -I$(src)/plat
++
++# The vendor code guards its non-ARM paths with CONFIG_ARCH_KY, which the
++# vendor Makefile always defined on the command line.  Defined here as well so
++# the ported sources keep the vendor's code paths.
++ccflags-y += -DCONFIG_ARCH_KY
++
++obj-$(CONFIG_VIDEO_SPACEMIT_CAM_PLAT) += spacemit-cam-plat.o
++spacemit-cam-plat-y += plat/cam_plat.o util/cam_dbg.o
+diff --git a/drivers/media/platform/spacemit/camera/plat/cam_plat.c b/drivers/media/platform/spacemit/camera/plat/cam_plat.c
+new file mode 100644
+index 000000000..adbeae83e
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/plat/cam_plat.c
+@@ -0,0 +1,297 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * plat_cam.c - Driver for KY X1 Platform Camera Manager
++ *
++ * Copyright(C) 2023 KY Micro Limited.
++ */
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/of_device.h>
++#include <media/v4l2-common.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-ioctl.h>
++#include "../spacemit-camera-vendor-abi.h"
++#include "cam_dbg.h"
++#include "cam_plat.h"
++
++#define PLAT_CAM_DEVICE_COMPATIBLE	"spacemit,k1-camera-plat"
++
++struct plat_cam_device {
++	struct v4l2_device v4l2_dev;
++	struct kref ref;
++	struct mutex mutex;
++};
++
++/* The vendor casted the pointer directly; go through container_of so the
++ * layout of struct plat_cam_device is not load-bearing. */
++#define to_plat_cam_dev(v4l2_dev)	\
++	container_of(v4l2_dev, struct plat_cam_device, v4l2_dev)
++
++unsigned long phys_cam2cpu(unsigned long phys_addr)
++{
++	if (phys_addr >= 0x80000000UL) {
++		phys_addr += 0x80000000UL;
++	}
++	return phys_addr;
++}
++
++unsigned long phys_cpu2cam(unsigned long phys_addr)
++{
++	if (phys_addr >= 0x100000000UL) {
++		phys_addr -= 0x80000000UL;
++	}
++	return phys_addr;
++}
++
++EXPORT_SYMBOL(phys_cpu2cam);
++
++static void plat_cam_sd_notify(struct v4l2_subdev *sd,
++			       unsigned int notification, void *arg)
++{
++	struct v4l2_subdev *subdev;
++	struct plat_cam_device *plat_cam_dev;
++	struct plat_cam_subdev *csd;
++	struct v4l2_device *v4l2_dev;
++
++	//remove after x1isp register as v4l2 subdev
++	v4l2_dev = plat_cam_v4l2_device_get();
++	plat_cam_dev = to_plat_cam_dev(v4l2_dev);
++	if (unlikely(sd && sd->v4l2_dev != v4l2_dev))
++		goto done;
++
++	mutex_lock(&plat_cam_dev->mutex);
++	v4l2_device_for_each_subdev(subdev, v4l2_dev) {
++		if (subdev == sd)
++			continue;
++		csd = subdev_to_plat_csd(subdev);
++		if (csd->spm_ops && csd->spm_ops->notify)
++			csd->spm_ops->notify(subdev, notification, arg);
++	}
++	mutex_unlock(&plat_cam_dev->mutex);
++
++done:
++	plat_cam_v4l2_device_put(v4l2_dev);
++	return;
++}
++
++int plat_cam_register_subdev(struct plat_cam_subdev *csd)
++{
++	struct v4l2_subdev *sd;
++	struct plat_cam_device *plat_cam_dev;
++	struct v4l2_device *v4l2_dev;
++	int ret;
++
++	if (!csd || !csd->name) {
++		cam_err("invalid arguments");
++		return -EINVAL;
++	}
++	sd = &csd->sd;
++	v4l2_dev = plat_cam_v4l2_device_get();
++	if (!v4l2_dev) {
++		cam_err("failed to get v4l2 device");
++		return -ENODEV;
++	}
++	plat_cam_dev = to_plat_cam_dev(v4l2_dev);
++
++	mutex_lock(&plat_cam_dev->mutex);
++
++	v4l2_subdev_init(sd, csd->ops);
++	sd->owner = NULL;
++	sd->internal_ops = csd->internal_ops;
++	strscpy(sd->name, csd->name, sizeof(sd->name));
++	v4l2_set_subdevdata(sd, csd->token);
++
++	sd->flags = csd->sd_flags;
++
++	if (csd->pads_cnt == 0 || csd->pads == NULL)
++		ret = media_entity_pads_init(&sd->entity, 0, NULL);
++	else
++		ret = media_entity_pads_init(&sd->entity, csd->pads_cnt, csd->pads);
++	if (ret) {
++		cam_err("Failed to register subdev\n");
++		goto reg_fail;
++	}
++
++	sd->entity.function = csd->ent_function;
++
++	ret = v4l2_device_register_subdev(v4l2_dev, sd);
++	if (ret) {
++		cam_err("register subdev failed");
++		goto reg_fail;
++	}
++
++	ret = v4l2_device_register_subdev_nodes(v4l2_dev);
++	if (ret) {
++		cam_err("failed to register %s node", sd->name);
++		goto reg_fail;
++	}
++
++	sd->entity.name = video_device_node_name(sd->devnode);
++
++	if (csd->spm_ops && csd->spm_ops->registered) {
++		ret = csd->spm_ops->registered(sd);
++		if (ret)
++			goto reg_fail;
++	}
++
++	mutex_unlock(&plat_cam_dev->mutex);
++	return 0;
++
++reg_fail:
++	mutex_unlock(&plat_cam_dev->mutex);
++	plat_cam_v4l2_device_put(v4l2_dev);
++	return ret;
++}
++
++EXPORT_SYMBOL(plat_cam_register_subdev);
++
++int plat_cam_unregister_subdev(struct plat_cam_subdev *csd)
++{
++	struct plat_cam_device *plat_cam_dev;
++	struct v4l2_device *v4l2_dev;
++
++	v4l2_dev = csd->sd.v4l2_dev;
++	plat_cam_dev = to_plat_cam_dev(v4l2_dev);
++
++	mutex_lock(&plat_cam_dev->mutex);
++	if (csd->spm_ops && csd->spm_ops->unregistered)
++		csd->spm_ops->unregistered(&csd->sd);
++	v4l2_device_unregister_subdev(&csd->sd);
++	mutex_unlock(&plat_cam_dev->mutex);
++
++	plat_cam_v4l2_device_put(v4l2_dev);
++
++	return 0;
++}
++
++EXPORT_SYMBOL(plat_cam_unregister_subdev);
++
++static struct plat_cam_device *g_dev;
++static int plat_cam_probe(struct platform_device *pdev)
++{
++	int ret = 0;
++	struct plat_cam_device *plat_cam_dev;
++	struct v4l2_device *v4l2_dev;
++
++	plat_cam_dev = kzalloc(sizeof(*plat_cam_dev), GFP_KERNEL);
++	if (!plat_cam_dev) {
++		cam_err("could not allocate memory\n");
++		return -ENOMEM;
++	}
++	kref_init(&plat_cam_dev->ref);
++	mutex_init(&plat_cam_dev->mutex);
++
++	/* setup v4l2 device */
++	v4l2_dev = &plat_cam_dev->v4l2_dev;
++	ret = v4l2_device_register(&(pdev->dev), v4l2_dev);
++	if (ret)
++		return ret;
++	dev_set_drvdata(&pdev->dev, v4l2_dev);
++	g_dev = plat_cam_dev;
++
++#if defined(CONFIG_MEDIA_CONTROLLER)
++	/* setup media device */
++	v4l2_dev->mdev = kzalloc(sizeof(*v4l2_dev->mdev), GFP_KERNEL);
++	if (!v4l2_dev->mdev) {
++		cam_err("could not allocate memory\n");
++		ret = -ENOMEM;
++		goto media_fail;
++	}
++
++	media_device_init(v4l2_dev->mdev);
++	v4l2_dev->mdev->dev = &(pdev->dev);
++	strscpy(v4l2_dev->mdev->model, PLAT_CAM_NAME, sizeof(v4l2_dev->mdev->model));
++
++	ret = __media_device_register(v4l2_dev->mdev, NULL);
++	if (ret)
++		goto media_fail;
++#endif
++	v4l2_dev->notify = plat_cam_sd_notify;
++
++	return 0;
++
++#if defined(CONFIG_MEDIA_CONTROLLER)
++media_fail:
++	v4l2_device_unregister(v4l2_dev);
++	kfree(plat_cam_dev);
++#endif
++	return ret;
++}
++
++static void plat_cam_remove(struct platform_device *pdev)
++{
++	struct v4l2_device *v4l2_dev = dev_get_drvdata(&pdev->dev);
++	struct plat_cam_device *plat_cam_dev = to_plat_cam_dev(v4l2_dev);
++
++#if defined(CONFIG_MEDIA_CONTROLLER)
++	media_device_unregister(v4l2_dev->mdev);
++	kfree(v4l2_dev->mdev);
++	v4l2_dev->mdev = NULL;
++#endif
++	v4l2_device_unregister(v4l2_dev);
++	g_dev = NULL;
++
++	mutex_destroy(&plat_cam_dev->mutex);
++	kfree(plat_cam_dev);
++}
++
++static const struct of_device_id plat_cam_dt_match[] = {
++	{ .compatible = PLAT_CAM_DEVICE_COMPATIBLE, .data = NULL },
++	{},
++};
++
++static struct platform_driver plat_cam_driver = {
++	.driver = {
++		.name	= PLAT_CAM_NAME,
++		.of_match_table = plat_cam_dt_match,
++	},
++	.probe = plat_cam_probe,
++	.remove = plat_cam_remove,
++};
++
++struct v4l2_device *plat_cam_v4l2_device_get(void)
++{
++	if (g_dev) {
++		kref_get(&g_dev->ref);
++		return &(g_dev->v4l2_dev);
++	} else
++		return NULL;
++}
++
++EXPORT_SYMBOL(plat_cam_v4l2_device_get);
++
++int plat_cam_v4l2_device_put(struct v4l2_device *v4l2_dev)
++{
++#if 0
++	struct plat_cam_device *plat_cam_dev = to_plat_cam_dev(v4l2_dev);
++	struct platform_driver *plat_driver;
++
++	if (!v4l2_dev || !v4l2_dev->dev)
++		return -ENODEV;
++
++	plat_driver = to_platform_driver(v4l2_dev->dev->driver);
++
++	kref_put(&plat_cam_dev->ref, NULL);
++
++	if (kref_read(&plat_cam_dev->ref) == 1) {
++		plat_driver->remove = plat_cam_remove;
++		platform_driver_unregister(plat_driver);
++		kfree(plat_driver->driver.name);
++		kfree(plat_driver->driver.of_match_table);
++		kfree(plat_driver);
++	}
++#else
++	if (g_dev)
++		kref_put(&g_dev->ref, NULL);
++#endif
++	return 0;
++}
++
++EXPORT_SYMBOL(plat_cam_v4l2_device_put);
++
++module_platform_driver(plat_cam_driver);
++
++MODULE_DESCRIPTION("SpacemiT K1 camera platform manager");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/spacemit/camera/plat/cam_plat.h b/drivers/media/platform/spacemit/camera/plat/cam_plat.h
+new file mode 100644
+index 000000000..25635bfc3
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/plat/cam_plat.h
+@@ -0,0 +1,180 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * plat_cam.h - Driver for KY X1 Platform Camera Manager
++ *
++ * Copyright(C) 2023 KY Micro Limited.
++ */
++
++#ifndef __PLAT_CAM_H__
++#define __PLAT_CAM_H__
++
++#include <media/v4l2-subdev.h>
++#include <media/v4l2-ioctl.h>
++
++struct spm_v4l2_subdev_ops {
++	int (*registered)(struct v4l2_subdev *sd);
++	void (*unregistered)(struct v4l2_subdev *sd);
++	void (*notify)(struct v4l2_subdev *sd, unsigned int notification, void *arg);
++};
++
++/**
++ * struct plat_cam_subdev - describes a camera subdevice
++ *
++ * @sd: 				   V4l2 subdevice
++ * @ops:				   V4l2 subdecie operations
++ * @internal_ops:		   V4l2 subdevice internal operations
++ * @spm_ops:			   spm internal operations
++ * @name:				   Name of the sub-device. Please notice that the name
++ *							must be unique.
++ * @sd_flags:			   Subdev flags. Can be:
++ *							%V4L2_SUBDEV_FL_HAS_DEVNODE - Set this flag if
++ *							this subdev needs a device node.
++ *							%V4L2_SUBDEV_FL_HAS_EVENTS -  Set this flag if
++ *							this subdev generates events.
++ * @ent_function:		   Media entity function type.
++ * @pads_cnt:			   Number of sink and source pads.
++ * @pads:				   Pads array with the size defined by @pads_cnt.
++ * @token:				   Pointer to cookie of the client driver
++ *
++ * Each instance of a subdev driver should create this struct, either
++ * stand-alone or embedded in a larger struct. This structure should be
++ * initialized/registered by plat_cam_register_subdev
++ *
++ */
++struct plat_cam_subdev {
++	struct v4l2_subdev				sd;
++	const struct v4l2_subdev_ops			*ops;
++	const struct v4l2_subdev_internal_ops		*internal_ops;
++	const struct spm_v4l2_subdev_ops		*spm_ops;
++	char						*name;
++	uint32_t					sd_flags;
++	uint32_t					ent_function;
++
++	uint16_t					pads_cnt;
++	struct media_pad				*pads;
++
++	void						*token;
++};
++
++enum {
++	PLAT_SD_NOTIFY_REGISTER_ISPFIRM = 1,
++	PLAT_SD_NOTIFY_EIS_DATA,
++	PLAT_SD_NOTIFY_SENSOR_STRM_CTRL,
++	PLAT_SD_NOTIFY_REGISTER_SENSOR_OPS,
++};
++
++enum {
++	SC_SENSOR_STRM_PAUSE = 0,
++	SC_SENSOR_STRM_RESUME,
++};
++
++struct spm_camera_sensor_strm_ctrl {
++	uint32_t	sensor_idx;
++	uint32_t	cmd;
++};
++
++#define SC_ISPFIRM_CMD_CUSTOM				(1000)
++#define SC_ISPFIRM_CMD_GET_FRAME_INFO			(SC_ISPFIRM_CMD_CUSTOM + 1)
++#define SC_ISPFIRM_CMD_PIPE_RESET_START			(SC_ISPFIRM_CMD_CUSTOM + 2)
++#define SC_ISPFIRM_CMD_PIPE_RESET_END			(SC_ISPFIRM_CMD_CUSTOM + 3)
++
++#define SC_SENSOR_CMD_CUSTOM				(2000)
++#define SC_SENSOR_CMD_STRM_CTRL				(SC_SENSOR_CMD_CUSTOM + 1)
++
++struct spm_camera_sensor_ops {
++	int (*send_cmd)(unsigned int cmd, void *cmd_payload, unsigned int payload_len);
++};
++
++struct spm_camera_ispfirm_ops {
++	int (*send_cmd)(unsigned int cmd, void *cmd_payload, unsigned int payload_len);
++	int (*irq_callback)(int irq_num, void *irq_data, unsigned int data_len);
++};
++
++struct camera_capture_slice_info {
++	int32_t hw_pipe_id;
++	int32_t total_slice_cnt;
++	int32_t slice_width;
++	int32_t raw_read_offset;
++	int32_t yuv_out_offset;
++	int32_t dwt_offset[4];
++	int32_t exception_exit;	//stop this capture immediately because some error happen if true.
++};
++
++/**
++ * struct spm_camera_vi_ops - vi to extern(isp) operation.
++ *
++ * @notify_caputre_until_done: the function pointer of notify vi to start capture and wait done whose
++ *     return value indicates sucess(0) or fail(negative). Timeout is ms.
++ */
++struct spm_camera_vi_ops {
++	int (*notify_caputre_until_done)(int slice_index, struct camera_capture_slice_info *slice_info, int timeout);
++};
++
++struct isp_firm {
++	size_t frameinfo_size;
++	struct spm_camera_ispfirm_ops *ispfirm_ops;
++	struct spm_camera_vi_ops *vi_ops;
++};
++
++struct isp_eis_data {
++	uint32_t pipeLineID;
++	int32_t frameId;
++	int32_t offsetX;
++	int32_t offsetY;
++};
++
++enum {
++	SC_FRM_INFO_T_INTERNAL = 0,
++	SC_FRM_INFO_T_VRF,
++};
++
++struct frame_info {
++	unsigned int pipe_id;
++	unsigned int frame_id;
++	int type;
++	void *vaddr;
++};
++
++enum {
++	ISP_IRQ,
++	DMA_IRQ,
++	CCIC_IRQ,
++};
++
++struct isp_pipe_reset {
++	unsigned int pipe_id;
++};
++
++struct isp_irq_data {
++	unsigned int pipe0_frame_id;
++	unsigned int pipe1_frame_id;
++	unsigned int pipe0_irq_status;
++	unsigned int pipe1_irq_status;
++};
++
++struct dma_irq_data {
++	unsigned int status1;
++	unsigned int status2;
++};
++
++struct ccic_irq_data {
++	unsigned int frame_id;
++	unsigned int snapshot;
++	unsigned int pipe_shadow_ready;
++};
++
++#define subdev_to_plat_csd(subdev) \
++	container_of(subdev, struct plat_cam_subdev, sd)
++
++unsigned long phys_cam2cpu(unsigned long phys_addr);
++unsigned long phys_cpu2cam(unsigned long phys_addr);
++
++int plat_cam_register_subdev(struct plat_cam_subdev *csd);
++
++int plat_cam_unregister_subdev(struct plat_cam_subdev *csd);
++
++struct v4l2_device *plat_cam_v4l2_device_get(void);
++
++int plat_cam_v4l2_device_put(struct v4l2_device *v4l2_dev);
++
++#endif /* ifndef __PLAT_CAM_H__ */
+diff --git a/drivers/media/platform/spacemit/camera/spacemit-camera-vendor-abi.h b/drivers/media/platform/spacemit/camera/spacemit-camera-vendor-abi.h
+new file mode 100644
+index 000000000..eface24ff
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/spacemit-camera-vendor-abi.h
+@@ -0,0 +1,798 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * spacemit-camera-vendor-abi.h - SpacemiT K1 camera vendor-private userspace ABI
++ *
++ * Copyright (C) 2019-2024 SpacemiT (Kylin Micro) Limited
++ *
++ * This header is the single place where the K1 camera stack talks to its
++ * closed-source userspace ISP provider library.  It was merged from the seven
++ * vendor headers the out-of-tree driver installed under
++ * <include/uapi/media/x1/>: x1_plat_cam.h, x1_media_bus_format.h,
++ * x1_videodev2.h, x1_ccic_uapi.h, x1_cpp_uapi.h, x1_isp_drv_uapi.h and
++ * cam_sensor_uapi.h.
++ *
++ * It deliberately lives in the driver directory and NOT in include/uapi/:
++ * nothing here has been reviewed, the ioctl numbers are assigned ad hoc and
++ * several structures contain raw register blobs and 64-bit pointers that make
++ * the layout unstable.  Treat this ABI as vendor-private and unofficial: it is
++ * not covered by the kernel's normal userspace-ABI stability promise and it is
++ * expected to be replaced by standard V4L2 controls, sub-device routes and
++ * libcamera IPA modules.  Do not build a userspace ecosystem on it.
++ */
++#ifndef _SPACEMIT_CAMERA_VENDOR_ABI_H_
++#define _SPACEMIT_CAMERA_VENDOR_ABI_H_
++
++#include <linux/types.h>
++#include <linux/videodev2.h>
++
++/* ---------------------------------------------------------------------------
++ * Media entity functions
++ *
++ * The vendor stack invents its own entity functions in the range owned by
++ * MEDIA_ENT_F_OLD_BASE.  Stage 3 should replace them with the standard
++ * MEDIA_ENT_F_* values.
++ * ---------------------------------------------------------------------------
++ */
++#define PLAT_CAM_NAME			"platform-cam"
++
++#define MEDIA_ENT_F_X1_BASE		0x00010000
++#define MEDIA_ENT_F_X1_VI		(MEDIA_ENT_F_X1_BASE + 0x1001)
++#define MEDIA_ENT_F_X1_CPP		(MEDIA_ENT_F_X1_BASE + 0x1002)
++#define MEDIA_ENT_F_X1_VBE		(MEDIA_ENT_F_X1_BASE + 0x1003)
++#define MEDIA_ENT_F_X1_SENSOR		(MEDIA_ENT_F_X1_BASE + 0x1004)
++
++/* ---------------------------------------------------------------------------
++ * Vendor media bus formats.
++ *
++ * The 0x3104..0x3114 codes are currently unused by
++ * <linux/media-bus-format.h>; they are not registered upstream.
++ * ---------------------------------------------------------------------------
++ */
++#ifndef BIT
++#define BIT(nr)				(1 << (nr))
++#endif
++
++#define KY_VI_SWITCH_FLAGS_SHIFT	8
++#define KY_VI_FLAG_BACK_TO_PREVIEW	BIT(0)
++#define KY_VI_FLAG_CLK_HIGH		BIT(1)
++#define KY_VI_FLAG_FORCE_SW_GAP		BIT(2)
++#define KY_VI_PRI_DATA_MASK		0xff
++#define KY_VI_MIPI_LANE_MASK		(BIT(0) | BIT(1) | BIT(2))
++#define KY_VI_SENSOR_ID_SHIFT		3
++#define KY_VI_SENSOR_ID_MASK		(BIT(3) | BIT(4))
++
++#define MEDIA_BUS_FMT_UYVY10_1_5X10		0x3104
++#define MEDIA_BUS_FMT_VYUY10_1_5X10		0x3105
++#define MEDIA_BUS_FMT_YUYV10_1_5X10		0x3106
++#define MEDIA_BUS_FMT_YVYU10_1_5X10		0x3107
++/* nv12 downscaling */
++#define MEDIA_BUS_FMT_YUYV10_1_5X10_D1		0x3108
++#define MEDIA_BUS_FMT_YUYV10_1_5X10_D2		0x3109
++#define MEDIA_BUS_FMT_YUYV10_1_5X10_D3		0x310a
++#define MEDIA_BUS_FMT_YUYV10_1_5X10_D4		0x310b
++/* Bayer raw */
++#define MEDIA_BUS_FMT_SRGB8_KYPACK_1X8		0x310c
++#define MEDIA_BUS_FMT_SRGB10_KYPACK_1X10	0x310d
++#define MEDIA_BUS_FMT_SRGB12_KYPACK_1X12	0x310e
++#define MEDIA_BUS_FMT_SRGB14_KYPACK_1X14	0x310f
++/* arm frame buffer compression */
++#define MEDIA_BUS_FMT_YUYV8_1_5X8_AFBC		0x3110
++/* nv21 downscaling */
++#define MEDIA_BUS_FMT_YVYU10_1_5X10_D1		0x3111
++#define MEDIA_BUS_FMT_YVYU10_1_5X10_D2		0x3112
++#define MEDIA_BUS_FMT_YVYU10_1_5X10_D3		0x3113
++#define MEDIA_BUS_FMT_YVYU10_1_5X10_D4		0x3114
++
++/* ---------------------------------------------------------------------------
++ * Vendor pixel formats
++ * ---------------------------------------------------------------------------
++ */
++#define V4L2_PIX_FMT_NV12_AFBC		v4l2_fourcc('A', 'F', '1', '2')
++
++#ifndef V4L2_PIX_FMT_Y210
++#define V4L2_PIX_FMT_Y210		v4l2_fourcc('Y', '2', '1', '0')
++#endif
++#ifndef V4L2_PIX_FMT_P010
++#define V4L2_PIX_FMT_P010		v4l2_fourcc('P', '0', '1', '0')
++#endif
++#define V4L2_PIX_FMT_P210		v4l2_fourcc('P', '2', '1', '0')
++#define V4L2_PIX_FMT_D010_1		v4l2_fourcc('D', '0', '1', '1')
++#define V4L2_PIX_FMT_D010_2		v4l2_fourcc('D', '0', '1', '2')
++#define V4L2_PIX_FMT_D010_3		v4l2_fourcc('D', '0', '1', '3')
++#define V4L2_PIX_FMT_D010_4		v4l2_fourcc('D', '0', '1', '4')
++#define V4L2_PIX_FMT_D210_1		v4l2_fourcc('D', '2', '1', '1')
++#define V4L2_PIX_FMT_D210_2		v4l2_fourcc('D', '2', '1', '2')
++#define V4L2_PIX_FMT_D210_3		v4l2_fourcc('D', '2', '1', '3')
++#define V4L2_PIX_FMT_D210_4		v4l2_fourcc('D', '2', '1', '4')
++/* Bayer raw, SpacemiT packed */
++#define V4L2_PIX_FMT_KYGB8P		v4l2_fourcc('p', 'R', 'W', '8')
++#define V4L2_PIX_FMT_KYGB10P		v4l2_fourcc('p', 'R', 'W', 'A')
++#define V4L2_PIX_FMT_KYGB12P		v4l2_fourcc('p', 'R', 'W', 'C')
++#define V4L2_PIX_FMT_KYGB14P		v4l2_fourcc('p', 'R', 'W', 'E')
++
++/*
++ * Buffer flags the vendor provider library reads back in struct
++ * v4l2_buffer.flags.  Bits 27..31 are unallocated in the public ABI, which is
++ * exactly why they are unsafe: an upstream assignment would silently collide.
++ */
++#define V4L2_BUF_FLAG_IGNOR			(1 << 31)
++#define V4L2_BUF_FLAG_ERROR_HW			(1 << 30)
++#define V4L2_BUF_FLAG_IDI_OVERRUN		(1 << 29)
++#define V4L2_BUF_FLAG_SLICES_DONE		(1 << 28)
++#define V4L2_BUF_FLAG_CLOSE_DOWN		(1 << 27)
++#define V4l2_BUF_FLAG_FORCE_SHADOW		(1 << 26)
++#define V4L2_BUF_FLAG_ERROR_SW			(0)
++
++#define V4L2_VI_PORT_USAGE_SNAPSHOT		(1 << 0)
++
++/* ---------------------------------------------------------------------------
++ * Video input (VI) private ioctls
++ * ---------------------------------------------------------------------------
++ */
++#define KY_VI_ENTITY_NAME_LEN		32
++
++struct v4l2_vi_port_cfg {
++	__u32 port_entity_id;
++	__u32 offset;
++	__u32 depth;
++	__u32 weight;
++	__u32 div_mode;
++	__u32 usage;
++};
++
++struct v4l2_vi_entity_info {
++	__u32 id;
++	char name[KY_VI_ENTITY_NAME_LEN];
++};
++
++struct v4l2_vi_dbg_reg {
++	__u32 addr;
++	__u32 value;
++	__u32 mask;
++};
++
++struct v4l2_vi_input_interface {
++	__u32 type;
++	__u32 ccic_idx;
++	__u32 ccic_trigger_line;
++};
++
++struct v4l2_vi_selection {
++	__u32 pad;
++	struct v4l2_selection v4l2_sel;
++};
++
++/**
++ * enum vi_input_interface_type - how frames reach the vendor VI pipeline
++ */
++enum vi_input_interface_type {
++	VI_INPUT_INTERFACE_OFFLINE = 0,
++	VI_INPUT_INTERFACE_OFFLINE_SLICE,
++	VI_INPUT_INTERFACE_MIPI,
++};
++
++/**
++ * enum vi_pipe_reset_stage - staged pipeline reset requested from userspace
++ */
++enum vi_pipe_reset_stage {
++	VI_PIPE_RESET_STAGE1 = 0,
++	VI_PIPE_RESET_STAGE2,
++	VI_PIPE_RESET_STAGE3,
++	VI_PIPE_RESET_STAGE_CNT,
++};
++
++struct v4l2_vi_bandwidth_info {
++	__s32 rsum;
++	__s32 wsum;
++};
++
++struct v4l2_vi_slice_info {
++	__u32 timeout;
++	__s32 slice_id;
++	__s32 total_slice_cnt;
++};
++
++struct v4l2_vi_debug_dump {
++	__s32 reason;
++};
++
++#define BASE_VIDIOC_VI			(BASE_VIDIOC_PRIVATE + 20)
++#define VIDIOC_GET_PIPELINE		_IO('V', BASE_VIDIOC_VI + 1)
++#define VIDIOC_PUT_PIPELINE		_IOW('V', BASE_VIDIOC_VI + 2, int)
++#define VIDIOC_APPLY_PIPELINE		_IO('V', BASE_VIDIOC_VI + 3)
++#define VIDIOC_START_PIPELINE		_IO('V', BASE_VIDIOC_VI + 4)
++#define VIDIOC_STOP_PIPELINE		_IO('V', BASE_VIDIOC_VI + 5)
++#define VIDIOC_S_PORT_CFG		_IOW('V', BASE_VIDIOC_VI + 6, struct v4l2_vi_port_cfg)
++#define VIDIOC_DBG_REG_WRITE		_IOWR('V', BASE_VIDIOC_VI + 7, struct v4l2_vi_dbg_reg)
++#define VIDIOC_DBG_REG_READ		_IOWR('V', BASE_VIDIOC_VI + 8, struct v4l2_vi_dbg_reg)
++#define VIDIOC_CFG_INPUT_INTF		_IOW('V', BASE_VIDIOC_VI + 9, struct v4l2_vi_input_interface)
++#define VIDIOC_RESET_PIPELINE		_IOW('V', BASE_VIDIOC_VI + 10, int)
++#define VIDIOC_G_PIPE_STATUS		_IOR('V', BASE_VIDIOC_VI + 11, unsigned int)
++#define VIDIOC_SET_SELECTION		_IOW('V', BASE_VIDIOC_VI + 12, struct v4l2_vi_selection)
++#define VIDIOC_G_SLICE_MODE		_IOR('V', BASE_VIDIOC_VI + 13, int)
++#define VIDIOC_QUERY_SLICE_READY	_IOWR('V', BASE_VIDIOC_VI + 14, struct v4l2_vi_slice_info)
++#define VIDIOC_S_SLICE_DONE		_IOW('V', BASE_VIDIOC_VI + 15, int)
++#define VIDIOC_GLOBAL_RESET		_IO('V', BASE_VIDIOC_VI + 16)
++#define VIDIOC_FLUSH_BUFFERS		_IO('V', BASE_VIDIOC_VI + 17)
++#define VIDIOC_CPU_Z1			_IOR('V', BASE_VIDIOC_VI + 18, int)
++#define VIDIOC_DEBUG_DUMP		_IOWR('V', BASE_VIDIOC_VI + 19, struct v4l2_vi_debug_dump)
++#define VIDIOC_S_BANDWIDTH		_IOW('V', BASE_VIDIOC_VI + 39, struct v4l2_vi_bandwidth_info)
++#define VIDIOC_G_ENTITY_INFO		_IOWR('V', BASE_VIDIOC_VI + 40, struct v4l2_vi_entity_info)
++
++/* ---------------------------------------------------------------------------
++ * CCIC (CSI-2 receiver) private ioctl
++ * ---------------------------------------------------------------------------
++ */
++/**
++ * enum ccic_mode - virtual-channel decoding mode of the vendor CSI-2 receiver
++ */
++enum ccic_mode {
++	CCIC_MODE_NM = 0,
++	CCIC_MODE_VC,
++	CCIC_MODE_VCDT,
++};
++
++/**
++ * enum ccic_ch_mode - which of the two logical channels a stream is
++ */
++enum ccic_ch_mode {
++	CCIC_CH_MODE_MAIN = 0,
++	CCIC_CH_MODE_SUB,
++};
++
++struct v4l2_ccic_params {
++	__u32 lane_num;
++	__s32 ccic_mode;
++	__s32 ch_mode;
++	__u32 main_ccic_id;
++	__u32 main_vc;
++	__u32 sub_vc;
++	__u32 main_dt;
++	__u32 sub_dt;
++};
++
++#define BASE_VIDIOC_CCIC		(BASE_VIDIOC_PRIVATE + 20)
++#define VIDIOC_CCIC_S_PARAMS		_IOWR('V', BASE_VIDIOC_CCIC + 1, struct v4l2_ccic_params)
++
++/* ---------------------------------------------------------------------------
++ * CPP (camera post processing) private ABI
++ * ---------------------------------------------------------------------------
++ *
++ * The CPP is fed raw register blobs from userspace, so the kernel is a
++ * thin proxy for the hardware: everything about the frame description below
++ * is vendor-defined.
++ */
++
++/*
++ * Hardware version info:
++ *   31:16 version bits
++ *   15:0  revision bits
++ */
++#define CPP_HW_VERSION_1_0		(0x00010000)
++#define CPP_HW_VERSION_1_1		(0x00010001)
++#define CPP_HW_VERSION_2_0		(0x00020000)
++#define CPP_HW_VERSION_2_1		(0x00020001)
++
++/**
++ * struct reg_val_mask_info - one masked register write/read
++ */
++struct reg_val_mask_info {
++	__u32 reg_offset;
++	__u32 val;
++	__u32 mask;
++};
++
++/**
++ * enum cpp_reg_cfg_type - how the kernel applies a register blob
++ */
++enum cpp_reg_cfg_type {
++	CPP_WRITE32,
++	CPP_READ32,
++	CPP_WRITE32_RLX,
++	CPP_WRITE32_NOP,
++};
++
++/**
++ * enum cpp_pix_format - CPP input/output layout
++ */
++enum cpp_pix_format {
++	PIXFMT_NV12_DWT = 0,
++	PIXFMT_FBC_DWT,
++};
++
++#define CPP_MAX_PLANAR			(2)
++#define CPP_MAX_LAYERS			(5)
++
++/**
++ * struct cpp_reg_cfg_cmd - a batch of register operations
++ */
++struct cpp_reg_cfg_cmd {
++	__s32 reg_type;	/* enum cpp_reg_cfg_type */
++	__u32 reg_len;
++	struct reg_val_mask_info *reg_data;
++};
++
++/**
++ * struct cpp_plane_info - one plane of a CPP buffer
++ */
++struct cpp_plane_info {
++	__u32 type;
++	__u32 bytesused;
++	__u32 length;
++	union {
++		__u64 userptr;
++		__s32 fd;
++		__u64 phyAddr;
++	} m;
++	__u32 data_offset;
++};
++
++/**
++ * struct cpp_buffer_info - a full CPP buffer, per downscaling layer
++ */
++struct cpp_buffer_info {
++	__u32 index;
++	__u32 num_layers;
++	__u32 kgain_used;
++	__s32 format;	/* enum cpp_pix_format */
++	struct cpp_plane_info dwt_planes[CPP_MAX_LAYERS][CPP_MAX_PLANAR];
++	struct cpp_plane_info kgain_planes[CPP_MAX_LAYERS];
++};
++
++#define MAX_REG_CMDS			(3)
++#define MAX_REG_DATA			(640)
++
++/**
++ * struct cpp_frame_info - one CPP job, described entirely by userspace
++ */
++struct cpp_frame_info {
++	__u32 frame_id;
++	__u32 client_id;
++	struct cpp_reg_cfg_cmd regs[MAX_REG_CMDS];
++	struct cpp_buffer_info src_buf_info;
++	struct cpp_buffer_info dst_buf_info;
++	struct cpp_buffer_info pre_buf_info;
++};
++
++struct x1_cpp_reg_cfg {
++	__s32 cmd_type;	/* enum cpp_reg_cfg_type */
++	union {
++		struct reg_val_mask_info rw_info;
++	} u;
++};
++
++struct cpp_hw_info {
++	__u32 cpp_hw_version;
++	__u32 low_pwr_mode;
++};
++
++struct cpp_bandwidth_info {
++	__s32 rsum;
++	__s32 wsum;
++};
++
++struct cpp_clock_info {
++	__u32 func_rate;
++};
++
++/**
++ * struct x1_cpp_done_info - CPP_FRAME_DONE event payload
++ */
++struct x1_cpp_done_info {
++	__u32 frame_id;
++	__u32 client_id;
++	__u64 seg_reg_cfg;
++	__u64 seg_stream;
++	__u8 success;
++};
++
++/**
++ * struct x1_cpp_error_info - CPP_FRAME_ERR event payload
++ */
++struct x1_cpp_error_info {
++	__u32 frame_id;
++	__u32 client_id;
++	__u32 err_type;
++};
++
++/**
++ * struct x1_cpp_event_data - CPP event payload, limited to 64 bytes
++ */
++struct x1_cpp_event_data {
++	union {
++		struct x1_cpp_done_info done_info;
++		struct x1_cpp_error_info err_info;
++	} u;
++};
++
++#define VIDIOC_X1_CPP_REG_CFG \
++	_IOWR('V', BASE_VIDIOC_PRIVATE, struct x1_cpp_reg_cfg)
++#define VIDIOC_X1_CPP_PROCESS_FRAME \
++	_IOWR('V', BASE_VIDIOC_PRIVATE + 1, struct cpp_frame_info)
++#define VIDIOC_X1_CPP_HW_RST \
++	_IO('V', BASE_VIDIOC_PRIVATE + 2)
++#define VIDIOC_X1_CPP_LOW_PWR \
++	_IOWR('V', BASE_VIDIOC_PRIVATE + 3, int)
++#define VIDIOC_X1_CPP_FLUSH_QUEUE \
++	_IO('V', BASE_VIDIOC_PRIVATE + 4)
++#define VIDIOC_X1_CPP_HW_INFO \
++	_IOWR('V', BASE_VIDIOC_PRIVATE + 5, struct cpp_hw_info)
++#define VIDIOC_X1_CPP_IOMMU_ATTACH \
++	_IO('V', BASE_VIDIOC_PRIVATE + 6)
++#define VIDIOC_X1_CPP_IOMMU_DETACH \
++	_IO('V', BASE_VIDIOC_PRIVATE + 7)
++#define VIDIOC_X1_CPP_UPDATE_BANDWIDTH \
++	_IOWR('V', BASE_VIDIOC_PRIVATE + 8, struct cpp_bandwidth_info)
++#define VIDIOC_X1_CPP_UPDATE_CLOCKRATE \
++	_IOWR('V', BASE_VIDIOC_PRIVATE + 9, struct cpp_clock_info)
++
++#define V4L2_EVENT_CPP_FRAME_DONE	(V4L2_EVENT_PRIVATE_START + 0)
++#define V4L2_EVENT_CPP_FRAME_ERR	(V4L2_EVENT_PRIVATE_START + 1)
++
++/* ---------------------------------------------------------------------------
++ * ISP (back-end, firmware-driven) private ABI
++ * ---------------------------------------------------------------------------
++ */
++#define IOC_X1_ISP_TYPE			'D'
++#define X1_ISP_DEV_NAME			"mars11isp"
++#define X1_ISP_PIPE_DEV_NAME		"mars11isp-pipe"
++
++#define X1_ISP_MAX_PLANE_NUM		4
++#define X1_ISP_MAX_BUFFER_NUM		4
++#define X1_ISP_PDC_CHANNEL_NUM		4
++#define X1ISP_SLICE_MAX_NUM		6
++#define X1ISP_SLICE_REG_MAX_NUM		30
++
++/**
++ * enum isp_pipe_work_type - what the hardware pipeline is asked to do
++ */
++enum isp_pipe_work_type {
++	ISP_PIPE_WORK_TYPE_INIT,
++	ISP_PIPE_WORK_TYPE_PREVIEW,
++	ISP_PIPE_WORK_TYPE_CAPTURE,
++	ISP_PIPE_WORK_TYPE_MAX,
++};
++
++/**
++ * enum isp_hw_pipeline_id - hardware pipeline instance
++ */
++enum isp_hw_pipeline_id {
++	ISP_HW_PIPELINE_ID_0,
++	ISP_HW_PIPELINE_ID_1,
++	ISP_HW_PIPELINE_ID_MAX,
++};
++
++/**
++ * enum isp_stat_id - the statistic streams the ISP writes out
++ */
++enum isp_stat_id {
++	ISP_STAT_ID_AE,
++	ISP_STAT_ID_AWB,
++	ISP_STAT_ID_LTM,
++	ISP_STAT_ID_AF,
++	ISP_STAT_ID_PDC,
++	ISP_STAT_ID_EIS,
++	ISP_STAT_ID_MAX,
++};
++
++/**
++ * enum isp_pipe_task_type - work the firmware defers to userspace
++ */
++enum isp_pipe_task_type {
++	ISP_PIPE_TASK_TYPE_SOF,
++	ISP_PIPE_TASK_TYPE_EOF,
++	ISP_PIPE_TASK_TYPE_AF,
++	ISP_PIPE_TASK_TYPE_MAX,
++};
++
++/**
++ * enum isp_work_status - state of an ISP job
++ */
++enum isp_work_status {
++	ISP_WORK_STATUS_INIT,
++	ISP_WORK_STATUS_START,
++	ISP_WORK_STATUS_STOP,
++	ISP_WORK_STATUS_DONE,
++	ISP_WORK_STATUS_RESTART,
++};
++
++/**
++ * enum isp_job_action - transition the userspace scheduler asks for
++ */
++enum isp_job_action {
++	ISP_JOB_ACTION_START,
++	ISP_JOB_ACTION_SWITCH,
++	ISP_JOB_ACTION_STOP,
++	ISP_JOB_ACTION_RESTART,
++};
++
++/**
++ * struct isp_buffer_plane - one plane of a statistic buffer
++ *
++ * @m: phy_addr (physical address) or fd (dmabuf) of the buffer
++ * @pitch: pitch of this plane
++ * @offset: plane offset inside the buffer, usually zero
++ * @length: length of this plane
++ * @reserved: private, e.g. PDC uses [0] for channel_cnt and [1] for
++ *	      channel_width
++ */
++struct isp_buffer_plane {
++	union {
++		__u64 phy_addr;
++		__s32 fd;
++	} m;
++	__u32 pitch;
++	__u32 offset;
++	__u32 length;
++	__u32 reserved[2];
++};
++
++/**
++ * struct isp_ubuf_uint - a statistic buffer handed to or from userspace
++ */
++struct isp_ubuf_uint {
++	__u32 plane_count;
++	__s32 buf_index;
++	struct isp_buffer_plane buf_planes[X1_ISP_MAX_PLANE_NUM];
++};
++
++/**
++ * struct isp_buffer_enqueue_info - buffers enqueued by userspace
++ */
++struct isp_buffer_enqueue_info {
++	struct isp_ubuf_uint ubuf_uint[ISP_STAT_ID_MAX];
++};
++
++/**
++ * struct isp_buffer_request_info - queue sizes userspace asks for
++ */
++struct isp_buffer_request_info {
++	__u32 stat_buf_count[ISP_STAT_ID_MAX];
++};
++
++/**
++ * struct isp_reg_unit - one register write
++ */
++struct isp_reg_unit {
++	__u32 reg_addr;
++	__u32 reg_value;
++	__u32 reg_mask;
++};
++
++/**
++ * struct isp_regs_info - a register blob, by fd or physical address
++ *
++ * @data is a kernel-side pointer and is not part of the wire layout; it is
++ * only valid in-kernel, another reason this ABI cannot be called stable.
++ */
++struct isp_regs_info {
++	union {
++		__u64 phy_addr;
++		__s32 fd;
++	} mem;
++	__u32 size;
++	void *data;
++	__u32 mem_index;
++};
++
++struct isp_slice_regs {
++	__u32 reg_count;
++	void *data;
++};
++
++struct isp_capture_slice_pack {
++	__s32 slice_width;
++	__s32 raw_read_offset;
++	__s32 yuv_out_offset;
++	__s32 dwt_offset[4];
++	struct isp_slice_regs slice_reg;
++};
++
++struct isp_capture_package {
++	__u32 slice_count;
++	struct isp_capture_slice_pack capture_slice_packs[X1ISP_SLICE_MAX_NUM];
++};
++
++/**
++ * struct isp_job_describer - the job userspace asks the ISP to run
++ */
++struct isp_job_describer {
++	__u32 work_type;	/* enum isp_pipe_work_type */
++	__u32 action;		/* enum isp_job_action */
++};
++
++/**
++ * struct isp_drv_deployment - per-session ISP setup passed down by userspace
++ */
++struct isp_drv_deployment {
++	union {
++		__u64 phy_addr;
++		__s32 fd;
++	} reg_mem;
++	__u32 fd_buffer;
++	__u32 reg_mem_size;
++	__u32 work_type;
++	__u32 reg_mem_index;
++};
++
++/**
++ * struct isp_user_task_info - deferred work handed back to userspace
++ */
++struct isp_user_task_info {
++	__u32 task_type;
++	__u32 frame_number;
++	__u32 work_status;
++	__u8 result_valid;
++	union {
++		struct {
++			struct isp_ubuf_uint ltm_result;
++			struct isp_ubuf_uint awb_result;
++			struct isp_ubuf_uint eis_result;
++			struct isp_ubuf_uint ae_result;
++		} sof_task;
++		struct {
++			struct isp_ubuf_uint ae_result;
++		} eof_task;
++		struct {
++			struct isp_ubuf_uint af_result;
++			struct isp_ubuf_uint pdc_result;
++		} af_task;
++	} stats_result;
++};
++
++struct isp_endframe_work_info {
++	__u32 process_ae_by_sof;
++	__u32 get_frameinfo_by_eof;
++};
++
++/**
++ * enum isp_ioc_nr - ioctl numbers for the ISP character device
++ */
++enum isp_ioc_nr {
++	ISP_IOC_NR_DEPLOY_DRV = 1,
++	ISP_IOC_NR_UNDEPLOY_DRV,
++	ISP_IOC_NR_SET_REG,
++	ISP_IOC_NR_GET_REG,
++	ISP_IOC_NR_ENABLE_PDC,
++	ISP_IOC_NR_SET_JOB,
++	ISP_IOC_NR_GET_INTERRUPT,
++	ISP_IOC_NR_REQUEST_BUFFER,
++	ISP_IOC_NR_ENQUEUE_BUFFER,
++	ISP_IOC_NR_FLUSH_BUFFER,
++	ISP_IOC_NR_TRIGGER_CAPTURE,
++	ISP_IOC_NR_SET_SINGLE_REG,
++	ISP_IOC_NR_SET_END_FRAME_WORK,
++};
++
++#define ISP_IOC_DEPLOY_DRV _IOWR(IOC_X1_ISP_TYPE, ISP_IOC_NR_DEPLOY_DRV, struct isp_drv_deployment)
++#define ISP_IOC_UNDEPLOY_DRV _IOWR(IOC_X1_ISP_TYPE, ISP_IOC_NR_UNDEPLOY_DRV, __u32)
++#define ISP_IOC_SET_REG _IOW(IOC_X1_ISP_TYPE, ISP_IOC_NR_SET_REG, struct isp_regs_info)
++#define ISP_IOC_GET_REG _IOWR(IOC_X1_ISP_TYPE, ISP_IOC_NR_GET_REG, struct isp_regs_info)
++#define ISP_IOC_SET_PDC _IOW(IOC_X1_ISP_TYPE, ISP_IOC_NR_ENABLE_PDC, __u32)
++#define ISP_IOC_SET_JOB _IOW(IOC_X1_ISP_TYPE, ISP_IOC_NR_SET_JOB, struct isp_job_describer)
++#define ISP_IOC_GET_INTERRUPT _IOWR(IOC_X1_ISP_TYPE, ISP_IOC_NR_GET_INTERRUPT, struct isp_user_task_info)
++#define ISP_IOC_REQUEST_BUFFER _IOWR(IOC_X1_ISP_TYPE, ISP_IOC_NR_REQUEST_BUFFER, struct isp_buffer_request_info)
++#define ISP_IOC_ENQUEUE_BUFFER _IOWR(IOC_X1_ISP_TYPE, ISP_IOC_NR_ENQUEUE_BUFFER, struct isp_buffer_enqueue_info)
++#define ISP_IOC_FLUSH_BUFFER _IOWR(IOC_X1_ISP_TYPE, ISP_IOC_NR_FLUSH_BUFFER, __u32)
++#define ISP_IOC_TRIGGER_CAPTURE _IOWR(IOC_X1_ISP_TYPE, ISP_IOC_NR_TRIGGER_CAPTURE, struct isp_capture_package)
++#define ISP_IOC_SET_SINGLE_REG _IOW(IOC_X1_ISP_TYPE, ISP_IOC_NR_SET_SINGLE_REG, struct isp_reg_unit)
++#define ISP_IOC_SET_END_FRAME_WORK _IOW(IOC_X1_ISP_TYPE, ISP_IOC_NR_SET_END_FRAME_WORK, struct isp_endframe_work_info)
++
++/* ---------------------------------------------------------------------------
++ * Sensor platform helper private ABI (/dev/cam_sensor)
++ *
++ * A single character device through which the provider library pokes the
++ * sensor over I2C and drives its power rails and GPIOs.  Stage 3 replaces it
++ * with a real I2C sensor driver using the standard sensor controls.
++ * ---------------------------------------------------------------------------
++ */
++#define CAM_SNS_MAX_DEV_NUM		3
++#define CAM_SENSOR_DEV_NAME		"/dev/cam_sensor"
++#define CAM_SENSOR_IOC_MAGIC		'I'
++
++/**
++ * enum cam_sensor_ioc_nr - operations on /dev/cam_sensor
++ */
++enum cam_sensor_ioc_nr {
++	SENSOR_IOC_RESET = 1,
++	SENSOR_IOC_UNRESET,
++	SENSOR_IOC_I2C_WRITE,
++	SENSOR_IOC_I2C_READ,
++	SENSOR_IOC_I2C_BURST_WRITE,
++	SENSOR_IOC_I2C_BURST_READ,
++	SENSOR_IOC_GET_INFO,
++	SENSOR_IOC_SET_MIPI_CLOCK,
++	SENSOR_IOC_SET_POWER_VOLTAGE,
++	SENSOR_IOC_SET_POWER_ON,
++	SENSOR_IOC_SET_GPIO_ENABLE,
++	SENSOR_IOC_SET_MCLK_ENABLE,
++	SENSOR_IOC_SET_MCLK_RATE,
++};
++
++typedef unsigned int sns_rst_source_t;
++typedef unsigned int sns_mipi_clock_t;
++
++/**
++ * struct regval_tab - one sensor register/value pair
++ */
++struct regval_tab {
++	__u16 reg;
++	__u16 val;
++};
++
++/**
++ * enum sensor_i2c_len - width of a sensor register or value
++ */
++enum sensor_i2c_len {
++	I2C_8BIT = 1,
++	I2C_16BIT = 2,
++};
++
++struct cam_i2c_data {
++	__s32 reg_len;	/* enum sensor_i2c_len */
++	__s32 val_len;	/* enum sensor_i2c_len */
++	__u8 addr;	/* 7 bit i2c address */
++	struct regval_tab tab;
++};
++
++struct cam_burst_i2c_data {
++	__s32 reg_len;	/* enum sensor_i2c_len */
++	__s32 val_len;	/* enum sensor_i2c_len */
++	__u8 addr;	/* 7 bit i2c address */
++	struct regval_tab *tab;
++	__u32 num;	/* number of sensor registers */
++};
++
++struct cam_sensor_info {
++	__u8 twsi_no;
++};
++
++/**
++ * enum cam_sensor_power_regulator_id - sensor power rails
++ *
++ * The vendor provider library uses the bare typedef name as a type, so the
++ * typedef is kept to avoid rewriting the driver for it.
++ */
++typedef enum cam_sensor_power_regulator_id {
++	SENSOR_REGULATOR_AFVDD,
++	SENSOR_REGULATOR_AVDD,
++	SENSOR_REGULATOR_DOVDD,
++	SENSOR_REGULATOR_DVDD,
++} cam_sensor_power_regulator_id;
++
++/**
++ * enum cam_sensor_gpio_id - sensor control lines
++ */
++typedef enum cam_sensor_gpio_id {
++	SENSOR_GPIO_PWDN,
++	SENSOR_GPIO_RST,
++	SENSOR_GPIO_DVDDEN,
++	SENSOR_GPIO_DCDCEN,
++} cam_sensor_gpio_id;
++
++struct cam_sensor_power {
++	__s32 regulator_id;	/* enum cam_sensor_power_regulator_id */
++	__u32 voltage;
++	__u8 on;
++};
++
++struct cam_sensor_gpio {
++	__s32 gpio_id;	/* enum cam_sensor_gpio_id */
++	__u8 enable;
++};
++
++#define CAM_SENSOR_RESET _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_RESET, sns_rst_source_t)
++#define CAM_SENSOR_UNRESET _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_UNRESET, sns_rst_source_t)
++#define CAM_SENSOR_I2C_WRITE _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_I2C_WRITE, struct cam_i2c_data)
++#define CAM_SENSOR_I2C_READ _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_I2C_READ, struct cam_i2c_data)
++#define CAM_SENSOR_I2C_BURST_WRITE _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_I2C_BURST_WRITE, struct cam_burst_i2c_data)
++#define CAM_SENSOR_I2C_BURST_READ _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_I2C_BURST_READ, struct cam_burst_i2c_data)
++#define CAM_SENSOR_GET_INFO _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_GET_INFO, struct cam_sensor_info)
++#define CAM_SENSOR_SET_MIPI_CLOCK _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_SET_MIPI_CLOCK, sns_mipi_clock_t)
++#define CAM_SENSOR_SET_POWER_VOLTAGE _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_SET_POWER_VOLTAGE, struct cam_sensor_power)
++#define CAM_SENSOR_SET_POWER_ON _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_SET_POWER_ON, struct cam_sensor_power)
++#define CAM_SENSOR_SET_GPIO_ENABLE _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_SET_GPIO_ENABLE, struct cam_sensor_gpio)
++#define CAM_SENSOR_SET_MCLK_ENABLE _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_SET_MCLK_ENABLE, uint32_t)
++#define CAM_SENSOR_SET_MCLK_RATE _IOW(CAM_SENSOR_IOC_MAGIC, SENSOR_IOC_SET_MCLK_RATE, uint32_t)
++
++#endif /* _SPACEMIT_CAMERA_VENDOR_ABI_H_ */
+diff --git a/drivers/media/platform/spacemit/camera/util/cam_dbg.c b/drivers/media/platform/spacemit/camera/util/cam_dbg.c
+new file mode 100644
+index 000000000..5a5b02b42
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/util/cam_dbg.c
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * cam_dbg.c - camera debug utility
++ *
++ * Copyright(C) 2023 KY Micro Limited
++ */
++#define DEBUG			/* for pr_debug() */
++
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-ioctl.h>
++#include "cam_dbg.h"
++
++static uint debug_mdl = 0x0; /* disable all modules at default */
++//static uint debug_mdl = 0x1FF; /* enable all modules for debug */
++
++static const char *cam_mdl_str[] = {
++	[CAM_MDL_VI] = "vi",
++	[CAM_MDL_ISP] = "isp",
++	[CAM_MDL_CPP] = "cpp",
++	[CAM_MDL_VBE] = "vbe",
++	[CAM_MDL_SNR] = "snr",
++	[CAM_MDL_IRCUT] = "ircut",
++	[CAM_MDL_COMMON] = "",
++};
++
++void cam_printk(int module_tag, const char *cam_level, const char *kern_level,
++		const char *func, int line, const char *format, ...)
++{
++	struct va_format vaf;
++	va_list args;
++
++	va_start(args, format);
++
++	vaf.fmt = format;
++	vaf.va = &args;
++
++	printk("%s" "%s:%s (%s %d): %pV\n", kern_level, cam_level, cam_mdl_str[module_tag], func, line, &vaf);
++	va_end(args);
++}
++
++EXPORT_SYMBOL(cam_printk);
++
++void cam_printk_ratelimited(int module_tag, const char *cam_level,
++			    const char *kern_level, const char *format, ...)
++{
++	struct va_format vaf;
++	va_list args;
++
++	va_start(args, format);
++
++	vaf.fmt = format;
++	vaf.va = &args;
++
++	printk_ratelimited("%s" "%s: %s: %pV\n", kern_level, cam_level,
++			   cam_mdl_str[module_tag], &vaf);
++	va_end(args);
++}
++
++EXPORT_SYMBOL(cam_printk_ratelimited);
++
++void cam_debug(int module_tag, const char *cam_level, const char *func, int line, const char *format, ...)
++{
++	struct va_format vaf;
++	va_list args;
++
++	if (!(debug_mdl & (1 << module_tag)))
++		return;
++
++	va_start(args, format);
++
++	vaf.fmt = format;
++	vaf.va = &args;
++
++	pr_debug("%s:%s (%s %d): %pV\n", cam_level, cam_mdl_str[module_tag], func, line, &vaf);
++	va_end(args);
++}
++
++EXPORT_SYMBOL(cam_debug);
++
++MODULE_PARM_DESC(debug_mdl, "Enable debug output, where each bit enables a module.\n"
++				 "\t\tBit 0 (0x01)  will enable VI messages\n"
++				 "\t\tBit 1 (0x02)  will enable ISP messages\n"
++				 "\t\tBit 2 (0x04)  will enable CPP messages\n"
++				 "\t\tBit 3 (0x08)  will enable VBE messages\n"
++				 "\t\tBit 4 (0x10)  will enable SENSOR messages\n"
++				 "\t\tBit 5 (0x20)  will enable IRCUT messages\n"
++				 "\t\tBit 8 (0x100) will enable COMMON messages");
++module_param(debug_mdl, uint, 0644);
+diff --git a/drivers/media/platform/spacemit/camera/util/cam_dbg.h b/drivers/media/platform/spacemit/camera/util/cam_dbg.h
+new file mode 100644
+index 000000000..49fcb8386
+--- /dev/null
++++ b/drivers/media/platform/spacemit/camera/util/cam_dbg.h
+@@ -0,0 +1,96 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * cam_dbg.h - camera debug utility
++ *
++ * Copyright(C) 2023 KY Micro Limited
++ */
++#ifndef __CAM_DBG_H__
++#define __CAM_DBG_H__
++
++#include <linux/printk.h>
++
++enum dbg_module_tag {
++	CAM_MDL_VI = 0,
++	CAM_MDL_ISP = 1,
++	CAM_MDL_CPP = 2,
++	CAM_MDL_VBE = 3,
++	CAM_MDL_SNR = 4,
++	CAM_MDL_IRCUT = 5,
++	CAM_MDL_COMMON = 8,
++};
++
++#ifndef CAM_MODULE_TAG
++#define CAM_MODULE_TAG CAM_MDL_COMMON
++#endif
++
++__printf(6, 7)
++void cam_printk(int module_tag, const char *cam_level, const char *kern_level,
++		const char *func, int line, const char *format, ...);
++
++__printf(4, 5)
++void cam_printk_ratelimited(int module_tag, const char *cam_level,
++			    const char *kern_level, const char *format, ...);
++
++__printf(5, 6)
++void cam_debug(int module_tag, const char *cam_level, const char *func, int line, const char *format, ...);
++
++/**
++ * camera error output.
++ *
++ * @format: printf() like format string.
++ */
++#define cam_err(format, ...)                                       \
++	cam_printk(CAM_MODULE_TAG, "cam_err", KERN_ERR,                \
++			 __func__, __LINE__, format, ##__VA_ARGS__)
++
++/**
++ * camera error output.
++ *
++ * @format: printf() like format string.
++ */
++#define cam_err_ratelimited(format, ...)                        \
++	cam_printk_ratelimited(CAM_MODULE_TAG, "cam_err", KERN_ERR, \
++			 format, ##__VA_ARGS__)
++
++/**
++ * camera warning output.
++ *
++ * @format: printf() like format string.
++ */
++#define cam_warn(format, ...)                                  \
++	cam_printk(CAM_MODULE_TAG, "cam_wrn", KERN_WARNING,        \
++			 __func__, __LINE__, format, ##__VA_ARGS__)
++
++/**
++ * camera notice output.
++ *
++ * @format: printf() like format string.
++ */
++#define cam_not(format, ...)                                    \
++	cam_printk(CAM_MODULE_TAG, "cam_not", KERN_NOTICE,          \
++			 __func__, __LINE__, format, ##__VA_ARGS__)
++
++/**
++ * camera information output.
++ *
++ * @format: printf() like format string.
++ */
++#define cam_info(format, ...)                                     \
++	cam_printk(CAM_MODULE_TAG, "cam_inf", KERN_INFO,              \
++			 __func__, __LINE__, format, ##__VA_ARGS__)
++
++/**
++ * camera debug output.
++ *
++ * @format: printf() like format string.
++ */
++#define cam_dbg(format, ...)                                      \
++	cam_debug(CAM_MODULE_TAG, "cam_dbg", __func__, __LINE__, format, ##__VA_ARGS__)
++
++#define CAM_DBG_TRACE
++#ifdef CAM_DBG_TRACE
++#define cam_trace(f, args...)	trace_printk(f, ##args)
++#else
++#define cam_trace(f, args...)	no_printk(f, ##args)
++#endif
++#endif /* ifndef __CAM_DBG_H__ */
+-- 
+2.47.3
+

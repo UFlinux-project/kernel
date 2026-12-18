@@ -1,0 +1,345 @@
+From 84164aaee5b0dea8e12136d74b3c93f0aeee0ad1 Mon Sep 17 00:00:00 2001
+From: RV2 port <build@uflinux>
+Date: Fri, 18 Dec 2026 18:08:40 +0000
+Subject: [PATCH 05/26] watchdog: add the SpacemiT K1 SoC watchdog
+
+The K1 watchdog has been carried in the vendor tree as drivers/watchdog/x1_wdt.c
+since the first Kylin release, and the Orange Pi RV2 enables it. Nothing in
+drivers/watchdog covers the block, so a board that ships with a watchdog enabled
+by its firmware has no driver for it on a mainline kernel.
+
+The hardware is a 16 bit down-counter clocked at 256 Hz with an unlock pair in
+front of every register write, and a request bit in the MPMU that releases the
+reset output. The driver is small because the block is small: start, stop, ping,
+set_timeout, and a WDOG_HW_RUNNING hand-over in case a bootloader started it.
+
+Three things the vendor driver had are left out on purpose. It registered a
+restart handler that programmed a four millisecond timeout and then panicked
+after five seconds; upstream already reboots this board through the P1 PMIC
+restart handler, so the watchdog does not have to double as the reset path. It
+kept a hrtimer that fed the watchdog from the kernel, which is a policy decision
+for the init system rather than the driver, and the vendor device tree turned it
+off on this board anyway with spa,wdt-disabled. And it wrote a reboot command
+string into reserved memory for the bootloader to read, which belongs to the
+restart driver and has no caller here.
+
+The vendor driver also forced the timeout to 100 s in start() regardless of what
+watchdog_device said. This driver programs the timeout the framework asked for.
+
+The MPMU active power request register is added to the SoC syscon header, next to
+the other MPMU offsets the clock and reset drivers already use.
+
+Upstream status: new, to be submitted to linux-watchdog with the binding.
+---
+ .../boot/dts/spacemit/k1-orangepi-rv2.dts     |   4 +
+ arch/riscv/boot/dts/spacemit/k1.dtsi          |   9 +
+ drivers/watchdog/Kconfig                      |  13 ++
+ drivers/watchdog/Makefile                     |   1 +
+ drivers/watchdog/spacemit_k1_wdt.c            | 213 ++++++++++++++++++
+ include/soc/spacemit/k1-syscon.h              |   2 +
+ 6 files changed, 242 insertions(+)
+ create mode 100644 drivers/watchdog/spacemit_k1_wdt.c
+
+diff --git a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+index 69b916fdf..8e623fd39 100644
+--- a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+@@ -561,3 +561,7 @@ hub_3_0: hub@2 {
+ 		vdd-supply = <&vcc_5v0>;
+ 	};
+ };
++
++&watchdog {
++	status = "okay";
++};
+diff --git a/arch/riscv/boot/dts/spacemit/k1.dtsi b/arch/riscv/boot/dts/spacemit/k1.dtsi
+index 5b69836df..5caf0dcba 100644
+--- a/arch/riscv/boot/dts/spacemit/k1.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k1.dtsi
+@@ -866,6 +866,15 @@ syscon_mpmu: system-controller@d4050000 {
+ 			#reset-cells = <1>;
+ 		};
+ 
++		watchdog: watchdog@d4080000 {
++			compatible = "spacemit,k1-wdt";
++			reg = <0x0 0xd4080000 0x0 0x100>;
++			clocks = <&syscon_mpmu CLK_WDT>;
++			resets = <&syscon_mpmu RESET_WDT>;
++			spacemit,mpmu = <&syscon_mpmu>;
++			status = "disabled";
++		};
++
+ 		pll: clock-controller@d4090000 {
+ 			compatible = "spacemit,k1-pll";
+ 			reg = <0x0 0xd4090000 0x0 0x1000>;
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+index 9123f72b2..168c1a7f4 100644
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -1064,6 +1064,19 @@ config ASPEED_WATCHDOG
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called aspeed_wdt.
+ 
++config SPACEMIT_K1_WATCHDOG
++	tristate "SpacemiT K1 SoC watchdog"
++	depends on ARCH_SPACEMIT || COMPILE_TEST
++	depends on MFD_SYSCON
++	select WATCHDOG_CORE
++	help
++	  Say Y here to include support for the watchdog timer in the SpacemiT
++	  K1 SoC. The counter runs at 256 Hz, so the timeout granularity is
++	  about four milliseconds and the longest timeout is 255 seconds.
++
++	  To compile this driver as a module, choose M here: the module will be
++	  called spacemit_k1_wdt.
++
+ config STM32_WATCHDOG
+ 	tristate "STM32 Independent WatchDoG (IWDG) support"
+ 	depends on ARCH_STM32 || COMPILE_TEST
+diff --git a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+index 9ac406677..8666dde68 100644
+--- a/drivers/watchdog/Makefile
++++ b/drivers/watchdog/Makefile
+@@ -92,6 +92,7 @@ obj-$(CONFIG_RENESAS_RZN1WDT) += rzn1_wdt.o
+ obj-$(CONFIG_RENESAS_RZG2LWDT) += rzg2l_wdt.o
+ obj-$(CONFIG_RENESAS_RZV2HWDT) += rzv2h_wdt.o
+ obj-$(CONFIG_ASPEED_WATCHDOG) += aspeed_wdt.o
++obj-$(CONFIG_SPACEMIT_K1_WATCHDOG) += spacemit_k1_wdt.o
+ obj-$(CONFIG_STM32_WATCHDOG) += stm32_iwdg.o
+ obj-$(CONFIG_UNIPHIER_WATCHDOG) += uniphier_wdt.o
+ obj-$(CONFIG_RTD119X_WATCHDOG) += rtd119x_wdt.o
+diff --git a/drivers/watchdog/spacemit_k1_wdt.c b/drivers/watchdog/spacemit_k1_wdt.c
+new file mode 100644
+index 000000000..e6c23a76f
+--- /dev/null
++++ b/drivers/watchdog/spacemit_k1_wdt.c
+@@ -0,0 +1,213 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SpacemiT K1 SoC watchdog driver
++ *
++ * The counter is clocked at 256 Hz and is 16 bit wide, so a timeout is written
++ * as timeout * 256 match ticks and 255 s is the longest interval the block can
++ * time. Every write to a counter register has to be preceded by the unlock pair
++ * written to WDT_WFAR and WDT_WSAR.
++ *
++ * Copyright (C) 2026 Orange Pi RV2 port contributors
++ */
++
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/reset.h>
++#include <linux/watchdog.h>
++
++#include <soc/spacemit/k1-syscon.h>
++
++#define WDT_WMER	0x00b8
++#define  WDT_WMER_EN			BIT(0)
++#define  WDT_WMER_RESET_EN		BIT(1)
++#define WDT_WMR		0x00bc
++#define WDT_WSR		0x00c0
++#define WDT_WCR		0x00c8
++#define  WDT_WCR_CLEAR			BIT(0)
++#define WDT_WVR		0x00cc
++#define WDT_WFAR	0x00b0
++#define  WDT_WFAR_KEY			0xbaba
++#define WDT_WSAR	0x00b4
++#define  WDT_WSAR_KEY			0xeb10
++
++#define WDT_TICKS_PER_SECOND	256
++#define WDT_MAX_TIMEOUT		(0xffff / WDT_TICKS_PER_SECOND)
++#define WDT_DEFAULT_TIMEOUT	60
++
++struct k1_wdt {
++	void __iomem *base;
++	struct regmap *mpmu;
++	struct clk *clk;
++	struct reset_control *reset;
++	struct watchdog_device wdd;
++};
++
++static inline struct k1_wdt *to_k1_wdt(struct watchdog_device *wdd)
++{
++	return watchdog_get_drvdata(wdd);
++}
++
++static void k1_wdt_write(struct k1_wdt *wdt, unsigned int reg, u32 value)
++{
++	writel(WDT_WFAR_KEY, wdt->base + WDT_WFAR);
++	writel(WDT_WSAR_KEY, wdt->base + WDT_WSAR);
++	writel(value, wdt->base + reg);
++}
++
++static void k1_wdt_clear_counter(struct k1_wdt *wdt)
++{
++	k1_wdt_write(wdt, WDT_WCR, WDT_WCR_CLEAR);
++}
++
++static bool k1_wdt_hw_running(struct k1_wdt *wdt)
++{
++	return readl(wdt->base + WDT_WMER) & WDT_WMER_EN;
++}
++
++static void k1_reset_assert(void *data)
++{
++	reset_control_assert(data);
++}
++
++static int k1_wdt_start(struct watchdog_device *wdd)
++{
++	struct k1_wdt *wdt = to_k1_wdt(wdd);
++
++	k1_wdt_write(wdt, WDT_WSR, 0);
++	k1_wdt_write(wdt, WDT_WMR, wdd->timeout * WDT_TICKS_PER_SECOND);
++	k1_wdt_write(wdt, WDT_WMER, WDT_WMER_EN | WDT_WMER_RESET_EN);
++	k1_wdt_clear_counter(wdt);
++
++	/*
++	 * The reset output is held until the power management unit is asked to
++	 * release it, so without this a timeout raises an event that resets
++	 * nothing.
++	 */
++	regmap_set_bits(wdt->mpmu, MPMU_APRR, MPMU_APRR_WDT_RESET);
++
++	return 0;
++}
++
++static int k1_wdt_stop(struct watchdog_device *wdd)
++{
++	struct k1_wdt *wdt = to_k1_wdt(wdd);
++
++	k1_wdt_clear_counter(wdt);
++	k1_wdt_write(wdt, WDT_WMER, 0);
++
++	return 0;
++}
++
++static int k1_wdt_ping(struct watchdog_device *wdd)
++{
++	k1_wdt_clear_counter(to_k1_wdt(wdd));
++
++	return 0;
++}
++
++static int k1_wdt_set_timeout(struct watchdog_device *wdd, unsigned int timeout)
++{
++	struct k1_wdt *wdt = to_k1_wdt(wdd);
++
++	wdd->timeout = timeout;
++
++	if (watchdog_active(wdd)) {
++		k1_wdt_write(wdt, WDT_WMR, timeout * WDT_TICKS_PER_SECOND);
++		k1_wdt_clear_counter(wdt);
++	}
++
++	return 0;
++}
++
++static const struct watchdog_info k1_wdt_info = {
++	.options = WDIOF_KEEPALIVEPING | WDIOF_SETTIMEOUT | WDIOF_MAGICCLOSE,
++	.identity = "SpacemiT K1 Watchdog",
++};
++
++static const struct watchdog_ops k1_wdt_ops = {
++	.owner = THIS_MODULE,
++	.start = k1_wdt_start,
++	.stop = k1_wdt_stop,
++	.ping = k1_wdt_ping,
++	.set_timeout = k1_wdt_set_timeout,
++};
++
++static int k1_wdt_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct k1_wdt *wdt;
++	int ret;
++
++	wdt = devm_kzalloc(dev, sizeof(*wdt), GFP_KERNEL);
++	if (!wdt)
++		return -ENOMEM;
++
++	wdt->base = devm_platform_ioremap_resource_byname(pdev, "wdt");
++	if (IS_ERR(wdt->base))
++		return PTR_ERR(wdt->base);
++
++	wdt->mpmu = syscon_regmap_lookup_by_phandle(dev->of_node, "spacemit,mpmu");
++	if (IS_ERR(wdt->mpmu))
++		return dev_err_probe(dev, PTR_ERR(wdt->mpmu),
++				     "failed to get the MPMU regmap\n");
++
++	wdt->clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(wdt->clk))
++		return dev_err_probe(dev, PTR_ERR(wdt->clk), "failed to enable the clock\n");
++
++	wdt->reset = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(wdt->reset))
++		return dev_err_probe(dev, PTR_ERR(wdt->reset), "failed to get reset\n");
++
++	ret = reset_control_deassert(wdt->reset);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to deassert reset\n");
++
++	ret = devm_add_action_or_reset(dev, k1_reset_assert, wdt->reset);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to add reset cleanup\n");
++
++	wdt->wdd.info = &k1_wdt_info;
++	wdt->wdd.ops = &k1_wdt_ops;
++	wdt->wdd.timeout = WDT_DEFAULT_TIMEOUT;
++	wdt->wdd.max_timeout = WDT_MAX_TIMEOUT;
++	wdt->wdd.min_timeout = 1;
++	watchdog_set_drvdata(&wdt->wdd, wdt);
++
++	watchdog_init_timeout(&wdt->wdd, 0, dev);
++
++	/*
++	 * A bootloader may have started the watchdog before the kernel took the
++	 * block over. Keep it running with the counter reset rather than letting
++	 * it bite while userspace comes up.
++	 */
++	if (k1_wdt_hw_running(wdt)) {
++		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
++		k1_wdt_ping(&wdt->wdd);
++	}
++
++	return devm_watchdog_register_device(dev, &wdt->wdd);
++}
++
++static const struct of_device_id k1_wdt_of_match[] = {
++	{ .compatible = "spacemit,k1-wdt" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, k1_wdt_of_match);
++
++static struct platform_driver k1_wdt_driver = {
++	.driver = {
++		.name = "spacemit-k1-wdt",
++		.of_match_table = k1_wdt_of_match,
++	},
++	.probe = k1_wdt_probe,
++};
++module_platform_driver(k1_wdt_driver);
++
++MODULE_DESCRIPTION("SpacemiT K1 SoC watchdog driver");
++MODULE_LICENSE("GPL");
+diff --git a/include/soc/spacemit/k1-syscon.h b/include/soc/spacemit/k1-syscon.h
+index 0be7a2e8d..99a4d50fa 100644
+--- a/include/soc/spacemit/k1-syscon.h
++++ b/include/soc/spacemit/k1-syscon.h
+@@ -28,6 +28,8 @@
+ #define MPMU_ISCCR			0x0044
+ #define MPMU_WDTPCR			0x0200
+ #define MPMU_RIPCCR			0x0210
++#define MPMU_APRR			0x1020
++#define  MPMU_APRR_WDT_RESET		BIT(4)
+ #define MPMU_ACGR			0x1024
+ #define MPMU_APBCSCR			0x1050
+ #define MPMU_SUCCR_1			0x10b0
+-- 
+2.47.3
+

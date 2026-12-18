@@ -1,8 +1,8 @@
 From d9b2eae582b21de1f16af56b8221292b5a385aa1 Mon Sep 17 00:00:00 2001
 From: UFlinux <build@uflinux>
 Date: Fri, 18 Dec 2026 17:53:27 +0000
-Subject: [RV2 patchset 3/4] RISC-V: dts: spacemit: enable the rest of the
- Orange Pi RV2
+Subject: [PATCH 03/26] RISC-V: dts: spacemit: enable the rest of the Orange Pi
+ RV2
 
 The upstream board description stops at the storage, network, PCIe and USB blocks.
 Everything the vendor kernel drove on this board through its own ky/x1 drivers is

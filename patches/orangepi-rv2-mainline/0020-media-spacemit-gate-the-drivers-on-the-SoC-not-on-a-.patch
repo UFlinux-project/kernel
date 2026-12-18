@@ -1,0 +1,149 @@
+From 5e6776e412d6f96d3d9613bfa77b330c2e715c75 Mon Sep 17 00:00:00 2001
+From: RV2 port <build@uflinux>
+Date: Fri, 18 Dec 2026 18:57:09 +0000
+Subject: [PATCH 20/26] media: spacemit: gate the drivers on the SoC, not on a
+ wrapper symbol
+
+The codec and the camera port each added a parent gate, and the two
+versions did not survive the merge into one set of files. The shape that
+matters is the dependency, so drop the wrapper symbol and follow what the
+other vendor directories under drivers/media/platform do: the directory is
+always visited and every driver depends on its SoC.
+
+The wrapper was not cosmetic, it was wrong. Its bool parent depended on
+MEDIA_SUPPORT, and this SoC's defconfig builds the media stack as modules,
+so a bool could never be set and every driver beneath it disappeared from
+the configuration without a word. A gate on the SoC name is both the
+correct dependency and visible in any configuration.
+
+Two more changes the same trap forced. The camera menu becomes tristate for
+the same reason a bool cannot sit under a modular MEDIA_SUPPORT. And the
+video input's IOMMU option follows its block's own state rather than being
+a separate bool: as a bool under a modular block it could never be set, so
+a modular build would have silently taken the vendor physical-address DMA
+path even with an IOMMU described, which is a change of behaviour rather
+than a build preference.
+
+rv2_defconfig gains the stack as modules, with every device tree node still
+disabled, so this costs a handful of kilobytes on the module partition and
+nothing at boot.
+
+Upstream status: part of the codec and camera ports.
+---
+ arch/riscv/configs/rv2_defconfig                | 13 +++++++++----
+ drivers/media/platform/spacemit/Kconfig         |  8 +-------
+ drivers/media/platform/spacemit/Makefile        |  4 ++--
+ drivers/media/platform/spacemit/camera/Kconfig  |  7 +++----
+ drivers/media/platform/spacemit/k1-jpeg/Kconfig |  2 +-
+ 5 files changed, 16 insertions(+), 18 deletions(-)
+
+diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
+index 4059b5565..e6c071a8a 100644
+--- a/arch/riscv/configs/rv2_defconfig
++++ b/arch/riscv/configs/rv2_defconfig
+@@ -182,10 +182,7 @@ CONFIG_GPIO_SIFIVE=y
+ CONFIG_GPIO_SPACEMIT_K1=y
+ CONFIG_GPIO_PCA953X=m
+ CONFIG_GPIO_PCA953X_IRQ=y
+-CONFIG_POWER_RESET=y
+ CONFIG_POWER_RESET_GPIO_RESTART=y
+-CONFIG_SPACEMIT_K1_REBOOT_MODE=y
+-CONFIG_SPACEMIT_K1_SOCINFO=m
+ CONFIG_SENSORS_SFCTEMP=m
+ CONFIG_CPU_THERMAL=y
+ CONFIG_DEVFREQ_THERMAL=y
+@@ -201,8 +198,14 @@ CONFIG_REGULATOR_GPIO=y
+ CONFIG_MEDIA_SUPPORT=m
+ CONFIG_MEDIA_PLATFORM_SUPPORT=y
+ CONFIG_VIDEO_CADENCE_CSI2RX=m
+-CONFIG_V4L2_SPACEMIT_PLATFORM=y
+ CONFIG_VIDEO_SPACEMIT_K1_JPEG=m
++CONFIG_VIDEO_SPACEMIT_CAMERA=m
++CONFIG_VIDEO_SPACEMIT_CAM_PLAT=m
++CONFIG_VIDEO_SPACEMIT_CCIC=m
++CONFIG_VIDEO_SPACEMIT_VI=m
++CONFIG_VIDEO_SPACEMIT_ISP=m
++CONFIG_VIDEO_SPACEMIT_CPP=m
++CONFIG_VIDEO_SPACEMIT_SENSOR=m
+ CONFIG_DRM=m
+ CONFIG_DRM_POWERVR=m
+ CONFIG_DRM_NOUVEAU=m
+@@ -288,6 +291,8 @@ CONFIG_SUN50I_IOMMU=y
+ CONFIG_RPMSG_CHAR=y
+ CONFIG_RPMSG_CTRL=y
+ CONFIG_RPMSG_VIRTIO=y
++CONFIG_SPACEMIT_K1_REBOOT_MODE=y
++CONFIG_SPACEMIT_K1_SOCINFO=m
+ CONFIG_PM_DEVFREQ=y
+ CONFIG_IIO=y
+ CONFIG_PWM=y
+diff --git a/drivers/media/platform/spacemit/Kconfig b/drivers/media/platform/spacemit/Kconfig
+index daa73ace8..20ec62430 100644
+--- a/drivers/media/platform/spacemit/Kconfig
++++ b/drivers/media/platform/spacemit/Kconfig
+@@ -1,12 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
+-menuconfig V4L2_SPACEMIT_PLATFORM
+-	bool "SpacemiT media platform drivers"
+-	depends on MEDIA_SUPPORT && MEDIA_PLATFORM_SUPPORT
+-	help
+-	  Media platform drivers for SpacemiT SoCs.
++comment "SpacemiT media platform devices"
+ 
+-if V4L2_SPACEMIT_PLATFORM
+ source "drivers/media/platform/spacemit/k1-jpeg/Kconfig"
+ source "drivers/media/platform/spacemit/camera/Kconfig"
+-endif
+diff --git a/drivers/media/platform/spacemit/Makefile b/drivers/media/platform/spacemit/Makefile
+index eef3f5955..450b3d630 100644
+--- a/drivers/media/platform/spacemit/Makefile
++++ b/drivers/media/platform/spacemit/Makefile
+@@ -1,4 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
+-obj-$(CONFIG_V4L2_SPACEMIT_PLATFORM) += k1-jpeg/
+-obj-$(CONFIG_V4L2_SPACEMIT_PLATFORM) += camera/
++obj-y += k1-jpeg/
++obj-y += camera/
+diff --git a/drivers/media/platform/spacemit/camera/Kconfig b/drivers/media/platform/spacemit/camera/Kconfig
+index 4de4be034..98679f8cf 100644
+--- a/drivers/media/platform/spacemit/camera/Kconfig
++++ b/drivers/media/platform/spacemit/camera/Kconfig
+@@ -7,8 +7,8 @@
+ # visibly optional rather than blocking the rest of the tree.
+ 
+ menuconfig VIDEO_SPACEMIT_CAMERA
+-	bool "SpacemiT K1 camera capture support"
+-	depends on MEDIA_SUPPORT && OF
++	tristate "SpacemiT K1 camera capture support"
++	depends on MEDIA_SUPPORT && OF && (ARCH_SPACEMIT || COMPILE_TEST)
+ 	help
+ 	  Say Y here to enable support for the camera capture pipeline of the
+ 	  SpacemiT K1 SoC (marketed by the vendor as "Kylin X1"): the MIPI
+@@ -61,8 +61,7 @@ config VIDEO_SPACEMIT_VI
+ 	  code is linked into this module and cannot be disabled separately.
+ 
+ config VIDEO_SPACEMIT_VI_IOMMU
+-	bool "Video input DMA through the IOMMU"
+-	depends on VIDEO_SPACEMIT_VI
++	def_bool VIDEO_SPACEMIT_VI
+ 	help
+ 	  Route the VI block's DMA through the platform IOMMU and use
+ 	  scatter/gather vb2 buffers.  With N, contiguous buffers are used and
+diff --git a/drivers/media/platform/spacemit/k1-jpeg/Kconfig b/drivers/media/platform/spacemit/k1-jpeg/Kconfig
+index 7ec005fcf..9c7c1a46b 100644
+--- a/drivers/media/platform/spacemit/k1-jpeg/Kconfig
++++ b/drivers/media/platform/spacemit/k1-jpeg/Kconfig
+@@ -2,7 +2,7 @@
+ 
+ config VIDEO_SPACEMIT_K1_JPEG
+ 	tristate "SpacemiT K1 JPEG encoder (JPU)"
+-	depends on V4L2_SPACEMIT_PLATFORM
++	depends on ARCH_SPACEMIT || COMPILE_TEST
+ 	select V4L2_MEM2MEM_DEV
+ 	select VIDEOBUF2_DMA_SG
+ 	help
+-- 
+2.47.3
+

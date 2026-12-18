@@ -1,0 +1,734 @@
+From 7d90c9d3adc7d3e75bbc3013d0d293914ce332c6 Mon Sep 17 00:00:00 2001
+From: RV2 port <port@uflinux>
+Date: Fri, 18 Dec 2026 18:37:50 +0000
+Subject: [PATCH 18/26] Documentation: devicetree: add the SpacemiT K1 camera
+ bindings
+
+Add the seven bindings the K1 camera driver directory binds against.  All
+of them describe blocks that are present but disabled in k1.dtsi, so this
+is documentation only until a board enables them.
+
+  spacemit,k1-camera-plat	the shared v4l2_device and media_device
+  spacemit,k1-csiphy		the MIPI D-PHY of a CCIC instance
+  spacemit,k1-ccic		the CSI-2 receiver and receiver combiner
+  spacemit,k1-vi		video input plus ISP front end
+  spacemit,k1-isp		the ISP back end
+  spacemit,k1-cpp		the camera post processor
+  spacemit,k1-cam-sensor	the sensor socket stopgap
+
+Two things the schemas spell out rather than leave to the driver.  The
+csiphy and ccic nodes of one instance deliberately overlap, because the
+CCIC owns the first 0x140 bytes of its own register block as its D-PHY, and
+the vi and isp nodes deliberately overlap, because the front end and the
+back end are two drivers on one MMIO block.  A reader comparing the two
+pairs of ranges would otherwise assume a mistake.
+
+The clock, register and interrupt names the schemas require are the ones
+the ported drivers ask for by name, which are the vendor's.  They are not
+the names this port would have chosen ("isp_ahb_reset" for what upstream
+calls RESET_ISP_BUS), but renaming them means touching driver and binding
+at once, so they are documented as they are and the mismatch is called out
+in the driver directory and in the porting report.
+
+spacemit,k1-cam-sensor is documented as what it is: a stopgap that
+describes a socket for a helper driver, for boards whose module has no I2C
+driver.  A board that uses a real sensor driver describes the module on its
+I2C bus and does not need the node.
+
+dt_binding_check could not be run here: the build host has no dtschema,
+jsonschema or yamllint, so these files were only checked to parse as YAML
+and to match what k1.dtsi actually contains.
+
+Upstream status: new, to be submitted with the driver directory.
+
+(cherry picked from commit 882b3fa8fd380464ac152da36c4e76d5965e4847)
+---
+ .../media/spacemit,k1-cam-sensor.yaml         |  74 +++++++++++
+ .../media/spacemit,k1-camera-plat.yaml        |  35 +++++
+ .../bindings/media/spacemit,k1-ccic.yaml      | 121 ++++++++++++++++++
+ .../bindings/media/spacemit,k1-cpp.yaml       | 100 +++++++++++++++
+ .../bindings/media/spacemit,k1-csiphy.yaml    |  81 ++++++++++++
+ .../bindings/media/spacemit,k1-isp.yaml       | 107 ++++++++++++++++
+ .../bindings/media/spacemit,k1-vi.yaml        | 110 ++++++++++++++++
+ 7 files changed, 628 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/media/spacemit,k1-cam-sensor.yaml
+ create mode 100644 Documentation/devicetree/bindings/media/spacemit,k1-camera-plat.yaml
+ create mode 100644 Documentation/devicetree/bindings/media/spacemit,k1-ccic.yaml
+ create mode 100644 Documentation/devicetree/bindings/media/spacemit,k1-cpp.yaml
+ create mode 100644 Documentation/devicetree/bindings/media/spacemit,k1-csiphy.yaml
+ create mode 100644 Documentation/devicetree/bindings/media/spacemit,k1-isp.yaml
+ create mode 100644 Documentation/devicetree/bindings/media/spacemit,k1-vi.yaml
+
+diff --git a/Documentation/devicetree/bindings/media/spacemit,k1-cam-sensor.yaml b/Documentation/devicetree/bindings/media/spacemit,k1-cam-sensor.yaml
+new file mode 100644
+index 000000000..02b6b9527
+--- /dev/null
++++ b/Documentation/devicetree/bindings/media/spacemit,k1-cam-sensor.yaml
+@@ -0,0 +1,74 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/media/spacemit,k1-cam-sensor.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: SpacemiT K1 Camera Sensor Helper
++
++description:
++  Stopgap binding for the K1 camera sockets.  K1 has no sensor driver of its
++  own, so the vendor stack pokes the module from a closed provider library
++  through /dev/cam_sensor.  This node describes the socket that helper drives,
++  namely which I2C host the module sits on, which CSI-2 D-PHY it feeds, and
++  which MCLK it needs.
++
++  A board that uses a real I2C sensor driver describes the module as a child of
++  its I2C bus instead and does not need this node.
++
++maintainers:
++  - Shuwei Wu <shuwei.wu@mailbox.org>
++
++properties:
++  compatible:
++    const: spacemit,k1-cam-sensor
++
++  cell-index:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    enum: [0, 1, 2]
++    description:
++      Socket number.  The driver uses it as the instance id and as the index
++      into /dev/cam_sensor, so each socket needs a distinct value.
++
++  twsi-index:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Number of the I2C host the module is wired to.  The helper driver opens
++      that bus itself, so this is a bus number and not a phandle.
++
++  dphy-index:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Number of the CSI-2 D-PHY (spacemit,k1-csiphy) the module's lanes are
++      wired to.  Also a plain number rather than a phandle, for the same reason
++      as twsi-index.
++
++  clocks:
++    maxItems: 1
++    description: Camera master clock (MCLK) feeding the module.
++
++  clock-names:
++    const: cam_mclk0
++
++required:
++  - compatible
++  - cell-index
++  - twsi-index
++  - dphy-index
++  - clocks
++
++additionalProperties: true
++
++examples:
++  - |
++    #include <dt-bindings/clock/spacemit,k1-syscon.h>
++
++    cam-sensor {
++        compatible = "spacemit,k1-cam-sensor";
++        cell-index = <0>;
++        twsi-index = <0>;
++        dphy-index = <0>;
++        clocks = <&syscon_apmu CLK_CAMM0>;
++        clock-names = "cam_mclk0";
++        status = "disabled";
++    };
+diff --git a/Documentation/devicetree/bindings/media/spacemit,k1-camera-plat.yaml b/Documentation/devicetree/bindings/media/spacemit,k1-camera-plat.yaml
+new file mode 100644
+index 000000000..8d72ab20b
+--- /dev/null
++++ b/Documentation/devicetree/bindings/media/spacemit,k1-camera-plat.yaml
+@@ -0,0 +1,35 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/media/spacemit,k1-camera-plat.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: SpacemiT K1 Camera Platform Manager
++
++description:
++  The K1 camera stack registers one V4L2 device and one media device for the
++  whole SoC.  This node owns them; every other camera block (CSI-2 receiver,
++  video input, ISP, CPP, sensor helper) registers its subdev into it instead of
++  creating a media device of its own.
++
++  The node has no registers.  It must probe before any camera block that is
++  enabled, so a board enabling one of those has to enable this node too.
++
++maintainers:
++  - Shuwei Wu <shuwei.wu@mailbox.org>
++
++properties:
++  compatible:
++    const: spacemit,k1-camera-plat
++
++required:
++  - compatible
++
++additionalProperties: true
++
++examples:
++  - |
++    camera {
++        compatible = "spacemit,k1-camera-plat";
++        status = "disabled";
++    };
+diff --git a/Documentation/devicetree/bindings/media/spacemit,k1-ccic.yaml b/Documentation/devicetree/bindings/media/spacemit,k1-ccic.yaml
+new file mode 100644
+index 000000000..3febe98e8
+--- /dev/null
++++ b/Documentation/devicetree/bindings/media/spacemit,k1-ccic.yaml
+@@ -0,0 +1,121 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/media/spacemit,k1-ccic.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: SpacemiT K1 CSI-2 Receiver and Receiver Combiner (CCIC)
++
++description:
++  The K1 CSI-2 front end.  CCIC decodes the virtual channels and data types of
++  the streams arriving from one D-PHY and combines up to two of them into a
++  single video stream for the video input block (spacemit,k1-vi).
++
++  K1 has three instances.  Each one owns its D-PHY in the first 0x140 bytes of
++  its register block, so the spacemit,k1-csiphy node overlaps this one.
++
++maintainers:
++  - Shuwei Wu <shuwei.wu@mailbox.org>
++
++properties:
++  compatible:
++    const: spacemit,k1-ccic
++
++  reg:
++    maxItems: 1
++
++  reg-names:
++    items:
++      - const: ccic-regs
++
++  cell-index:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    enum: [0, 1, 2]
++    description:
++      Instance number.  The driver uses it as the platform device id and to
++      match the instance against the virtual-channel routing it is configured
++      for.
++
++  interrupts:
++    maxItems: 1
++
++  interrupt-names:
++    items:
++      - const: ipe-irq
++
++  clocks:
++    items:
++      - description: CSI-2 functional clock
++      - description: CCIC 4x clock
++      - description: AXI bus clock toward the ISP memory path
++      - description: Master clock output clock (MCLK) driven to the module
++
++  clock-names:
++    items:
++      - const: csi_func
++      - const: ccic_func
++      - const: isp_axi
++      - const: dpu_mclk
++
++  resets:
++    items:
++      - description: ISP register-bus reset
++      - description: CSI-2 reset
++      - description: CCIC 4x reset
++      - description: Camera-interface reset
++      - description: MCLK reset
++
++  reset-names:
++    items:
++      - const: isp_ahb_reset
++      - const: csi_reset
++      - const: ccic_4x_reset
++      - const: isp_ci_reset
++      - const: mclk_reset
++
++  spacemit,csiphy:
++    $ref: /schemas/phandle.yaml#
++    description:
++      The D-PHY (spacemit,k1-csiphy) whose lanes feed this instance.
++
++required:
++  - compatible
++  - reg
++  - reg-names
++  - cell-index
++  - interrupts
++  - interrupt-names
++  - clocks
++  - clock-names
++  - resets
++  - reset-names
++  - spacemit,csiphy
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/clock/spacemit,k1-syscon.h>
++
++    csi-receiver@d420a000 {
++        compatible = "spacemit,k1-ccic";
++        reg = <0xd420a000 0x400>;
++        reg-names = "ccic-regs";
++        cell-index = <0>;
++        interrupts = <81>;
++        interrupt-names = "ipe-irq";
++        clocks = <&syscon_apmu CLK_CSI>,
++                 <&syscon_apmu CLK_CCIC_4X>,
++                 <&syscon_apmu CLK_ISP_BUS>,
++                 <&syscon_apmu CLK_DPU_MCLK>;
++        clock-names = "csi_func", "ccic_func", "isp_axi", "dpu_mclk";
++        resets = <&syscon_apmu RESET_ISP_BUS>,
++                 <&syscon_apmu RESET_CSI>,
++                 <&syscon_apmu RESET_CCIC_4X>,
++                 <&syscon_apmu RESET_ISP_CI>,
++                 <&syscon_apmu RESET_DPU_MCLK>;
++        reset-names = "isp_ahb_reset", "csi_reset", "ccic_4x_reset",
++                      "isp_ci_reset", "mclk_reset";
++        spacemit,csiphy = <&csiphy0>;
++        status = "disabled";
++    };
+diff --git a/Documentation/devicetree/bindings/media/spacemit,k1-cpp.yaml b/Documentation/devicetree/bindings/media/spacemit,k1-cpp.yaml
+new file mode 100644
+index 000000000..7cfd3f2e1
+--- /dev/null
++++ b/Documentation/devicetree/bindings/media/spacemit,k1-cpp.yaml
+@@ -0,0 +1,100 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/media/spacemit,k1-cpp.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: SpacemiT K1 Camera Post Processor (CPP)
++
++description:
++  The K1 camera post processor, a DMA engine that reads a captured frame,
++  applies Arm frame-buffer-compression and downscaling, and writes the result
++  back.  It has no notion of a format of its own; user space submits the whole
++  register setup as a blob with each frame, so the block is only usable through
++  the vendor provider library.
++
++  The register blob and the frame description are a vendor-private ABI, not a
++  kernel one.  See
++  drivers/media/platform/spacemit/camera/spacemit-camera-vendor-abi.h.
++
++maintainers:
++  - Shuwei Wu <shuwei.wu@mailbox.org>
++
++properties:
++  compatible:
++    const: spacemit,k1-cpp
++
++  reg:
++    maxItems: 1
++
++  reg-names:
++    items:
++      - const: cpp
++
++  interrupts:
++    maxItems: 1
++
++  interrupt-names:
++    items:
++      - const: cpp
++
++  clocks:
++    items:
++      - description: CPP functional clock
++      - description: AXI bus clock toward memory
++      - description: Master clock output clock (MCLK)
++
++  clock-names:
++    items:
++      - const: cpp_func
++      - const: isp_axi
++      - const: dpu_mclk
++
++  resets:
++    items:
++      - description: ISP register-bus reset
++      - description: CPP reset
++      - description: Camera-interface reset
++      - description: MCLK reset
++
++  reset-names:
++    items:
++      - const: isp_ahb_reset
++      - const: isp_cpp_reset
++      - const: isp_ci_reset
++      - const: lcd_mclk_reset
++
++required:
++  - compatible
++  - reg
++  - reg-names
++  - interrupts
++  - interrupt-names
++  - clocks
++  - clock-names
++  - resets
++  - reset-names
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/clock/spacemit,k1-syscon.h>
++
++    video-post-processor@c02f0000 {
++        compatible = "spacemit,k1-cpp";
++        reg = <0xc02f0000 0x8000>;
++        reg-names = "cpp";
++        interrupts = <84>;
++        clocks = <&syscon_apmu CLK_ISP_CPP>,
++                 <&syscon_apmu CLK_ISP_BUS>,
++                 <&syscon_apmu CLK_DPU_MCLK>;
++        clock-names = "cpp_func", "isp_axi", "dpu_mclk";
++        resets = <&syscon_apmu RESET_ISP_BUS>,
++                 <&syscon_apmu RESET_ISP_CPP>,
++                 <&syscon_apmu RESET_ISP_CI>,
++                 <&syscon_apmu RESET_DPU_MCLK>;
++        reset-names = "isp_ahb_reset", "isp_cpp_reset", "isp_ci_reset",
++                      "lcd_mclk_reset";
++        status = "disabled";
++    };
+diff --git a/Documentation/devicetree/bindings/media/spacemit,k1-csiphy.yaml b/Documentation/devicetree/bindings/media/spacemit,k1-csiphy.yaml
+new file mode 100644
+index 000000000..49efe677c
+--- /dev/null
++++ b/Documentation/devicetree/bindings/media/spacemit,k1-csiphy.yaml
+@@ -0,0 +1,81 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/media/spacemit,k1-csiphy.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: SpacemiT K1 MIPI CSI-2 D-PHY
++
++description:
++  The MIPI D-PHY of the K1 camera CSI-2 receiver/combiner (CCIC).  Each of the
++  three CCIC instances owns one D-PHY in the first 0x140 bytes of its own
++  register block, so this node and the matching spacemit,k1-ccic node describe
++  overlapping address ranges on purpose.
++
++  The D-PHY is not a phy provider.  The CCIC driver binds it through the
++  spacemit,csiphy phandle on the CCIC node.
++
++maintainers:
++  - Shuwei Wu <shuwei.wu@mailbox.org>
++
++properties:
++  compatible:
++    const: spacemit,k1-csiphy
++
++  reg:
++    maxItems: 1
++
++  reg-names:
++    items:
++      - const: csiphy-regs
++
++  cell-index:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    enum: [0, 1, 2]
++    description:
++      Instance number, matching the CCIC instance it belongs to.  The driver
++      uses it as the platform device id.
++
++  clocks:
++    maxItems: 1
++    description: Analog front-end clock of this D-PHY.
++
++  clock-names:
++    items:
++      - const: csi_dphy
++
++  resets:
++    maxItems: 1
++    description: Reset line of this D-PHY.
++
++  reset-names:
++    items:
++      - const: cphy_reset
++
++required:
++  - compatible
++  - reg
++  - reg-names
++  - cell-index
++  - clocks
++  - clock-names
++  - resets
++  - reset-names
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/clock/spacemit,k1-syscon.h>
++
++    csi2-phy@d420a000 {
++        compatible = "spacemit,k1-csiphy";
++        reg = <0xd420a000 0x140>;
++        reg-names = "csiphy-regs";
++        cell-index = <0>;
++        clocks = <&syscon_apmu CLK_CCIC1PHY>;
++        clock-names = "csi_dphy";
++        resets = <&syscon_apmu RESET_CCIC1_PHY>;
++        reset-names = "cphy_reset";
++        status = "disabled";
++    };
+diff --git a/Documentation/devicetree/bindings/media/spacemit,k1-isp.yaml b/Documentation/devicetree/bindings/media/spacemit,k1-isp.yaml
+new file mode 100644
+index 000000000..88a006728
+--- /dev/null
++++ b/Documentation/devicetree/bindings/media/spacemit,k1-isp.yaml
+@@ -0,0 +1,107 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/media/spacemit,k1-isp.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: SpacemiT K1 ISP Back End
++
++description:
++  The firmware-driven back end of the K1 ISP.  It exposes the statistics
++  streams (AE, AWB, LTM, AF, PDC, EIS) and a deferred-task character device to
++  a closed provider library in user space, which computes the 3A results and
++  writes register blobs back.
++
++  The back end and the ISP front end (spacemit,k1-vi) are two drivers on one
++  MMIO block, so this node and that one overlap on purpose.
++
++  Note that this block is only useful together with the vendor provider
++  library, since the register blobs and the statistics layout are a
++  vendor-private ABI rather than a kernel one.  See
++  drivers/media/platform/spacemit/camera/spacemit-camera-vendor-abi.h.
++
++maintainers:
++  - Shuwei Wu <shuwei.wu@mailbox.org>
++
++properties:
++  compatible:
++    const: spacemit,k1-isp
++
++  reg:
++    maxItems: 1
++
++  reg-names:
++    items:
++      - const: isp
++
++  interrupts:
++    items:
++      - description: Frame end / error interrupt of the ISP front end
++      - description: Interrupt of the statistics DMA engine
++
++  interrupt-names:
++    items:
++      - const: feisp-irq
++      - const: feisp-dma-irq
++
++  clocks:
++    items:
++      - description: ISP functional clock
++      - description: AXI bus clock toward memory
++      - description: Master clock output clock (MCLK)
++
++  clock-names:
++    items:
++      - const: isp_func
++      - const: isp_axi
++      - const: dpu_mclk
++
++  resets:
++    items:
++      - description: ISP register-bus reset
++      - description: ISP reset
++      - description: Camera-interface reset
++      - description: MCLK reset
++
++  reset-names:
++    items:
++      - const: isp_ahb_reset
++      - const: isp_reset
++      - const: isp_ci_reset
++      - const: lcd_mclk_reset
++
++required:
++  - compatible
++  - reg
++  - reg-names
++  - interrupts
++  - interrupt-names
++  - clocks
++  - clock-names
++  - resets
++  - reset-names
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/clock/spacemit,k1-syscon.h>
++
++    isp@c0230000 {
++        compatible = "spacemit,k1-isp";
++        reg = <0xc0230000 0x12700>;
++        reg-names = "isp";
++        interrupts = <79>, <85>;
++        interrupt-names = "feisp-irq", "feisp-dma-irq";
++        clocks = <&syscon_apmu CLK_ISP>,
++                 <&syscon_apmu CLK_ISP_BUS>,
++                 <&syscon_apmu CLK_DPU_MCLK>;
++        clock-names = "isp_func", "isp_axi", "dpu_mclk";
++        resets = <&syscon_apmu RESET_ISP_BUS>,
++                 <&syscon_apmu RESET_ISP>,
++                 <&syscon_apmu RESET_ISP_CI>,
++                 <&syscon_apmu RESET_DPU_MCLK>;
++        reset-names = "isp_ahb_reset", "isp_reset", "isp_ci_reset",
++                      "lcd_mclk_reset";
++        status = "disabled";
++    };
+diff --git a/Documentation/devicetree/bindings/media/spacemit,k1-vi.yaml b/Documentation/devicetree/bindings/media/spacemit,k1-vi.yaml
+new file mode 100644
+index 000000000..5f0cbd5d3
+--- /dev/null
++++ b/Documentation/devicetree/bindings/media/spacemit,k1-vi.yaml
+@@ -0,0 +1,110 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/media/spacemit,k1-vi.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: SpacemiT K1 Video Input and ISP Front End
++
++description:
++  The K1 capture pipeline between the CSI-2 receiver (spacemit,k1-ccic) and
++  memory.  It downscales, formats and writes the frames into the capture video
++  nodes, and it runs the ISP front end that produces the statistics the ISP
++  back end (spacemit,k1-isp) consumes.
++
++  The front end and the back end are two drivers on one MMIO block, so this
++  node and the spacemit,k1-isp node overlap on purpose.  Which driver owns
++  which part of the block is fixed in the drivers, not in the Devicetree.
++
++maintainers:
++  - Shuwei Wu <shuwei.wu@mailbox.org>
++
++properties:
++  compatible:
++    const: spacemit,k1-vi
++
++  reg:
++    maxItems: 1
++
++  reg-names:
++    items:
++      - const: vi
++
++  interrupts:
++    items:
++      - description: Frame end / error interrupt of the ISP front end
++      - description: Interrupt of the statistics DMA engine
++
++  interrupt-names:
++    items:
++      - const: feisp-irq
++      - const: feisp-dma-irq
++
++  clocks:
++    items:
++      - description: ISP functional clock
++      - description: AXI bus clock toward memory
++      - description: Master clock output clock (MCLK)
++
++  clock-names:
++    items:
++      - const: isp_func
++      - const: isp_axi
++      - const: dpu_mclk
++
++  resets:
++    items:
++      - description: ISP register-bus reset
++      - description: ISP reset
++      - description: Camera-interface reset
++      - description: MCLK reset
++
++  reset-names:
++    items:
++      - const: isp_ahb_reset
++      - const: isp_reset
++      - const: isp_ci_reset
++      - const: lcd_mclk_reset
++
++  ports:
++    type: object
++    description:
++      Input ports, one per CSI-2 receiver input the board wires up.  The driver
++      currently builds its media links from the CCIC instances it finds rather
++      than from these ports, so the property is optional for now.
++
++required:
++  - compatible
++  - reg
++  - reg-names
++  - interrupts
++  - interrupt-names
++  - clocks
++  - clock-names
++  - resets
++  - reset-names
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/clock/spacemit,k1-syscon.h>
++
++    video-input@c0230000 {
++        compatible = "spacemit,k1-vi";
++        reg = <0xc0230000 0x14000>;
++        reg-names = "vi";
++        interrupts = <79>, <85>;
++        interrupt-names = "feisp-irq", "feisp-dma-irq";
++        clocks = <&syscon_apmu CLK_ISP>,
++                 <&syscon_apmu CLK_ISP_BUS>,
++                 <&syscon_apmu CLK_DPU_MCLK>;
++        clock-names = "isp_func", "isp_axi", "dpu_mclk";
++        resets = <&syscon_apmu RESET_ISP_BUS>,
++                 <&syscon_apmu RESET_ISP>,
++                 <&syscon_apmu RESET_ISP_CI>,
++                 <&syscon_apmu RESET_DPU_MCLK>;
++        reset-names = "isp_ahb_reset", "isp_reset", "isp_ci_reset",
++                      "lcd_mclk_reset";
++        status = "disabled";
++    };
+-- 
+2.47.3
+

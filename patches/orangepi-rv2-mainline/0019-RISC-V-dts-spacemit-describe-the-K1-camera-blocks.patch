@@ -1,0 +1,359 @@
+From 65a9130f26455c9998acc7e73ccd8466b409d153 Mon Sep 17 00:00:00 2001
+From: RV2 port <port@uflinux>
+Date: Fri, 18 Dec 2026 18:37:50 +0000
+Subject: [PATCH 19/26] RISC-V: dts: spacemit: describe the K1 camera blocks
+
+Add the camera blocks to k1.dtsi, disabled: the platform manager, three
+CCIC instances with their D-PHYs, the video input block, the ISP back end,
+the camera post processor and three sensor sockets.  The addresses,
+interrupts and register sizes are taken from the vendor's
+ky/x1-camera-sdk.dtsi.
+
+Every clock and reset the nodes reference already exists upstream:
+CLK_CSI, CLK_CCIC_4X, CLK_CCIC{1,2,3}PHY, CLK_ISP, CLK_ISP_BUS,
+CLK_ISP_CPP, CLK_DPU_MCLK and CLK_CAMM{0,1,2} are in the APMU clock table
+and RESET_CSI, RESET_CCIC_4X, RESET_CCIC{1,2,3}PHY, RESET_ISP,
+RESET_ISP_BUS, RESET_ISP_CI, RESET_ISP_CPP and RESET_DPU_MCLK are in the
+K1 reset driver.  So unlike the vendor description these nodes do not need
+a clock driver of their own.  What they do need is user space: the ISP and
+CPP halves are driven by the vendor's closed provider library, which is why
+nothing is enabled.
+
+Three deliberate differences from the vendor description:
+
+  - The platform manager and the sensor sockets have no registers, so they
+    sit at the root rather than under the simple-bus soc node, where dtc
+    would flag them for a missing reg.
+
+  - The vendor pointed ccic1 at csiphy2, which is a copy-paste slip: ccic1
+    and csiphy1 are the two halves of one block, so ccic1 now references
+    its own D-PHY.
+
+  - The vendor wired every block to a DRAM interconnect window with
+    interconnects = <&dram_range3>.  Upstream has no such interconnect
+    provider for K1, so the property is left out and the camera-bus node's
+    dma-ranges carries the same information; the comment in the file says
+    what was dropped.
+
+The clock and reset names are the vendor's, because that is what the
+drivers ask for by name.  Renaming them is a stage-2 cleanup that has to
+touch the drivers, the bindings and this file at the same time.
+
+Nothing is enabled in k1-orangepi-rv2.dts, where the vendor board file enabled
+the receivers, the ISP and two of the three sensor sockets.  The port is
+stage one: the drivers compile and bind and nobody has run the pipeline on
+hardware yet, and the ISP and CPP halves need the vendor's closed provider
+library before any application can use the entities they register.  A comment
+in the board file says so, records the GPIOs the vendor used for the module
+power-down and reset lines, and asks for the pipeline to be brought up one
+block at a time, so that the next person does not read the disabled nodes as
+an oversight.
+
+Upstream status: new, to be submitted with the driver directory once the
+userspace story is settled.
+
+(cherry picked from commit e07df509d27cd6b9e794487144e8973a9229de1a)
+---
+ .../boot/dts/spacemit/k1-orangepi-rv2.dts     |  13 +
+ arch/riscv/boot/dts/spacemit/k1.dtsi          | 252 ++++++++++++++++++
+ 2 files changed, 265 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+index b366f2125..1ad848be0 100644
+--- a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+@@ -577,3 +577,16 @@ hub_3_0: hub@2 {
+ &watchdog {
+ 	status = "okay";
+ };
++
++/*
++ * The camera blocks stay disabled.  The vendor board file enabled the CSI-2
++ * receivers, the ISP and two of the three sensor sockets, so the hardware is
++ * wired to the CSI1 and CSI3 connectors, with the power-down and reset lines
++ * on GPIOs 113/111 and 114/97.  Nothing is enabled here for two reasons.  The
++ * ported drivers are new and have not been run on hardware yet, and the ISP
++ * and CPP halves are driven by a closed provider library in user space, so
++ * enabling the nodes today yields media entities that no application can
++ * drive.  See the bindings under
++ * Documentation/devicetree/bindings/media/spacemit,k1-*.yaml and bring the
++ * pipeline up one block at a time.
++ */
+diff --git a/arch/riscv/boot/dts/spacemit/k1.dtsi b/arch/riscv/boot/dts/spacemit/k1.dtsi
+index 494af36fe..f48f2fa17 100644
+--- a/arch/riscv/boot/dts/spacemit/k1.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k1.dtsi
+@@ -994,6 +994,12 @@ syscon_apbc2: system-controller@f0610000 {
+ 
+ 		/* sec_i2c3: 0xf0614000, not available from Linux */
+ 
++		/*
++		 * The camera blocks reach RAM through their own DMA window, so
++		 * they live in a bus node of their own.  The vendor tree wired
++		 * them to the same interconnect window with
++		 * interconnects = <&dram_range3>.
++		 */
+ 		camera-bus {
+ 			compatible = "simple-bus";
+ 			ranges;
+@@ -1001,6 +1007,198 @@ camera-bus {
+ 			#size-cells = <2>;
+ 			dma-ranges = <0x0 0x00000000 0x0 0x00000000 0x0 0x80000000>,
+ 				     <0x0 0x80000000 0x1 0x00000000 0x1 0x80000000>;
++
++			/*
++			 * The ISP front end (vi) and the ISP back end (isp) are
++			 * two drivers on one MMIO block, hence the overlapping
++			 * reg ranges.  The front end is the capture pipeline,
++			 * the back end is the firmware-driven statistics engine.
++			 *
++			 * The clock, reset, register and interrupt names below
++			 * are the ones the ported drivers ask for by name.  They
++			 * are the vendor's names, not names this port invented;
++			 * renaming them is a stage-2 cleanup that has to touch
++			 * the drivers and the bindings at the same time.
++			 */
++			vi: video-input@c0230000 {
++				compatible = "spacemit,k1-vi";
++				reg = <0x0 0xc0230000 0x0 0x14000>;
++				reg-names = "vi";
++				interrupts = <79>, <85>;
++				interrupt-names = "feisp-irq", "feisp-dma-irq";
++				clocks = <&syscon_apmu CLK_ISP>,
++					 <&syscon_apmu CLK_ISP_BUS>,
++					 <&syscon_apmu CLK_DPU_MCLK>;
++				clock-names = "isp_func", "isp_axi", "dpu_mclk";
++				resets = <&syscon_apmu RESET_ISP_BUS>,
++					 <&syscon_apmu RESET_ISP>,
++					 <&syscon_apmu RESET_ISP_CI>,
++					 <&syscon_apmu RESET_DPU_MCLK>;
++				reset-names = "isp_ahb_reset", "isp_reset",
++					      "isp_ci_reset", "lcd_mclk_reset";
++				status = "disabled";
++			};
++
++			isp: isp@c0230000 {
++				compatible = "spacemit,k1-isp";
++				reg = <0x0 0xc0230000 0x0 0x12700>;
++				reg-names = "isp";
++				interrupts = <79>, <85>;
++				interrupt-names = "feisp-irq", "feisp-dma-irq";
++				clocks = <&syscon_apmu CLK_ISP>,
++					 <&syscon_apmu CLK_ISP_BUS>,
++					 <&syscon_apmu CLK_DPU_MCLK>;
++				clock-names = "isp_func", "isp_axi", "dpu_mclk";
++				resets = <&syscon_apmu RESET_ISP_BUS>,
++					 <&syscon_apmu RESET_ISP>,
++					 <&syscon_apmu RESET_ISP_CI>,
++					 <&syscon_apmu RESET_DPU_MCLK>;
++				reset-names = "isp_ahb_reset", "isp_reset",
++					      "isp_ci_reset", "lcd_mclk_reset";
++				status = "disabled";
++			};
++
++			cpp: video-post-processor@c02f0000 {
++				compatible = "spacemit,k1-cpp";
++				reg = <0x0 0xc02f0000 0x0 0x8000>;
++				reg-names = "cpp";
++				interrupts = <84>;
++				interrupt-names = "cpp";
++				clocks = <&syscon_apmu CLK_ISP_CPP>,
++					 <&syscon_apmu CLK_ISP_BUS>,
++					 <&syscon_apmu CLK_DPU_MCLK>;
++				clock-names = "cpp_func", "isp_axi", "dpu_mclk";
++				resets = <&syscon_apmu RESET_ISP_BUS>,
++					 <&syscon_apmu RESET_ISP_CPP>,
++					 <&syscon_apmu RESET_ISP_CI>,
++					 <&syscon_apmu RESET_DPU_MCLK>;
++				reset-names = "isp_ahb_reset", "isp_cpp_reset",
++					      "isp_ci_reset", "lcd_mclk_reset";
++				status = "disabled";
++			};
++
++			/*
++			 * Each CCIC instance owns the first 0x140 bytes of its
++			 * own register block as its MIPI D-PHY, so the two nodes
++			 * deliberately overlap.
++			 */
++			csiphy2: csi2-phy@d4206000 {
++				compatible = "spacemit,k1-csiphy";
++				reg = <0x0 0xd4206000 0x0 0x140>;
++				reg-names = "csiphy-regs";
++				cell-index = <2>;
++				clocks = <&syscon_apmu CLK_CCIC3PHY>;
++				clock-names = "csi_dphy";
++				resets = <&syscon_apmu RESET_CCIC3PHY>;
++				reset-names = "cphy_reset";
++				status = "disabled";
++			};
++
++			ccic2: csi-receiver@d4206000 {
++				compatible = "spacemit,k1-ccic";
++				reg = <0x0 0xd4206000 0x0 0x400>;
++				reg-names = "ccic-regs";
++				cell-index = <2>;
++				interrupts = <83>;
++				interrupt-names = "ipe-irq";
++				clocks = <&syscon_apmu CLK_CSI>,
++					 <&syscon_apmu CLK_CCIC_4X>,
++					 <&syscon_apmu CLK_ISP_BUS>,
++					 <&syscon_apmu CLK_DPU_MCLK>;
++				clock-names = "csi_func", "ccic_func",
++					      "isp_axi", "dpu_mclk";
++				resets = <&syscon_apmu RESET_ISP_BUS>,
++					 <&syscon_apmu RESET_CSI>,
++					 <&syscon_apmu RESET_CCIC_4X>,
++					 <&syscon_apmu RESET_ISP_CI>,
++					 <&syscon_apmu RESET_DPU_MCLK>;
++				reset-names = "isp_ahb_reset", "csi_reset",
++					      "ccic_4x_reset", "isp_ci_reset",
++					      "mclk_reset";
++				spacemit,csiphy = <&csiphy2>;
++				status = "disabled";
++			};
++
++			csiphy0: csi2-phy@d420a000 {
++				compatible = "spacemit,k1-csiphy";
++				reg = <0x0 0xd420a000 0x0 0x140>;
++				reg-names = "csiphy-regs";
++				cell-index = <0>;
++				clocks = <&syscon_apmu CLK_CCIC1PHY>;
++				clock-names = "csi_dphy";
++				resets = <&syscon_apmu RESET_CCIC1_PHY>;
++				reset-names = "cphy_reset";
++				status = "disabled";
++			};
++
++			ccic0: csi-receiver@d420a000 {
++				compatible = "spacemit,k1-ccic";
++				reg = <0x0 0xd420a000 0x0 0x400>;
++				reg-names = "ccic-regs";
++				cell-index = <0>;
++				interrupts = <81>;
++				interrupt-names = "ipe-irq";
++				clocks = <&syscon_apmu CLK_CSI>,
++					 <&syscon_apmu CLK_CCIC_4X>,
++					 <&syscon_apmu CLK_ISP_BUS>,
++					 <&syscon_apmu CLK_DPU_MCLK>;
++				clock-names = "csi_func", "ccic_func",
++					      "isp_axi", "dpu_mclk";
++				resets = <&syscon_apmu RESET_ISP_BUS>,
++					 <&syscon_apmu RESET_CSI>,
++					 <&syscon_apmu RESET_CCIC_4X>,
++					 <&syscon_apmu RESET_ISP_CI>,
++					 <&syscon_apmu RESET_DPU_MCLK>;
++				reset-names = "isp_ahb_reset", "csi_reset",
++					      "ccic_4x_reset", "isp_ci_reset",
++					      "mclk_reset";
++				spacemit,csiphy = <&csiphy0>;
++				status = "disabled";
++			};
++
++			csiphy1: csi2-phy@d420a800 {
++				compatible = "spacemit,k1-csiphy";
++				reg = <0x0 0xd420a800 0x0 0x140>;
++				reg-names = "csiphy-regs";
++				cell-index = <1>;
++				clocks = <&syscon_apmu CLK_CCIC2PHY>;
++				clock-names = "csi_dphy";
++				resets = <&syscon_apmu RESET_CCIC2PHY>;
++				reset-names = "cphy_reset";
++				status = "disabled";
++			};
++
++			ccic1: csi-receiver@d420a800 {
++				compatible = "spacemit,k1-ccic";
++				reg = <0x0 0xd420a800 0x0 0x400>;
++				reg-names = "ccic-regs";
++				cell-index = <1>;
++				interrupts = <82>;
++				interrupt-names = "ipe-irq";
++				clocks = <&syscon_apmu CLK_CSI>,
++					 <&syscon_apmu CLK_CCIC_4X>,
++					 <&syscon_apmu CLK_ISP_BUS>,
++					 <&syscon_apmu CLK_DPU_MCLK>;
++				clock-names = "csi_func", "ccic_func",
++					      "isp_axi", "dpu_mclk";
++				resets = <&syscon_apmu RESET_ISP_BUS>,
++					 <&syscon_apmu RESET_CSI>,
++					 <&syscon_apmu RESET_CCIC_4X>,
++					 <&syscon_apmu RESET_ISP_CI>,
++					 <&syscon_apmu RESET_DPU_MCLK>;
++				reset-names = "isp_ahb_reset", "csi_reset",
++					      "ccic_4x_reset", "isp_ci_reset",
++					      "mclk_reset";
++				/*
++				 * The vendor tree pointed ccic1 at csiphy2,
++				 * which looks like a copy-paste slip; ccic1 and
++				 * csiphy1 are the same block, so this node
++				 * references its own D-PHY.
++				 */
++				spacemit,csiphy = <&csiphy1>;
++				status = "disabled";
++			};
++
+ 		};
+ 
+ 		dma-bus {
+@@ -1469,4 +1667,58 @@ sdio1: mmc@d4280800 {
+ 			};
+ 		};
+ 	};
++
++	/*
++	 * Neither of these two bindings has registers of its own, so neither can
++	 * live under the simple-bus soc node; of_platform_populate() picks them
++	 * up from the root instead.
++	 */
++
++	/*
++	 * Single v4l2_device and media_device that every camera block registers
++	 * its subdev into.  The other blocks look it up through
++	 * plat_cam_v4l2_device_get(), so it has to probe first.  A board that
++	 * enables any camera block has to enable this one too.
++	 */
++	camplat: camera {
++		compatible = "spacemit,k1-camera-plat";
++		status = "disabled";
++	};
++
++	/*
++	 * Sensor sockets.  Until the sensors get real I2C drivers, the vendor
++	 * helper binds one of these per socket and exposes /dev/cam_sensor;
++	 * twsi-index and dphy-index say which I2C host and which D-PHY the
++	 * module is wired to.  A board describes the actual module behind its
++	 * own I2C bus instead.
++	 */
++	cam_sensor0: cam-sensor-0 {
++		compatible = "spacemit,k1-cam-sensor";
++		cell-index = <0>;
++		twsi-index = <0>;
++		dphy-index = <0>;
++		clocks = <&syscon_apmu CLK_CAMM0>;
++		clock-names = "cam_mclk0";
++		status = "disabled";
++	};
++
++	cam_sensor1: cam-sensor-1 {
++		compatible = "spacemit,k1-cam-sensor";
++		cell-index = <1>;
++		twsi-index = <1>;
++		dphy-index = <2>;
++		clocks = <&syscon_apmu CLK_CAMM1>;
++		clock-names = "cam_mclk1";
++		status = "disabled";
++	};
++
++	cam_sensor2: cam-sensor-2 {
++		compatible = "spacemit,k1-cam-sensor";
++		cell-index = <2>;
++		twsi-index = <1>;
++		dphy-index = <2>;
++		clocks = <&syscon_apmu CLK_CAMM2>;
++		clock-names = "cam_mclk2";
++		status = "disabled";
++	};
+ };
+-- 
+2.47.3
+

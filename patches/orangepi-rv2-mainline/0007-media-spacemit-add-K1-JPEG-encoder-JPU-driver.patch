@@ -1,0 +1,1867 @@
+From ceb672c2bcf6d65509f9d426fbc250378cec246a Mon Sep 17 00:00:00 2001
+From: RV2 port <port@uflinux>
+Date: Fri, 18 Dec 2026 18:19:54 +0000
+Subject: [PATCH 07/26] media: spacemit: add K1 JPEG encoder (JPU) driver
+
+The SpacemiT K1 contains a Chipidea/VeriSilicon NetMedia MJPEG codec core, called
+"JPU" in the vendor tree, with a local MMU (translation buffer unit, TBU) in front
+of it.
+
+The vendor kernel (Kylin 6.6) ships drivers/soc/ky/jpu for this block, but that
+driver is not a codec driver: it is a ~1800 line ioctl shell that hands the register
+block to a closed-source userspace encoder library through mmap() of /dev/jpu0.
+Every encode parameter, Huffman table upload and TBU page table is written from
+userspace, so nothing in the vendor tree can be reused as-is and no
+standard-conforming way to use the hardware exists.
+
+Add a V4L2 mem2mem JPEG encoder driver for the block instead:
+
+  OUTPUT:   NV12, NV21, YUV420M, YUYV, UYVY
+  CAPTURE:  JPEG
+  quality:  VIDIOC_S_JPEGCOMP (standard JPEG Annex-K tables, scaled)
+
+One frame per job. Buffers use videobuf2-dma-sg; physically contiguous planes are
+handed to the core directly and only fragmented ones are mapped into a TBU window,
+so no CMA region is needed. The core has no 64-bit addressing, so buffers above
+4 GiB also go through the TBU.
+
+Accounting for the vendor driver, file by file:
+
+  regdefine.h        ported: register offsets and the TBU register block are reused
+                     verbatim in k1-jpeg-regs.h. The encode pipeline bit layouts are
+                     not in the vendor tree (userspace wrote them) and are
+                     reconstructed from the i.MX6 JPU (mxc_jpu / staging psdm-jpu);
+                     they are marked VQ in the header and need hardware validation.
+  jpu.c              replaced: its ioctl/mmap/poll ABI and its open-coded clock and
+                     reset reference counting are dropped. The clock/reset
+                     acquisition and the TBU programming sequence (TCR0/TTBLR/TTBHR
+                     plus the MMU_TRI flush) are ported in simplified form; the
+                     encode pipeline itself is written from scratch.
+  jmm.h              not ported: userspace ABI header (JDI_IOCTL_*), replaced by the
+                     standard V4L2 API.
+  jpu.h              not ported: same reason.
+  jpu_export.c/.h    not ported: exported-symbol shim letting the vendor vpu_x1
+                     frontend borrow the JPU clock and reset handles; no in-tree
+                     consumer.
+  jpuconfig.h        ported as macros: TBU count, VA base and window size.
+  Kconfig, Makefile  replaced by VIDEO_SPACEMIT_K1_JPEG.
+
+Deferred, tracked in the Kconfig help: MJPEG decode, the core's scaler and rotation
+unit, RGB input formats, and runtime PM (the clocks are held for the lifetime of the
+driver for now).
+
+The DT node is added disabled in k1.dtsi and enabled for the Orange Pi RV2, the
+board the vendor tree enables the block on. The vendor node also lists a power
+domain; upstream has no power-domain provider for K1 yet, so the resets are used
+alone.
+
+Upstream status: new, to be submitted to linux-media once validated on hardware.
+
+(cherry picked from commit 0b4dafdc221692567444e4501ee1287399866a8b)
+---
+ .../bindings/media/spacemit,k1-jpeg.yaml      |   83 +
+ MAINTAINERS                                   |    7 +
+ .../boot/dts/spacemit/k1-orangepi-rv2.dts     |    4 +
+ arch/riscv/boot/dts/spacemit/k1.dtsi          |   18 +
+ arch/riscv/configs/rv2_defconfig              |    2 +
+ drivers/media/platform/Kconfig                |    1 +
+ drivers/media/platform/Makefile               |    1 +
+ drivers/media/platform/spacemit/Kconfig       |    9 +
+ drivers/media/platform/spacemit/Makefile      |    2 +
+ .../media/platform/spacemit/k1-jpeg/Kconfig   |   24 +
+ .../media/platform/spacemit/k1-jpeg/Makefile  |    3 +
+ .../platform/spacemit/k1-jpeg/k1-jpeg-core.c  | 1346 +++++++++++++++++
+ .../platform/spacemit/k1-jpeg/k1-jpeg-regs.h  |  173 +++
+ 13 files changed, 1673 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/media/spacemit,k1-jpeg.yaml
+ create mode 100644 drivers/media/platform/spacemit/Kconfig
+ create mode 100644 drivers/media/platform/spacemit/Makefile
+ create mode 100644 drivers/media/platform/spacemit/k1-jpeg/Kconfig
+ create mode 100644 drivers/media/platform/spacemit/k1-jpeg/Makefile
+ create mode 100644 drivers/media/platform/spacemit/k1-jpeg/k1-jpeg-core.c
+ create mode 100644 drivers/media/platform/spacemit/k1-jpeg/k1-jpeg-regs.h
+
+diff --git a/Documentation/devicetree/bindings/media/spacemit,k1-jpeg.yaml b/Documentation/devicetree/bindings/media/spacemit,k1-jpeg.yaml
+new file mode 100644
+index 000000000..9a9514a26
+--- /dev/null
++++ b/Documentation/devicetree/bindings/media/spacemit,k1-jpeg.yaml
+@@ -0,0 +1,83 @@
++# SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/media/spacemit,k1-jpeg.yaml#
++$schema: http://devicetree.org/schemas/meta-schema.json#
++
++title: SpacemiT K1 JPEG codec (JPU)
++
++maintainers:
++  - spacemit@lists.linux.dev
++
++description:
++  The K1 JPEG encode/decode core is a Chipidea/VeriSilicon NetMedia JPU
++  with a local MMU (translation buffer unit, TBU) attached. It encodes
++  YUV/RGB still images into JPEG and decodes JPEG back to YUV. The
++  vendor name for the block is "JPU"; the upstream driver programs it
++  entirely in kernel space and exposes it as a V4L2 mem2mem JPEG
++  encoder.
++
++properties:
++  compatible:
++    const: spacemit,k1-jpeg
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    maxItems: 1
++
++  clocks:
++    minItems: 3
++    maxItems: 3
++
++  clock-names:
++    items:
++      - const: cclk     # core clock of the JPEG block
++      - const: aclk     # bus clock, shared with the display path
++      - const: iclk     # bus clock, shared with the ISP path
++
++  resets:
++    minItems: 1
++    maxItems: 5
++    description:
++      The core hangs off the ISP-domain reset group; the driver
++      deasserts all listed resets as a block. At least RESET_JPG is
++      required, the remaining ISP/DPU resets are shared with blocks
++      that may have no driver.
++
++  assigned-clocks: true
++  assigned-clock-rates: true
++
++required:
++  - compatible
++  - reg
++  - interrupts
++  - clocks
++  - clock-names
++  - resets
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/clock/spacemit,k1-syscon.h>
++
++    jpeg: video-codec@c02f8000 {
++            compatible = "spacemit,k1-jpeg";
++            reg = <0x0 0xc02f8000 0x0 0x700>;
++            interrupts = <87>;
++            clocks = <&syscon_apmu CLK_JPG>,
++                     <&syscon_apmu CLK_DPU_MCLK>,
++                     <&syscon_apmu CLK_ISP_BUS>;
++            clock-names = "cclk", "aclk", "iclk";
++            resets = <&syscon_apmu RESET_JPG>,
++                     <&syscon_apmu RESET_ISP_CI>,
++                     <&syscon_apmu RESET_ISP>,
++                     <&syscon_apmu RESET_ISP_BUS>,
++                     <&syscon_apmu RESET_DPU_MCLK>;
++            assigned-clocks = <&syscon_apmu CLK_JPG>;
++            assigned-clock-rates = <614000000>;
++    };
++
++...
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 782389bd5..4a6385e39 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -25742,6 +25742,13 @@ S:	Maintained
+ F:	Documentation/devicetree/bindings/i2c/spacemit,k1-i2c.yaml
+ F:	drivers/i2c/busses/i2c-k1.c
+ 
++SPACEMIT K1 JPEG ENCODER DRIVER (JPU)
++L:	linux-media@vger.kernel.org
++L:	spacemit@lists.linux.dev
++S:	Orphan
++F:	Documentation/devicetree/bindings/media/spacemit,k1-jpeg.yaml
++F:	drivers/media/platform/spacemit/
++
+ SPACEMIT K1/K3 I2S DRIVER
+ M:	Troy Mitchell <troy.mitchell@linux.spacemit.com>
+ S:	Maintained
+diff --git a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+index 8e623fd39..a1b0adac9 100644
+--- a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+@@ -389,6 +389,10 @@ &i2s0 {
+ 	status = "okay";
+ };
+ 
++&jpeg {
++	status = "okay";
++};
++
+ &pcie1_phy {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&pcie1_3_cfg>;
+diff --git a/arch/riscv/boot/dts/spacemit/k1.dtsi b/arch/riscv/boot/dts/spacemit/k1.dtsi
+index 5caf0dcba..b7e2653c2 100644
+--- a/arch/riscv/boot/dts/spacemit/k1.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k1.dtsi
+@@ -447,6 +447,24 @@ soc {
+ 		dma-noncoherent;
+ 		ranges;
+ 
++		jpeg: video-codec@c02f8000 {
++			compatible = "spacemit,k1-jpeg";
++			reg = <0x0 0xc02f8000 0x0 0x700>;
++			interrupts = <87>;
++			clocks = <&syscon_apmu CLK_JPG>,
++				 <&syscon_apmu CLK_DPU_MCLK>,
++				 <&syscon_apmu CLK_ISP_BUS>;
++			clock-names = "cclk", "aclk", "iclk";
++			resets = <&syscon_apmu RESET_JPG>,
++				 <&syscon_apmu RESET_ISP_CI>,
++				 <&syscon_apmu RESET_ISP>,
++				 <&syscon_apmu RESET_ISP_BUS>,
++				 <&syscon_apmu RESET_DPU_MCLK>;
++			assigned-clocks = <&syscon_apmu CLK_JPG>;
++			assigned-clock-rates = <614000000>;
++			status = "disabled";
++		};
++
+ 		syscon_rcpu: system-controller@c0880000 {
+ 			compatible = "spacemit,k1-syscon-rcpu";
+ 			reg = <0x0 0xc0880000 0x0 0x2048>;
+diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
+index 5d3632fca..b455e3956 100644
+--- a/arch/riscv/configs/rv2_defconfig
++++ b/arch/riscv/configs/rv2_defconfig
+@@ -198,6 +198,8 @@ CONFIG_REGULATOR_GPIO=y
+ CONFIG_MEDIA_SUPPORT=m
+ CONFIG_MEDIA_PLATFORM_SUPPORT=y
+ CONFIG_VIDEO_CADENCE_CSI2RX=m
++CONFIG_V4L2_SPACEMIT_PLATFORM=y
++CONFIG_VIDEO_SPACEMIT_K1_JPEG=m
+ CONFIG_DRM=m
+ CONFIG_DRM_POWERVR=m
+ CONFIG_DRM_NOUVEAU=m
+diff --git a/drivers/media/platform/Kconfig b/drivers/media/platform/Kconfig
+index 2c7699b66..217ee705d 100644
+--- a/drivers/media/platform/Kconfig
++++ b/drivers/media/platform/Kconfig
+@@ -86,6 +86,7 @@ source "drivers/media/platform/raspberrypi/Kconfig"
+ source "drivers/media/platform/renesas/Kconfig"
+ source "drivers/media/platform/rockchip/Kconfig"
+ source "drivers/media/platform/samsung/Kconfig"
++source "drivers/media/platform/spacemit/Kconfig"
+ source "drivers/media/platform/st/Kconfig"
+ source "drivers/media/platform/sunxi/Kconfig"
+ source "drivers/media/platform/synopsys/Kconfig"
+diff --git a/drivers/media/platform/Makefile b/drivers/media/platform/Makefile
+index d47c47d81..56ab59681 100644
+--- a/drivers/media/platform/Makefile
++++ b/drivers/media/platform/Makefile
+@@ -29,6 +29,7 @@ obj-y += raspberrypi/
+ obj-y += renesas/
+ obj-y += rockchip/
+ obj-y += samsung/
++obj-y += spacemit/
+ obj-y += st/
+ obj-y += sunxi/
+ obj-y += synopsys/
+diff --git a/drivers/media/platform/spacemit/Kconfig b/drivers/media/platform/spacemit/Kconfig
+new file mode 100644
+index 000000000..67a2b781a
+--- /dev/null
++++ b/drivers/media/platform/spacemit/Kconfig
+@@ -0,0 +1,9 @@
++menuconfig V4L2_SPACEMIT_PLATFORM
++	bool "SpacemiT media platform drivers"
++	depends on MEDIA_SUPPORT && MEDIA_PLATFORM_SUPPORT
++	help
++	  Media platform support for SpacemiT SoCs.
++
++if V4L2_SPACEMIT_PLATFORM
++source "drivers/media/platform/spacemit/k1-jpeg/Kconfig"
++endif
+diff --git a/drivers/media/platform/spacemit/Makefile b/drivers/media/platform/spacemit/Makefile
+new file mode 100644
+index 000000000..813a37389
+--- /dev/null
++++ b/drivers/media/platform/spacemit/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_V4L2_SPACEMIT_PLATFORM) += k1-jpeg/
+diff --git a/drivers/media/platform/spacemit/k1-jpeg/Kconfig b/drivers/media/platform/spacemit/k1-jpeg/Kconfig
+new file mode 100644
+index 000000000..7ec005fcf
+--- /dev/null
++++ b/drivers/media/platform/spacemit/k1-jpeg/Kconfig
+@@ -0,0 +1,24 @@
++# SPDX-License-Identifier: GPL-2.0
++
++config VIDEO_SPACEMIT_K1_JPEG
++	tristate "SpacemiT K1 JPEG encoder (JPU)"
++	depends on V4L2_SPACEMIT_PLATFORM
++	select V4L2_MEM2MEM_DEV
++	select VIDEOBUF2_DMA_SG
++	help
++	  Say Y here to enable the V4L2 mem2mem JPEG encoder driver for
++	  the Chipidea/VeriSilicon MJPEG core found on the SpacemiT K1.
++	  It exposes /dev/videoN with YUV input and JPEG output, driven
++	  entirely from the kernel, replacing the vendor /dev/jpu0 ABI
++	  that requires SpacemiT's closed-source userspace encoder
++	  library.
++
++	  TODO for full vendor-feature parity: MJPEG decode, the core's
++	  scaler and rotation unit, runtime PM (the clocks are currently
++	  held on while the driver is loaded), and RGB input formats.
++
++config VIDEO_SPACEMIT_K1_JPEG_DEBUG
++	bool "SpacemiT K1 JPEG encoder verbose logging"
++	depends on VIDEO_SPACEMIT_K1_JPEG
++	help
++	  Extra register-level tracing in the encode path.
+diff --git a/drivers/media/platform/spacemit/k1-jpeg/Makefile b/drivers/media/platform/spacemit/k1-jpeg/Makefile
+new file mode 100644
+index 000000000..405dc2a58
+--- /dev/null
++++ b/drivers/media/platform/spacemit/k1-jpeg/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_VIDEO_SPACEMIT_K1_JPEG) += k1-jpeg.o
++k1-jpeg-y := k1-jpeg-core.o
+diff --git a/drivers/media/platform/spacemit/k1-jpeg/k1-jpeg-core.c b/drivers/media/platform/spacemit/k1-jpeg/k1-jpeg-core.c
+new file mode 100644
+index 000000000..aa79ae766
+--- /dev/null
++++ b/drivers/media/platform/spacemit/k1-jpeg/k1-jpeg-core.c
+@@ -0,0 +1,1346 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * V4L2 mem2mem JPEG encoder driver for the SpacemiT K1 JPU block.
++ *
++ * Copyright (C) 2026 The UFlinux project
++ *
++ * The K1 "JPU" is a Chipidea/VeriSilicon NetMedia MJPEG codec core with
++ * a local MMU (TBU) attached.  The vendor kernel (Kylin 6.6,
++ * drivers/soc/ky/jpu) only exposed a raw ioctl shim (/dev/jpu0) whose
++ * only client is a closed-source userspace encoder library that writes
++ * the hardware registers itself through an mmap() of the register
++ * block.  This driver instead implements the encode pipeline in the
++ * kernel and exposes the block as a regular V4L2 M2M JPEG encoder:
++ *
++ *   OUTPUT:   NV12, NV21, YUV420M, YUYV, UYVY
++ *   CAPTURE:  JPEG
++ *
++ * Encode only; the core can also MJPEG-decode, and it has scaler and
++ * rotation units, none of which are used here yet (see TODO in
++ * Kconfig help).  The register bit layouts are shared with the i.MX6
++ * JPU (Freescale mxc_jpu, later the staging psdm-jpu driver); see
++ * k1-jpeg-regs.h for the caveats that apply to values the vendor tree
++ * never programmed in the kernel.
++ *
++ * The TBU MMU gives the core a 1 GiB device virtual address space at
++ * 0x80000000, partitioned into 32 x 32 MiB windows, one per TBU slot.
++ * Each non-contiguous video buffer plane is mapped into its own window;
++ * physically contiguous planes are handed to the hardware as-is and
++ * bypass the TBU entirely.
++ */
++
++#include <linux/bitmap.h>
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++#include <linux/scatterlist.h>
++#include <linux/spinlock.h>
++#include <linux/timer.h>
++#include <linux/videodev2.h>
++
++#include <media/v4l2-dev.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-sg.h>
++
++#include "k1-jpeg-regs.h"
++
++#define K1JPEG_NAME			"k1-jpeg"
++
++/* Encode timeout; the core encodes a 4K frame in a few milliseconds. */
++#define K1JPEG_TIMEOUT_MS		500
++
++/*
++ * Each buffer plane can get one TBU window: OUTPUT uses slots 0..14,
++ * CAPTURE slots 16..30 (4 buffers x 3 planes per queue).
++ */
++#define K1JPEG_MAX_BUFFERS		4
++#define K1JPEG_MAX_PLANES		3
++#define K1JPEG_CAPTURE_SLOT_BASE	16
++
++#define K1JPEG_WIDTH_LIMIT		4096
++#define K1JPEG_HEIGHT_LIMIT		4096
++
++#define K1JPEG_DEFAULT_QUALITY		80
++
++struct k1jpeg_fmt {
++	u32 pixelformat;
++	unsigned int num_planes;
++	const char *name;
++	u32 fmt_field;	/* JPU_PIC_CTRL_FMT_*, raw formats only */
++	u32 subs;	/* JPU_PIC_CTRL_SUBS_*, raw formats only */
++	u32 cint;	/* JPU_PIC_CTRL_CINT_*, raw formats only */
++};
++
++static const struct k1jpeg_fmt k1jpeg_formats[] = {
++	{
++		.pixelformat = V4L2_PIX_FMT_NV12,
++		.num_planes = 2, .name = "NV12",
++		.fmt_field = JPU_FMT_YUV420,
++		.subs = JPU_SUBS_420, .cint = 1,
++	}, {
++		.pixelformat = V4L2_PIX_FMT_NV21,
++		.num_planes = 2, .name = "NV21",
++		.fmt_field = JPU_FMT_YUV420,
++		.subs = JPU_SUBS_420, .cint = 2,
++	}, {
++		.pixelformat = V4L2_PIX_FMT_YUV420M,
++		.num_planes = 3, .name = "Planar YUV 4:2:0",
++		.fmt_field = JPU_FMT_YUV420,
++		.subs = JPU_SUBS_420, .cint = 0,
++	}, {
++		.pixelformat = V4L2_PIX_FMT_YUYV,
++		.num_planes = 1, .name = "YUYV 4:2:2",
++		.fmt_field = JPU_FMT_YUV422YUYV,
++		.subs = JPU_SUBS_422, .cint = 0,
++	}, {
++		.pixelformat = V4L2_PIX_FMT_UYVY,
++		.num_planes = 1, .name = "UYVY 4:2:2",
++		.fmt_field = JPU_FMT_YUV422UYVY,
++		.subs = JPU_SUBS_422, .cint = 0,
++	}, {
++		.pixelformat = V4L2_PIX_FMT_JPEG,
++		.num_planes = 1, .name = "JPEG",
++	},
++};
++
++#define K1JPEG_NR_FORMATS ARRAY_SIZE(k1jpeg_formats)
++
++static const struct k1jpeg_fmt *k1jpeg_fmt_by_fourcc(u32 pixelformat)
++{
++	unsigned int i;
++
++	for (i = 0; i < K1JPEG_NR_FORMATS; i++)
++		if (k1jpeg_formats[i].pixelformat == pixelformat)
++			return &k1jpeg_formats[i];
++
++	return NULL;
++}
++
++/* True for the formats that can only appear on the CAPTURE queue. */
++static bool k1jpeg_fmt_is_bitstream(const struct k1jpeg_fmt *fmt)
++{
++	return fmt->pixelformat == V4L2_PIX_FMT_JPEG;
++}
++
++/* One TBU page table backing one buffer plane. */
++struct k1jpeg_slot {
++	u32 *ttb_va;
++	dma_addr_t ttb_pa;
++	unsigned int entries;
++	int tbu;		/* -1 when the plane bypasses the MMU */
++};
++
++struct k1jpeg_buffer {
++	struct v4l2_m2m_buffer m2m;
++	dma_addr_t dev_addr[K1JPEG_MAX_PLANES];
++	struct k1jpeg_slot slot[K1JPEG_MAX_PLANES];
++};
++
++struct k1jpeg_q_data {
++	const struct k1jpeg_fmt *fmt;
++	unsigned int width;
++	unsigned int height;
++	unsigned int plane_sizes[K1JPEG_MAX_PLANES];
++};
++
++struct k1jpeg_ctx {
++	struct v4l2_fh fh;
++	struct k1jpeg_dev *dev;
++	struct k1jpeg_q_data q_data[2];
++	struct v4l2_jpegcompression jpegc;
++};
++
++struct k1jpeg_dev {
++	struct device *dev;
++	void __iomem *regs;
++	struct clk_bulk_data *clocks;
++	int nclocks;
++	struct reset_control *resets;
++	int irq;
++
++	struct v4l2_device v4l2_dev;
++	struct video_device vdev;
++	struct v4l2_m2m_dev *m2m_dev;
++
++	struct mutex mutex;		/* ioctl / streamon serialisation */
++	spinlock_t irqlock;		/* protects the running job */
++	struct k1jpeg_ctx *curr_ctx;
++	struct vb2_v4l2_buffer *curr_src;
++	struct vb2_v4l2_buffer *curr_dst;
++	struct timer_list timer;
++	struct work_struct timeout_work;
++
++	DECLARE_BITMAP(slot_map, JPU_TBU_NUM);
++};
++
++static struct k1jpeg_ctx *fh_to_ctx(struct v4l2_fh *fh)
++{
++	return container_of(fh, struct k1jpeg_ctx, fh);
++}
++
++static struct k1jpeg_buffer *vb_to_buf(struct vb2_buffer *vb)
++{
++	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
++
++	return container_of(vbuf, struct k1jpeg_buffer, m2m.vb);
++}
++
++/* Queue-side indices for the per-context format arrays. */
++enum k1jpeg_q {
++	K1JPEG_Q_OUT,
++	K1JPEG_Q_CAP,
++};
++
++static unsigned int k1jpeg_qidx(unsigned int type)
++{
++	return V4L2_TYPE_IS_OUTPUT(type) ? K1JPEG_Q_OUT : K1JPEG_Q_CAP;
++}
++
++static struct k1jpeg_q_data *
++k1jpeg_q_data_from_type(struct k1jpeg_ctx *ctx, unsigned int type)
++{
++	return &ctx->q_data[k1jpeg_qidx(type)];
++}
++
++/* ------------------------------------------------------------------------
++ * Register access
++ * ------------------------------------------------------------------------
++ */
++
++static u32 k1jpeg_read(struct k1jpeg_dev *dev, unsigned int reg)
++{
++	return readl(dev->regs + reg);
++}
++
++static void k1jpeg_write(struct k1jpeg_dev *dev, unsigned int reg, u32 val)
++{
++	writel(val, dev->regs + reg);
++}
++
++/* Atomic on purpose: called from the IRQ handler and the timeout work. */
++static int k1jpeg_poll_clear(struct k1jpeg_dev *dev, unsigned int reg, u32 bits)
++{
++	u32 val;
++
++	return readl_poll_timeout_atomic(dev->regs + reg, val, !(val & bits),
++					 5, 100000);
++}
++
++static void k1jpeg_sw_reset(struct k1jpeg_dev *dev)
++{
++	k1jpeg_write(dev, JPU_PIC_START, JPU_PIC_START_SWRESET);
++	if (k1jpeg_poll_clear(dev, JPU_PIC_STATUS,
++			      JPU_PIC_STATUS_SWRESET | JPU_PIC_STATUS_ENC |
++			      JPU_PIC_STATUS_DEC))
++		dev_warn(dev->dev, "software reset timed out\n");
++	k1jpeg_write(dev, JPU_BBC_COMMAND, JPU_BBC_CMD_RUN);
++}
++
++/* ------------------------------------------------------------------------
++ * Standard JPEG tables
++ * ------------------------------------------------------------------------
++ */
++
++static const u8 k1jpeg_std_q_luma[64] = {
++	16, 11, 10, 16, 24, 40, 51, 61,
++	12, 12, 14, 19, 26, 58, 60, 55,
++	14, 13, 16, 24, 40, 57, 69, 56,
++	14, 17, 22, 29, 51, 87, 80, 62,
++	18, 22, 37, 56, 68, 109, 103, 77,
++	24, 35, 55, 64, 81, 104, 113, 92,
++	49, 64, 78, 87, 103, 121, 120, 101,
++	72, 92, 95, 98, 112, 100, 103, 99,
++};
++
++static const u8 k1jpeg_std_q_chroma[64] = {
++	17, 18, 24, 47, 99, 99, 99, 99,
++	18, 21, 26, 66, 99, 99, 99, 99,
++	24, 26, 56, 99, 99, 99, 99, 99,
++	47, 66, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++	99, 99, 99, 99, 99, 99, 99, 99,
++};
++
++/*
++ * Standard JPEG Huffman tables (ITU-T T.81 Annex K) laid out as the
++ * JPU expects them in its table memory: 16 code-count bytes followed
++ * by the symbols, one 256-byte table per slot, in the order
++ * DC luma / AC luma / DC chroma / AC chroma.
++ */
++static const u8 k1jpeg_std_huff[4][256] = {
++	{ /* DC luminance */
++		0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01,
++		0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
++		0x08, 0x09, 0x0a, 0x0b,
++	}, { /* AC luminance */
++		0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03,
++		0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7d,
++		0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
++		0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
++		0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
++		0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
++		0x24, 0x33, 0x62, 0x09, 0x72, 0x82, 0x16, 0xf1,
++		0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
++		0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
++		0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
++		0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
++		0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
++		0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
++		0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
++		0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
++		0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
++		0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
++		0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
++		0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
++		0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
++		0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
++		0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9,
++		0xfa,
++	}, { /* DC chrominance */
++		0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
++		0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
++		0x08, 0x09, 0x0a, 0x0b,
++	}, { /* AC chrominance */
++		0x00, 0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04,
++		0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77,
++		0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
++		0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
++		0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
++		0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
++		0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
++		0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
++		0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38,
++		0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
++		0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
++		0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
++		0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
++		0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
++		0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96,
++		0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
++		0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
++		0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
++		0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2,
++		0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
++		0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
++		0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
++		0xf9, 0xfa,
++	},
++};
++
++static void k1jpeg_write_table(struct k1jpeg_dev *dev, unsigned int ctrl_reg,
++			       unsigned int table, const u8 *data, u32 size)
++{
++	unsigned int i;
++
++	for (i = 0; i < size; i++) {
++		k1jpeg_write(dev, ctrl_reg + 4, table * 256 + i);
++		k1jpeg_write(dev, ctrl_reg + 8, data[i]);
++	}
++	k1jpeg_write(dev, ctrl_reg,
++		     JPU_TBL_CTRL_GO | JPU_TBL_CTRL_WR |
++		     (size << JPU_TBL_CTRL_SIZE_SHIFT) |
++		     (table << JPU_TBL_CTRL_TABLE_SHIFT));
++	if (k1jpeg_poll_clear(dev, ctrl_reg, JPU_TBL_CTRL_GO))
++		dev_warn_ratelimited(dev->dev, "table %u upload timed out\n",
++				     table);
++}
++
++static void k1jpeg_upload_tables(struct k1jpeg_dev *dev,
++				 const struct v4l2_jpegcompression *jc)
++{
++	u8 q[64];
++	unsigned int i, table;
++	int scale;
++
++	if (jc->quality >= 50)
++		scale = 200 - jc->quality * 2;
++	else
++		scale = DIV_ROUND_UP(5000, jc->quality);
++
++	/*
++	 * Four quantisation tables: luma, chroma, luma, chroma.  The
++	 * core indexes tables per component; the duplication makes the
++	 * driver independent of the component-to-table numbering.
++	 */
++	for (table = 0; table < 4; table++) {
++		const u8 *base = (table & 1) ? k1jpeg_std_q_chroma :
++					       k1jpeg_std_q_luma;
++
++		for (i = 0; i < ARRAY_SIZE(q); i++) {
++			int val = (base[i] * scale + 50) / 100;
++
++			q[i] = clamp_val(val, 1, 255);
++		}
++		k1jpeg_write_table(dev, JPU_QMAT_CTRL, table, q,
++				   ARRAY_SIZE(q));
++	}
++
++	for (table = 0; table < 4; table++)
++		k1jpeg_write_table(dev, JPU_HUFF_CTRL, table,
++				   k1jpeg_std_huff[table], 256);
++}
++
++/* ------------------------------------------------------------------------
++ * TBU MMU
++ * ------------------------------------------------------------------------
++ */
++
++static void k1jpeg_mmu_init(struct k1jpeg_dev *dev)
++{
++	k1jpeg_write(dev, JPU_MMU_BVA_LO, JPU_VA_BASE);
++	k1jpeg_write(dev, JPU_MMU_BVA_HI, 0);
++	k1jpeg_write(dev, JPU_MMU_TIMEOUT_VALUE, JPU_MMU_TIMEOUT_CYCLES);
++	k1jpeg_write(dev, JPU_MMU_IRQ_ENABLE, BIT(0) | BIT(1));
++}
++
++static void k1jpeg_mmu_fault(struct k1jpeg_dev *dev)
++{
++	u32 status = k1jpeg_read(dev, JPU_MMU_IRQ_STATUS);
++
++	if (!status)
++		return;
++
++	dev_err_ratelimited(dev->dev,
++			    "MMU fault: status %08x va %08x:%08x pa %08x:%08x\n",
++			    status,
++			    k1jpeg_read(dev, JPU_MMU_LAST_VA_HI),
++			    k1jpeg_read(dev, JPU_MMU_LAST_VA_LO),
++			    k1jpeg_read(dev, JPU_MMU_LAST_PA_HI),
++			    k1jpeg_read(dev, JPU_MMU_LAST_PA_LO));
++
++	k1jpeg_write(dev, JPU_MMU_ERROR_CLEAR, BIT(1));
++	k1jpeg_write(dev, JPU_MMU_IRQ_STATUS, status);
++}
++
++static void k1jpeg_mmu_unmap_plane(struct k1jpeg_dev *dev,
++				   struct k1jpeg_slot *slot)
++{
++	if (!slot->ttb_va)
++		return;
++
++	k1jpeg_write(dev, JPU_MMU_TCR0(slot->tbu), 0);
++	dma_free_coherent(dev->dev, slot->entries * sizeof(u32),
++			  slot->ttb_va, slot->ttb_pa);
++	slot->ttb_va = NULL;
++	slot->entries = 0;
++	slot->tbu = -1;
++}
++
++/*
++ * Give a plane its device address: the plain DMA address when the
++ * backing pages ended up contiguous, otherwise a TBU window.  Called
++ * from buf_prepare, i.e. process context with the queue lock held.
++ */
++static int k1jpeg_mmu_map_plane(struct k1jpeg_dev *dev, struct vb2_buffer *vb,
++				unsigned int plane, struct sg_table *sgt,
++				struct k1jpeg_buffer *buf)
++{
++	unsigned int queue_base = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
++				  0 : K1JPEG_CAPTURE_SLOT_BASE;
++	struct k1jpeg_slot *slot = &buf->slot[plane];
++	unsigned int pages, entry = 0, tbu, total = 0;
++	struct scatterlist *sg;
++	unsigned int i;
++	int ret = 0;
++
++	slot->tbu = -1;
++
++	/*
++	 * Physically contiguous planes below 4 GiB are handed to the
++	 * core as-is and the TBU is not involved at all; the core has
++	 * no 64-bit addressing, so anything higher needs a window.
++	 */
++	if (sgt->nents == 1 && sg_dma_address(sgt->sgl) < SZ_4G) {
++		buf->dev_addr[plane] = sg_dma_address(sgt->sgl);
++		return 0;
++	}
++
++	/*
++	 * The scatterlist covers the buffer rounded up to whole pages;
++	 * that, not the plane size, is how many entries the window needs.
++	 */
++	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
++		if (!IS_ALIGNED(sg_dma_address(sg) | sg_dma_len(sg), SZ_4K)) {
++			dma_addr_t pa = sg_dma_address(sg);
++
++			dev_dbg(dev->dev,
++				"plane %u segment %pa/%u not page aligned\n",
++				plane, &pa, sg_dma_len(sg));
++			return -EINVAL;
++		}
++		total += sg_dma_len(sg);
++	}
++
++	pages = total / SZ_4K;
++	if (!pages || pages > JPU_VA_STEP / SZ_4K)
++		return -E2BIG;
++
++	tbu = queue_base + vb->index * K1JPEG_MAX_PLANES + plane;
++	if (tbu >= JPU_TBU_NUM || test_and_set_bit(tbu, dev->slot_map))
++		return -ENOSPC;
++
++	slot->ttb_va = dma_alloc_coherent(dev->dev, pages * sizeof(u32),
++					  &slot->ttb_pa, GFP_KERNEL);
++	if (!slot->ttb_va) {
++		ret = -ENOMEM;
++		goto err_slot;
++	}
++
++	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
++		dma_addr_t pa = sg_dma_address(sg);
++		unsigned int len = sg_dma_len(sg);
++
++		for (; len; len -= SZ_4K, pa += SZ_4K) {
++			if (entry == pages) {
++				ret = -E2BIG;
++				goto err_ttb;
++			}
++			slot->ttb_va[entry++] = FIELD_GET(JPU_TTB_PADDR_MASK,
++							  pa);
++		}
++	}
++
++	slot->entries = entry;
++	slot->tbu = tbu;
++
++	k1jpeg_write(dev, JPU_MMU_TTBLR(tbu), lower_32_bits(slot->ttb_pa));
++	k1jpeg_write(dev, JPU_MMU_TTBHR(tbu), upper_32_bits(slot->ttb_pa));
++	k1jpeg_write(dev, JPU_MMU_TCR0(tbu),
++		     JPU_TCR0_EN | JPU_TCR0_PRELOAD |
++		     ((entry - 1) << JPU_TCR0_SIZE_SHIFT));
++	k1jpeg_write(dev, JPU_MMU_TRI, 1);
++
++	buf->dev_addr[plane] = (dma_addr_t)JPU_VA_BASE +
++			       (dma_addr_t)tbu * JPU_VA_STEP;
++
++	return 0;
++
++err_ttb:
++	dma_free_coherent(dev->dev, pages * sizeof(u32),
++			  slot->ttb_va, slot->ttb_pa);
++	slot->ttb_va = NULL;
++err_slot:
++	clear_bit(tbu, dev->slot_map);
++	return ret;
++}
++
++static void k1jpeg_buf_unmap_all(struct k1jpeg_dev *dev,
++				 struct k1jpeg_buffer *buf)
++{
++	unsigned int i;
++
++	for (i = 0; i < K1JPEG_MAX_PLANES; i++) {
++		if (buf->slot[i].tbu >= 0)
++			clear_bit(buf->slot[i].tbu, dev->slot_map);
++		k1jpeg_mmu_unmap_plane(dev, &buf->slot[i]);
++	}
++}
++
++/* ------------------------------------------------------------------------
++ * vb2 operations
++ * ------------------------------------------------------------------------
++ */
++
++static int k1jpeg_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
++			      unsigned int *nplanes, unsigned int sizes[],
++			      struct device *alloc_devs[])
++{
++	struct k1jpeg_ctx *ctx = vb2_get_drv_priv(vq);
++	struct k1jpeg_q_data *q = k1jpeg_q_data_from_type(ctx, vq->type);
++	unsigned int i;
++
++	if (*nplanes) {
++		if (*nplanes != q->fmt->num_planes)
++			return -EINVAL;
++		for (i = 0; i < *nplanes; i++)
++			if (sizes[i] < q->plane_sizes[i])
++				return -EINVAL;
++		return 0;
++	}
++
++	*nbuffers = min(*nbuffers, (unsigned int)K1JPEG_MAX_BUFFERS);
++	*nplanes = q->fmt->num_planes;
++	for (i = 0; i < *nplanes; i++)
++		sizes[i] = q->plane_sizes[i];
++
++	return 0;
++}
++
++static int k1jpeg_buf_prepare(struct vb2_buffer *vb)
++{
++	struct k1jpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct k1jpeg_dev *dev = ctx->dev;
++	struct k1jpeg_buffer *buf = vb_to_buf(vb);
++	unsigned int i;
++
++	k1jpeg_buf_unmap_all(dev, buf);
++
++	for (i = 0; i < vb->num_planes; i++) {
++		struct sg_table *sgt = vb2_dma_sg_plane_desc(vb, i);
++		int ret;
++
++		if (!sgt)
++			return -EINVAL;
++		ret = k1jpeg_mmu_map_plane(dev, vb, i, sgt, buf);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static void k1jpeg_buf_cleanup(struct vb2_buffer *vb)
++{
++	struct k1jpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	k1jpeg_buf_unmap_all(ctx->dev, vb_to_buf(vb));
++}
++
++static void k1jpeg_buf_queue(struct vb2_buffer *vb)
++{
++	struct k1jpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
++
++	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
++}
++
++static const struct vb2_ops k1jpeg_vb2_ops = {
++	.queue_setup		= k1jpeg_queue_setup,
++	.buf_prepare		= k1jpeg_buf_prepare,
++	.buf_cleanup		= k1jpeg_buf_cleanup,
++	.buf_queue		= k1jpeg_buf_queue,
++};
++
++static int k1jpeg_queue_init(void *priv, struct vb2_queue *src_vq,
++			     struct vb2_queue *dst_vq)
++{
++	struct k1jpeg_ctx *ctx = priv;
++	int ret;
++
++	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++	src_vq->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
++	src_vq->drv_priv = ctx;
++	src_vq->ops = &k1jpeg_vb2_ops;
++	src_vq->mem_ops = &vb2_dma_sg_memops;
++	src_vq->buf_struct_size = sizeof(struct k1jpeg_buffer);
++	src_vq->max_num_buffers = K1JPEG_MAX_BUFFERS;
++	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	src_vq->lock = &ctx->dev->mutex;
++	src_vq->dev = ctx->dev->v4l2_dev.dev;
++
++	ret = vb2_queue_init(src_vq);
++	if (ret)
++		return ret;
++
++	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++	dst_vq->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
++	dst_vq->drv_priv = ctx;
++	dst_vq->ops = &k1jpeg_vb2_ops;
++	dst_vq->mem_ops = &vb2_dma_sg_memops;
++	dst_vq->buf_struct_size = sizeof(struct k1jpeg_buffer);
++	dst_vq->max_num_buffers = K1JPEG_MAX_BUFFERS;
++	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst_vq->lock = &ctx->dev->mutex;
++	dst_vq->dev = ctx->dev->v4l2_dev.dev;
++
++	return vb2_queue_init(dst_vq);
++}
++
++/* ------------------------------------------------------------------------
++ * Formats
++ * ------------------------------------------------------------------------
++ */
++
++static void k1jpeg_calc_q_data(struct k1jpeg_q_data *q,
++			       const struct k1jpeg_fmt *fmt,
++			       unsigned int width, unsigned int height)
++{
++	unsigned int y_stride = round_up(width, 16);
++	unsigned int c_stride = round_up(width / 2, 16);
++
++	q->fmt = fmt;
++	q->width = width;
++	q->height = height;
++	memset(q->plane_sizes, 0, sizeof(q->plane_sizes));
++
++	if (k1jpeg_fmt_is_bitstream(fmt)) {
++		q->plane_sizes[0] = max(width * height * 2u, 1u << 20);
++		return;
++	}
++
++	switch (fmt->pixelformat) {
++	case V4L2_PIX_FMT_YUV420M:
++		q->plane_sizes[0] = y_stride * height;
++		q->plane_sizes[1] = c_stride * height / 2;
++		q->plane_sizes[2] = c_stride * height / 2;
++		break;
++	case V4L2_PIX_FMT_YUYV:
++	case V4L2_PIX_FMT_UYVY:
++		q->plane_sizes[0] = y_stride * 2 * height;
++		break;
++	default: /* NV12 / NV21 */
++		q->plane_sizes[0] = y_stride * height;
++		q->plane_sizes[1] = y_stride * height / 2;
++		break;
++	}
++}
++
++static void k1jpeg_fill_pix_mp(const struct k1jpeg_q_data *q,
++			       struct v4l2_format *f)
++{
++	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
++	unsigned int i;
++
++	memset(pix, 0, sizeof(*pix));
++	pix->width = q->width;
++	pix->height = q->height;
++	pix->pixelformat = q->fmt->pixelformat;
++	pix->field = V4L2_FIELD_NONE;
++	pix->colorspace = V4L2_COLORSPACE_JPEG;
++	pix->num_planes = q->fmt->num_planes;
++	for (i = 0; i < pix->num_planes; i++) {
++		pix->plane_fmt[i].sizeimage = q->plane_sizes[i];
++		if (i == 2)
++			pix->plane_fmt[i].bytesperline =
++				round_up(q->width / 2, 16);
++		else
++			pix->plane_fmt[i].bytesperline = round_up(q->width, 16);
++	}
++}
++
++static int k1jpeg_try_fmt_mplane(struct file *file, void *fh,
++				 struct v4l2_format *f)
++{
++	struct k1jpeg_ctx *ctx = fh_to_ctx(fh);
++	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
++	struct k1jpeg_q_data *q = k1jpeg_q_data_from_type(ctx, f->type);
++	const struct k1jpeg_fmt *fmt;
++	struct k1jpeg_q_data candidate = {};
++	bool output = V4L2_TYPE_IS_OUTPUT(f->type);
++
++	fmt = k1jpeg_fmt_by_fourcc(pix->pixelformat);
++	if (!fmt)
++		fmt = q->fmt;
++
++	if (k1jpeg_fmt_is_bitstream(fmt) == output)
++		return -EINVAL;
++
++	/* The JPEG stream geometry always follows the OUTPUT side. */
++	if (!output) {
++		struct k1jpeg_q_data *out = &ctx->q_data[K1JPEG_Q_OUT];
++
++		pix->width = out->width;
++		pix->height = out->height;
++	}
++
++	pix->width = clamp(pix->width, 16U, (unsigned int)K1JPEG_WIDTH_LIMIT);
++	pix->height = clamp(pix->height, 16U,
++			    (unsigned int)K1JPEG_HEIGHT_LIMIT);
++	pix->num_planes = fmt->num_planes;
++
++	k1jpeg_calc_q_data(&candidate, fmt, pix->width, pix->height);
++	k1jpeg_fill_pix_mp(&candidate, f);
++
++	return 0;
++}
++
++static int k1jpeg_s_fmt_mplane(struct file *file, void *fh,
++			       struct v4l2_format *f)
++{
++	struct k1jpeg_ctx *ctx = fh_to_ctx(fh);
++	struct vb2_queue *vq;
++	struct k1jpeg_q_data *q = k1jpeg_q_data_from_type(ctx, f->type);
++	struct k1jpeg_q_data candidate = {};
++	const struct k1jpeg_fmt *fmt;
++	int ret;
++
++	if (!k1jpeg_fmt_by_fourcc(f->fmt.pix_mp.pixelformat))
++		return -EINVAL;
++
++	ret = k1jpeg_try_fmt_mplane(file, fh, f);
++	if (ret)
++		return ret;
++
++	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	fmt = k1jpeg_fmt_by_fourcc(f->fmt.pix_mp.pixelformat);
++	k1jpeg_calc_q_data(q, fmt, f->fmt.pix_mp.width, f->fmt.pix_mp.height);
++
++	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
++		const struct k1jpeg_fmt *jpeg =
++			k1jpeg_fmt_by_fourcc(V4L2_PIX_FMT_JPEG);
++
++		k1jpeg_calc_q_data(&candidate, jpeg, f->fmt.pix_mp.width,
++				   f->fmt.pix_mp.height);
++		ctx->q_data[K1JPEG_Q_CAP] = candidate;
++	}
++
++	return 0;
++}
++
++static int k1jpeg_g_fmt_mplane(struct file *file, void *fh,
++			       struct v4l2_format *f)
++{
++	struct k1jpeg_ctx *ctx = fh_to_ctx(fh);
++	struct k1jpeg_q_data *q = k1jpeg_q_data_from_type(ctx, f->type);
++
++	k1jpeg_fill_pix_mp(q, f);
++
++	return 0;
++}
++
++static int k1jpeg_enum_fmt_mplane(struct file *file, void *priv,
++				  struct v4l2_fmtdesc *f)
++{
++	const struct k1jpeg_fmt *fmt = NULL;
++	unsigned int i, n = 0;
++	bool out = V4L2_TYPE_IS_OUTPUT(f->type);
++
++	for (i = 0; i < K1JPEG_NR_FORMATS; i++) {
++		if (k1jpeg_fmt_is_bitstream(&k1jpeg_formats[i]) == out)
++			continue;
++		if (n++ == f->index) {
++			fmt = &k1jpeg_formats[i];
++			break;
++		}
++	}
++	if (!fmt)
++		return -EINVAL;
++
++	memset(f->reserved, 0, sizeof(f->reserved));
++	f->pixelformat = fmt->pixelformat;
++	f->flags = 0;
++	strscpy(f->description, fmt->name, sizeof(f->description));
++
++	return 0;
++}
++
++static int k1jpeg_enum_framesizes(struct file *file, void *priv,
++				  struct v4l2_frmsizeenum *f)
++{
++	if (f->index || !k1jpeg_fmt_by_fourcc(f->pixel_format))
++		return -EINVAL;
++
++	f->type = V4L2_FRMSIZE_TYPE_STEPWISE;
++	f->stepwise.min_width = 16;
++	f->stepwise.min_height = 16;
++	f->stepwise.max_width = K1JPEG_WIDTH_LIMIT;
++	f->stepwise.max_height = K1JPEG_HEIGHT_LIMIT;
++	f->stepwise.step_width = 2;
++	f->stepwise.step_height = 2;
++
++	return 0;
++}
++
++static int k1jpeg_g_jpegcomp(struct file *file, void *fh,
++			     struct v4l2_jpegcompression *a)
++{
++	struct k1jpeg_ctx *ctx = fh_to_ctx(fh);
++
++	*a = ctx->jpegc;
++
++	return 0;
++}
++
++static int k1jpeg_s_jpegcomp(struct file *file, void *fh,
++			     const struct v4l2_jpegcompression *a)
++{
++	struct k1jpeg_ctx *ctx = fh_to_ctx(fh);
++
++	/* We only honour the quality knob; reject anything else set. */
++	if (a->APPn || a->APP_len || a->COM_len ||
++	    a->jpeg_markers != (V4L2_JPEG_MARKER_DHT | V4L2_JPEG_MARKER_DQT))
++		return -EINVAL;
++	if (!a->quality || a->quality > 100)
++		return -EINVAL;
++
++	ctx->jpegc.quality = a->quality;
++
++	return 0;
++}
++
++/* ------------------------------------------------------------------------
++ * Encode job handling
++ * ------------------------------------------------------------------------
++ */
++
++static void k1jpeg_start(struct k1jpeg_dev *dev, struct k1jpeg_ctx *ctx,
++			 struct k1jpeg_buffer *src, struct k1jpeg_buffer *dst)
++{
++	struct k1jpeg_q_data *out = &ctx->q_data[K1JPEG_Q_OUT];
++	struct k1jpeg_q_data *cap = &ctx->q_data[K1JPEG_Q_CAP];
++	unsigned int y_stride = round_up(out->width, 16);
++	unsigned int c_stride = round_up(out->width / 2, 16);
++	const struct k1jpeg_fmt *fmt = out->fmt;
++	dma_addr_t strm = dst->dev_addr[0];
++	u32 ctrl;
++
++	k1jpeg_sw_reset(dev);
++	k1jpeg_upload_tables(dev, &ctx->jpegc);
++
++	ctrl = FIELD_PREP(JPU_PIC_CTRL_FMT_MASK, fmt->fmt_field) |
++	       FIELD_PREP(JPU_PIC_CTRL_SUBS_MASK, fmt->subs) |
++	       FIELD_PREP(JPU_PIC_CTRL_CINT_MASK, fmt->cint);
++	k1jpeg_write(dev, JPU_PIC_CTRL, ctrl);
++	k1jpeg_write(dev, JPU_PIC_SIZE,
++		     FIELD_PREP(GENMASK(27, 16), out->height - 1) |
++		     FIELD_PREP(GENMASK(11, 0), out->width - 1));
++
++	k1jpeg_write(dev, JPU_DPB_CONFIG, 0);
++	k1jpeg_write(dev, JPU_DPB_BASE00, lower_32_bits(src->dev_addr[0]));
++	k1jpeg_write(dev, JPU_DPB_BASE01,
++		     fmt->num_planes > 1 ?
++		     lower_32_bits(src->dev_addr[1]) : 0);
++	k1jpeg_write(dev, JPU_DPB_BASE02,
++		     fmt->num_planes > 2 ?
++		     lower_32_bits(src->dev_addr[2]) : 0);
++	k1jpeg_write(dev, JPU_DPB_YSTRIDE, y_stride);
++	k1jpeg_write(dev, JPU_DPB_CSTRIDE,
++		     fmt->num_planes == 1 ? 0 :
++		     (fmt->pixelformat == V4L2_PIX_FMT_YUV420M ? c_stride :
++								 y_stride));
++
++	/* Bitstream ring buffer; the BBC wraps the GBU FIFO over it. */
++	k1jpeg_write(dev, JPU_BBC_COMMAND, JPU_BBC_CMD_HALT);
++	k1jpeg_write(dev, JPU_BBC_BAS_ADDR, lower_32_bits(strm));
++	k1jpeg_write(dev, JPU_BBC_END_ADDR,
++		     lower_32_bits(strm + cap->plane_sizes[0] - 1));
++	k1jpeg_write(dev, JPU_BBC_WR_PTR, 0);
++	k1jpeg_write(dev, JPU_BBC_RD_PTR, 0);
++	k1jpeg_write(dev, JPU_BBC_CTRL, 0);
++	k1jpeg_write(dev, JPU_BBC_STRM_CTRL, 0);
++	k1jpeg_write(dev, JPU_GBU_CTRL, 0);
++	k1jpeg_write(dev, JPU_BBC_COMMAND, JPU_BBC_CMD_RUN);
++
++	k1jpeg_write(dev, JPU_INTR_MASK,
++		     ~(JPU_INT_DONE | JPU_INT_ERROR | JPU_INT_OVERFLOW |
++		       JPU_INT_BITBUF) & JPU_INT_ALL);
++	k1jpeg_write(dev, JPU_PIC_START, JPU_PIC_START_ENC);
++}
++
++/*
++ * Retire the running job.  Called with irqlock held; returns the context
++ * the job belonged to, or NULL when none was running.  The caller must
++ * then call v4l2_m2m_job_finish() for that context with the lock dropped:
++ * it can run the next job inline, which would take irqlock again.
++ */
++static struct k1jpeg_ctx *k1jpeg_end_current(struct k1jpeg_dev *dev, bool error)
++{
++	struct vb2_v4l2_buffer *dst = dev->curr_dst;
++	struct vb2_v4l2_buffer *src = dev->curr_src;
++	struct k1jpeg_ctx *ctx = dev->curr_ctx;
++
++	dev->curr_ctx = NULL;
++	dev->curr_src = NULL;
++	dev->curr_dst = NULL;
++
++	if (!ctx)
++		return NULL;
++
++	if (dst && error) {
++		dst->flags |= V4L2_BUF_FLAG_ERROR;
++		dst->vb2_buf.planes[0].bytesused = 0;
++	}
++
++	if (src)
++		v4l2_m2m_buf_done(src, error ? VB2_BUF_STATE_ERROR :
++					      VB2_BUF_STATE_DONE);
++	if (dst)
++		v4l2_m2m_buf_done(dst, error ? VB2_BUF_STATE_ERROR :
++					      VB2_BUF_STATE_DONE);
++
++	return ctx;
++}
++
++static void k1jpeg_end_job(struct k1jpeg_dev *dev, struct k1jpeg_ctx *ctx)
++{
++	if (ctx)
++		v4l2_m2m_job_finish(dev->m2m_dev, ctx->fh.m2m_ctx);
++}
++
++static void k1jpeg_device_run(void *priv)
++{
++	struct k1jpeg_ctx *ctx = priv;
++	struct k1jpeg_dev *dev = ctx->dev;
++	struct vb2_v4l2_buffer *src, *dst;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->irqlock, flags);
++	if (WARN_ON(dev->curr_ctx)) {
++		spin_unlock_irqrestore(&dev->irqlock, flags);
++		return;
++	}
++
++	src = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++	if (WARN_ON(!src || !dst)) {
++		if (src)
++			v4l2_m2m_buf_done(src, VB2_BUF_STATE_QUEUED);
++		if (dst)
++			v4l2_m2m_buf_done(dst, VB2_BUF_STATE_QUEUED);
++		spin_unlock_irqrestore(&dev->irqlock, flags);
++		return;
++	}
++
++	v4l2_m2m_buf_copy_metadata(src, dst);
++
++	dev->curr_ctx = ctx;
++	dev->curr_src = src;
++	dev->curr_dst = dst;
++
++	k1jpeg_start(dev, ctx, vb_to_buf(&src->vb2_buf),
++		     vb_to_buf(&dst->vb2_buf));
++
++	mod_timer(&dev->timer, jiffies + msecs_to_jiffies(K1JPEG_TIMEOUT_MS));
++	spin_unlock_irqrestore(&dev->irqlock, flags);
++}
++
++static void k1jpeg_job_abort(void *priv)
++{
++	struct k1jpeg_ctx *ctx = priv;
++	struct k1jpeg_dev *dev = ctx->dev;
++	struct k1jpeg_ctx *ended = NULL;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->irqlock, flags);
++	if (dev->curr_ctx == ctx) {
++		timer_delete(&dev->timer);
++		k1jpeg_sw_reset(dev);
++		ended = k1jpeg_end_current(dev, true);
++	}
++	spin_unlock_irqrestore(&dev->irqlock, flags);
++
++	k1jpeg_end_job(dev, ended);
++}
++
++static void k1jpeg_timeout(struct timer_list *t)
++{
++	schedule_work(&container_of(t, struct k1jpeg_dev, timer)->timeout_work);
++}
++
++static void k1jpeg_timeout_work(struct work_struct *work)
++{
++	struct k1jpeg_dev *dev = container_of(work, struct k1jpeg_dev,
++					      timeout_work);
++	struct k1jpeg_ctx *ended;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->irqlock, flags);
++	if (!dev->curr_ctx) {
++		spin_unlock_irqrestore(&dev->irqlock, flags);
++		return;
++	}
++	dev_err_ratelimited(dev->dev, "encode timed out, resetting core\n");
++	k1jpeg_sw_reset(dev);
++	ended = k1jpeg_end_current(dev, true);
++	spin_unlock_irqrestore(&dev->irqlock, flags);
++
++	k1jpeg_end_job(dev, ended);
++}
++
++static irqreturn_t k1jpeg_irq(int irq, void *dev_id)
++{
++	struct k1jpeg_dev *dev = dev_id;
++	struct k1jpeg_ctx *ended = NULL;
++	unsigned long flags;
++	u32 status, bytes;
++	bool error;
++	bool handled = false;
++
++	status = k1jpeg_read(dev, JPU_PIC_STATUS);
++	if (status & JPU_INT_ALL) {
++		k1jpeg_write(dev, JPU_PIC_STATUS, status);
++		handled = true;
++	}
++	if (k1jpeg_read(dev, JPU_MMU_IRQ_STATUS)) {
++		k1jpeg_mmu_fault(dev);
++		handled = true;
++	}
++
++	if (!handled)
++		return IRQ_NONE;
++
++	spin_lock_irqsave(&dev->irqlock, flags);
++	if (!dev->curr_ctx || !(status & JPU_INT_ALL)) {
++		spin_unlock_irqrestore(&dev->irqlock, flags);
++		return IRQ_HANDLED;
++	}
++
++	timer_delete(&dev->timer);
++	k1jpeg_write(dev, JPU_BBC_FLUSH_CMD, 0);
++	bytes = k1jpeg_read(dev, JPU_GBU_BCNT);
++
++	error = !(status & JPU_INT_DONE);
++	if (!error) {
++		struct vb2_buffer *vb = &dev->curr_dst->vb2_buf;
++		unsigned int max = vb2_plane_size(vb, 0);
++
++		vb->planes[0].bytesused = min(bytes, max);
++	}
++	ended = k1jpeg_end_current(dev, error);
++	spin_unlock_irqrestore(&dev->irqlock, flags);
++
++	k1jpeg_end_job(dev, ended);
++
++	return IRQ_HANDLED;
++}
++
++static const struct v4l2_m2m_ops k1jpeg_m2m_ops = {
++	.device_run	= k1jpeg_device_run,
++	.job_abort	= k1jpeg_job_abort,
++};
++
++/* ------------------------------------------------------------------------
++ * File operations
++ * ------------------------------------------------------------------------
++ */
++
++static int k1jpeg_open(struct file *filp)
++{
++	struct video_device *vfd = video_devdata(filp);
++	struct k1jpeg_dev *dev = video_drvdata(filp);
++	struct k1jpeg_ctx *ctx;
++	int ret;
++
++	ctx = kzalloc_obj(*ctx);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->dev = dev;
++	k1jpeg_calc_q_data(&ctx->q_data[K1JPEG_Q_OUT],
++			   k1jpeg_fmt_by_fourcc(V4L2_PIX_FMT_NV12),
++			   1920, 1080);
++	k1jpeg_calc_q_data(&ctx->q_data[K1JPEG_Q_CAP],
++			   k1jpeg_fmt_by_fourcc(V4L2_PIX_FMT_JPEG),
++			   1920, 1080);
++	ctx->jpegc.quality = K1JPEG_DEFAULT_QUALITY;
++	ctx->jpegc.jpeg_markers = V4L2_JPEG_MARKER_DHT | V4L2_JPEG_MARKER_DQT;
++
++	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(dev->m2m_dev, ctx,
++					    k1jpeg_queue_init);
++	if (IS_ERR(ctx->fh.m2m_ctx)) {
++		ret = PTR_ERR(ctx->fh.m2m_ctx);
++		goto err_free;
++	}
++
++	v4l2_fh_init(&ctx->fh, vfd);
++	v4l2_fh_add(&ctx->fh, filp);
++
++	return 0;
++
++err_free:
++	kfree(ctx);
++	return ret;
++}
++
++static int k1jpeg_release(struct file *filp)
++{
++	struct k1jpeg_ctx *ctx = fh_to_ctx(file_to_v4l2_fh(filp));
++
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	v4l2_fh_del(&ctx->fh, filp);
++	v4l2_fh_exit(&ctx->fh);
++	kfree(ctx);
++
++	return 0;
++}
++
++static const struct v4l2_file_operations k1jpeg_fops = {
++	.owner		= THIS_MODULE,
++	.open		= k1jpeg_open,
++	.release	= k1jpeg_release,
++	.poll		= v4l2_m2m_fop_poll,
++	.unlocked_ioctl	= video_ioctl2,
++	.mmap		= v4l2_m2m_fop_mmap,
++};
++
++static int k1jpeg_querycap(struct file *file, void *priv,
++			   struct v4l2_capability *cap)
++{
++	struct k1jpeg_dev *dev = video_drvdata(file);
++
++	strscpy(cap->driver, K1JPEG_NAME, sizeof(cap->driver));
++	strscpy(cap->card, "SpacemiT K1 JPEG", sizeof(cap->card));
++	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s",
++		 dev_name(dev->dev));
++
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops k1jpeg_ioctl_ops = {
++	.vidioc_reqbufs		= v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf	= v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf		= v4l2_m2m_ioctl_qbuf,
++	.vidioc_dqbuf		= v4l2_m2m_ioctl_dqbuf,
++	.vidioc_prepare_buf	= v4l2_m2m_ioctl_prepare_buf,
++	.vidioc_create_bufs	= v4l2_m2m_ioctl_create_bufs,
++	.vidioc_remove_bufs	= v4l2_m2m_ioctl_remove_bufs,
++	.vidioc_expbuf		= v4l2_m2m_ioctl_expbuf,
++	.vidioc_streamon	= v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff	= v4l2_m2m_ioctl_streamoff,
++
++	.vidioc_enum_fmt_vid_cap	= k1jpeg_enum_fmt_mplane,
++	.vidioc_enum_fmt_vid_out	= k1jpeg_enum_fmt_mplane,
++	.vidioc_g_fmt_vid_cap_mplane	= k1jpeg_g_fmt_mplane,
++	.vidioc_g_fmt_vid_out_mplane	= k1jpeg_g_fmt_mplane,
++	.vidioc_s_fmt_vid_cap_mplane	= k1jpeg_s_fmt_mplane,
++	.vidioc_s_fmt_vid_out_mplane	= k1jpeg_s_fmt_mplane,
++	.vidioc_try_fmt_vid_cap_mplane	= k1jpeg_try_fmt_mplane,
++	.vidioc_try_fmt_vid_out_mplane	= k1jpeg_try_fmt_mplane,
++	.vidioc_enum_framesizes		= k1jpeg_enum_framesizes,
++
++	.vidioc_g_jpegcomp	= k1jpeg_g_jpegcomp,
++	.vidioc_s_jpegcomp	= k1jpeg_s_jpegcomp,
++
++	.vidioc_querycap	= k1jpeg_querycap,
++};
++
++/* ------------------------------------------------------------------------
++ * Platform driver
++ * ------------------------------------------------------------------------
++ */
++
++static int k1jpeg_probe(struct platform_device *pdev)
++{
++	struct k1jpeg_dev *dev;
++	struct video_device *vfd;
++	int ret;
++
++	dev = devm_kzalloc(&pdev->dev, sizeof(*dev), GFP_KERNEL);
++	if (!dev)
++		return -ENOMEM;
++
++	dev->dev = &pdev->dev;
++	spin_lock_init(&dev->irqlock);
++
++	dev->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(dev->regs))
++		return PTR_ERR(dev->regs);
++
++	dev->irq = platform_get_irq(pdev, 0);
++	if (dev->irq < 0)
++		return dev->irq;
++
++	dev->nclocks = devm_clk_bulk_get_all(&pdev->dev, &dev->clocks);
++	if (dev->nclocks < 0)
++		return dev_err_probe(&pdev->dev, dev->nclocks,
++				     "failed to get clocks\n");
++
++	dev->resets = devm_reset_control_array_get_exclusive(&pdev->dev);
++	if (IS_ERR(dev->resets))
++		return dev_err_probe(&pdev->dev, PTR_ERR(dev->resets),
++				     "failed to get resets\n");
++
++	ret = reset_control_deassert(dev->resets);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to deassert resets\n");
++
++	ret = clk_bulk_prepare_enable(dev->nclocks, dev->clocks);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to enable clocks\n");
++
++	mutex_init(&dev->mutex);
++	INIT_WORK(&dev->timeout_work, k1jpeg_timeout_work);
++	timer_setup(&dev->timer, k1jpeg_timeout, 0);
++
++	ret = v4l2_device_register(&pdev->dev, &dev->v4l2_dev);
++	if (ret)
++		goto err_clocks;
++
++	dev->m2m_dev = v4l2_m2m_init(&k1jpeg_m2m_ops);
++	if (IS_ERR(dev->m2m_dev)) {
++		ret = PTR_ERR(dev->m2m_dev);
++		goto err_v4l2;
++	}
++
++	vfd = &dev->vdev;
++	vfd->release = video_device_release_empty;
++	vfd->fops = &k1jpeg_fops;
++	vfd->ioctl_ops = &k1jpeg_ioctl_ops;
++	vfd->v4l2_dev = &dev->v4l2_dev;
++	vfd->lock = &dev->mutex;
++	vfd->vfl_dir = VFL_DIR_M2M;
++	vfd->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
++	snprintf(vfd->name, sizeof(vfd->name), "%s", K1JPEG_NAME);
++	video_set_drvdata(vfd, dev);
++
++	ret = video_register_device(vfd, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_m2m;
++
++	platform_set_drvdata(pdev, dev);
++
++	k1jpeg_mmu_init(dev);
++
++	ret = devm_request_irq(&pdev->dev, dev->irq, k1jpeg_irq, 0,
++			       K1JPEG_NAME, dev);
++	if (ret)
++		goto err_video;
++
++	dev_info(&pdev->dev, "JPEG encoder registered as %s\n",
++		 video_device_node_name(vfd));
++
++	return 0;
++
++err_video:
++	video_unregister_device(vfd);
++err_m2m:
++	v4l2_m2m_release(dev->m2m_dev);
++err_v4l2:
++	v4l2_device_unregister(&dev->v4l2_dev);
++err_clocks:
++	clk_bulk_disable_unprepare(dev->nclocks, dev->clocks);
++	return ret;
++}
++
++static void k1jpeg_remove(struct platform_device *pdev)
++{
++	struct k1jpeg_dev *dev = platform_get_drvdata(pdev);
++
++	video_unregister_device(&dev->vdev);
++	v4l2_m2m_release(dev->m2m_dev);
++	v4l2_device_unregister(&dev->v4l2_dev);
++	timer_delete_sync(&dev->timer);
++	cancel_work_sync(&dev->timeout_work);
++	clk_bulk_disable_unprepare(dev->nclocks, dev->clocks);
++}
++
++static const struct of_device_id k1jpeg_of_match[] = {
++	{ .compatible = "spacemit,k1-jpeg" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, k1jpeg_of_match);
++
++static struct platform_driver k1jpeg_driver = {
++	.probe	= k1jpeg_probe,
++	.remove	= k1jpeg_remove,
++	.driver	= {
++		.name		= K1JPEG_NAME,
++		.of_match_table	= k1jpeg_of_match,
++		.pm		= NULL,
++	},
++};
++module_platform_driver(k1jpeg_driver);
++
++MODULE_DESCRIPTION("SpacemiT K1 JPEG encoder V4L2 M2M driver");
++MODULE_AUTHOR("The UFlinux project");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/spacemit/k1-jpeg/k1-jpeg-regs.h b/drivers/media/platform/spacemit/k1-jpeg/k1-jpeg-regs.h
+new file mode 100644
+index 000000000..e684376a4
+--- /dev/null
++++ b/drivers/media/platform/spacemit/k1-jpeg/k1-jpeg-regs.h
+@@ -0,0 +1,173 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Register definitions for the SpacemiT K1 JPEG codec (JPU).
++ *
++ * The K1 multimedia JPEG encode core is a Chipidea/VeriSilicon NetMedia
++ * JPU.  The register offsets below are taken verbatim from the SpacemiT
++ * vendor tree (drivers/soc/ky/jpu/regdefine.h in the Kylin 6.6 tree);
++ * that file is identical to the register map of the same IP found on the
++ * Freescale i.MX6, which is driven by the (since removed) staging
++ * driver psdm-jpu and by Freescale's mxc_jpu.  On top of that core the
++ * K1 adds a local MMU (TBU) block at 0x500 which is not present on
++ * i.MX6.
++ *
++ * The vendor kernel never programmed the encode pipeline itself: a
++ * closed-source userspace library did that through /dev/jpu0.  The bit
++ * layouts of the pipeline registers below are therefore reconstructed
++ * from the Chipidea JPU family (mxc_jpu / psdm-jpu) and must be
++ * validated against the SpacemiT JPU manual during hardware bring-up;
++ * every such value is marked with a VQ (validation question) comment.
++ */
++
++#ifndef _K1_JPEG_REGS_H_
++#define _K1_JPEG_REGS_H_
++
++#include <linux/bits.h>
++#include <linux/sizes.h>
++
++/* Picture control / status block */
++#define JPU_PIC_START			0x0000
++#define JPU_PIC_START_DEC		BIT(0)
++#define JPU_PIC_START_ENC		BIT(1)
++#define JPU_PIC_START_SWRESET		BIT(3)
++
++#define JPU_PIC_STATUS			0x0004
++#define JPU_PIC_STATUS_DEC		BIT(0)
++#define JPU_PIC_STATUS_ENC		BIT(1)
++#define JPU_PIC_STATUS_SWRESET		BIT(3)
++/* Same bit positions as the interrupt sources below (active-high). */
++#define JPU_PIC_STATUS_DONE		BIT(0)
++
++#define JPU_PIC_ERRMB			0x0008
++
++#define JPU_PIC_CTRL			0x0010
++#define JPU_PIC_CTRL_DEC		BIT(0)
++#define JPU_PIC_CTRL_ROT_SHIFT		1
++#define JPU_PIC_CTRL_ROT_MASK		GENMASK(2, 1)
++/* Input pixel format selector. VQ: field values from mxc_jpu. */
++#define JPU_PIC_CTRL_FMT_SHIFT		3
++#define JPU_PIC_CTRL_FMT_MASK		GENMASK(5, 3)
++#define  JPU_FMT_RGB565			0
++#define  JPU_FMT_BGR565			1
++#define  JPU_FMT_RGB888			2
++#define  JPU_FMT_BGR888			3
++#define  JPU_FMT_YUV422P		4
++#define  JPU_FMT_YUV422UYVY		5
++#define  JPU_FMT_YUV422YUYV		6
++#define  JPU_FMT_YUV420			7
++/* Chroma subsampling for the planar YUV formats. VQ: from mxc_jpu. */
++#define JPU_PIC_CTRL_SUBS_SHIFT		8
++#define JPU_PIC_CTRL_SUBS_MASK		GENMASK(9, 8)
++#define  JPU_SUBS_444			0
++#define  JPU_SUBS_422			1
++#define  JPU_SUBS_420			2
++#define  JPU_SUBS_400			3
++/* Cb/Cr interleave for planar input: 0 = planar, 1 = CBCR, 2 = CRCB. */
++#define JPU_PIC_CTRL_CINT_SHIFT		10
++#define JPU_PIC_CTRL_CINT_MASK		GENMASK(11, 10)
++
++/* Picture size: height in bits 27:16, width in bits 11:0 (pixels - 1). */
++#define JPU_PIC_SIZE			0x0014
++
++/* Source picture (DPB) configuration */
++#define JPU_DPB_CONFIG			0x0030
++#define JPU_DPB_BASE00			0x0034
++#define JPU_DPB_BASE01			0x0038
++#define JPU_DPB_BASE02			0x003c
++#define JPU_DPB_YSTRIDE			0x0064
++#define JPU_DPB_CSTRIDE			0x0068
++#define JPU_WRESP_CHECK			0x006c
++
++/* Window into the on-chip Huffman table memory */
++#define JPU_HUFF_CTRL			0x0080
++#define JPU_HUFF_ADDR			0x0084
++#define JPU_HUFF_DATA			0x0088
++
++/* Window into the on-chip quantisation matrix memory */
++#define JPU_QMAT_CTRL			0x0090
++#define JPU_QMAT_ADDR			0x0094
++#define JPU_QMAT_DATA			0x0098
++
++/* Shared table-window control bits (HUFF_CTRL and QMAT_CTRL). */
++#define JPU_TBL_CTRL_GO			BIT(31)
++#define JPU_TBL_CTRL_WR			BIT(30)
++#define JPU_TBL_CTRL_SIZE_SHIFT		8
++#define JPU_TBL_CTRL_TABLE_SHIFT	0
++
++#define JPU_INTR_MASK			0x00c0
++
++/* Interrupt sources, as reported in JPU_PIC_STATUS (active-high) and
++ * filtered through JPU_INTR_MASK (active-low: a clear bit enables the
++ * source).  Positions from the vendor tree (enum in jpu.h).
++ */
++#define JPU_INT_DONE			BIT(0)
++#define JPU_INT_ERROR			BIT(1)
++#define JPU_INT_BITBUF			BIT(2)
++#define JPU_INT_OVERFLOW		BIT(3)
++#define JPU_INT_STOP			BIT(8)
++#define JPU_INT_ALL			GENMASK(10, 0)
++
++/* GBU: encoder bitstream unit */
++#define JPU_GBU_CTRL			0x0100
++#define JPU_GBU_BB_STATUS		0x0104
++#define JPU_GBU_BB_BASE			0x0110
++#define JPU_GBU_BB_SIZE			0x0114
++#define JPU_GBU_BCNT			0x0158	/* total encoded bytes */
++
++/* BBC: bitstream buffer controller (ring buffer for the JPEG stream) */
++#define JPU_BBC_END_ADDR		0x0208
++#define JPU_BBC_WR_PTR			0x020c
++#define JPU_BBC_RD_PTR			0x0210
++#define JPU_BBC_DATA_CNT		0x021c
++#define JPU_BBC_COMMAND			0x0220
++#define  JPU_BBC_CMD_RUN		0
++#define  JPU_BBC_CMD_HALT		1
++#define  JPU_BBC_CMD_FREEZE		2
++#define JPU_BBC_BUSY			0x0224
++#define JPU_BBC_CTRL			0x0228
++#define JPU_BBC_BAS_ADDR		0x0230
++#define JPU_BBC_STRM_CTRL		0x0234
++#define JPU_BBC_FLUSH_CMD		0x0238
++
++/* Local MMU (TBU: translation buffer unit), K1-specific block */
++#define JPU_MMU_TRI			0x0400	 /* translation cache trigger */
++
++#define JPU_MMU_BVA_LO			0x0500
++#define JPU_MMU_BVA_HI			0x0504
++#define JPU_MMU_TIMEOUT_VA_LO		0x0508
++#define JPU_MMU_TIMEOUT_VA_HI		0x050c
++#define JPU_MMU_IRQ_STATUS		0x0510
++#define JPU_MMU_IRQ_ENABLE		0x0514
++#define JPU_MMU_TIMEOUT_VALUE		0x0518
++#define JPU_MMU_ERROR_CLEAR		0x051c
++#define JPU_MMU_LAST_VA_LO		0x0520
++#define JPU_MMU_LAST_VA_HI		0x0524
++#define JPU_MMU_LAST_PA_LO		0x0528
++#define JPU_MMU_LAST_PA_HI		0x052c
++#define JPU_MMU_VERSION			0x053c
++#define JPU_MMU_TTBLR(n)		(0x0540 + (n) * 0x20)
++#define JPU_MMU_TTBHR(n)		(0x0544 + (n) * 0x20)
++#define JPU_MMU_TCR0(n)			(0x0548 + (n) * 0x20)
++#define JPU_MMU_TCR1(n)			(0x054c + (n) * 0x20)
++#define JPU_MMU_TBU_STATUS(n)		(0x0550 + (n) * 0x20)
++
++#define JPU_TBU_NUM			32
++/* TCR0: page table entry count minus one in 31:16, preload enable in
++ * bit 2, 64 KiB pages in bit 1, TBU enable in bit 0.  From the vendor
++ * driver (jpu_mmu_post()).
++ */
++#define JPU_TCR0_EN			BIT(0)
++#define JPU_TCR0_PRELOAD		BIT(2)
++#define JPU_TCR0_SIZE_SHIFT		16
++/* TTB page-table entry: 33-bit physical address, 4 KiB pages. */
++#define JPU_TTB_PADDR_MASK		GENMASK(32, 12)
++
++/* Device virtual address space served by the TBU block: each TBU owns
++ * one 32 MiB window, from the vendor driver.
++ */
++#define JPU_VA_BASE			0x80000000
++#define JPU_VA_STEP			SZ_32M
++
++#define JPU_MMU_TIMEOUT_CYCLES		0x80000
++
++#endif /* _K1_JPEG_REGS_H_ */
+-- 
+2.47.3
+

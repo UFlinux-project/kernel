@@ -1,8 +1,8 @@
 From d18845b773077a1a006615b696d7d4891674f23a Mon Sep 17 00:00:00 2001
 From: UFlinux <build@uflinux>
 Date: Fri, 18 Dec 2026 17:53:26 +0000
-Subject: [RV2 patchset 1/4] RISC-V: dts: spacemit: sync K1 and Orange Pi RV2
- with upstream
+Subject: [PATCH 01/26] RISC-V: dts: spacemit: sync K1 and Orange Pi RV2 with
+ upstream
 
 Backport the K1 device-tree work that landed upstream during the 7.4 merge
 window, so the Orange Pi RV2 board description starts from what upstream has

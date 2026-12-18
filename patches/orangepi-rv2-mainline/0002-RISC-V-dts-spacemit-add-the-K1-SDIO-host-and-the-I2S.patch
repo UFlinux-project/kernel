@@ -1,8 +1,8 @@
 From 96302ae3adcd486964b35b11aa8666830a3d83fb Mon Sep 17 00:00:00 2001
 From: UFlinux <build@uflinux>
 Date: Fri, 18 Dec 2026 17:53:27 +0000
-Subject: [RV2 patchset 2/4] RISC-V: dts: spacemit: add the K1 SDIO host and
- the I2S controllers
+Subject: [PATCH 02/26] RISC-V: dts: spacemit: add the K1 SDIO host and the I2S
+ controllers
 
 k1.dtsi describes two of the three SD hosts and no audio at all, which is enough
 for the boards upstream enables today but leaves the K1 without an SDIO slot or
