@@ -301,7 +301,7 @@ counted in port-days rather than rebase-days.
 | 1 upstream parity | not started; needs the board, so nothing here is verified beyond compiling |
 | 2 connectivity | in tree: Wi-Fi, BT, EEPROM MAC, cpufreq, thermal. Untested on hardware |
 | 3 board DTS | done as patches `0001`–`0004`; the vendor's 1193 lines are not all relevant and the rest is deliberate |
-| 4 display | in progress, `drm/ky` → `drivers/gpu/drm/spacemit` |
+| 4 display | done as `drivers/gpu/drm/spacemit`: pipeline, planes, command list, per-plane MMU, DSI host, HDMI. HDMI path enabled, DSI has no panel |
 | 5 GPU | blocked, see below |
 | 6 multimedia | JPU ported in tree as `spacemit,k1-jpeg`; V2D and the VeriSilicon codec get nodes but stay out of tree |
 | 6b camera | stage 1 done: eight commits, CSI-2 PHY/CCIC/VI/ISP/CPP/sensor, nodes disabled |
@@ -325,6 +325,27 @@ without it a timeout is an event that resets nothing. Three vendor behaviours we
 purpose: its restart handler (this board reboots through the P1 PMIC), the in-kernel hrtimer feed
 (the vendor board file disabled it anyway), and the reboot-command buffer for the bootloader (the
 restart driver's job, no caller here). `include/soc/spacemit/k1-syscon.h` gained the APRR offset.
+
+**The display pipeline is in tree and is the largest single port.** `drivers/gpu/drm/ky` is 15 471
+lines over 26 files; the port is 8 299, of which 5 492 are vendor register headers carried over
+unchanged. The pipeline, planes, command-list generator and per-plane MMU are a real port on the
+standard helpers, with `drm_gem_shmem_helper` GEM, `drm_client_setup()` for the in-kernel clients,
+component binding, and the two vendor hardcoded `ioremap()`s turned into named `reg`s. Dropped: the
+writeback engine, `ky_gem.c` (the vendor's own allocator), the sysfs interface, the bootloader
+hand-off, the DPTC driver, tracepoints, the LT8911EXB and LT9711 bridges, and the dynamic mclk and
+bandwidth scaling. Only the HDMI path is enabled, which is what the vendor board file does.
+
+Three things a reviewer will push on, in order of rework cost. The DSI host is not a `drm_bridge`
+and the panel mode arrives through 17 vendor `spacemit,*` properties instead of `panel-timing` plus
+`data-lanes`, which is the weakest part of the set. The HDMI transmitter hardcodes 10 bpp, carries a
+hand-written EDID manufacturer-id quirk list, and retunes its TMDS clock with its own
+`clk_set_rate()` dance instead of a real clock-driver relationship, which reads as board bring-up.
+And the nodes describe no power domains or interconnect paths, because this tree has no binding for
+them yet, and the MIPI-top and CIU windows are described by address rather than by function. Two
+structural limits are worth recording before anyone spends time on them: the driver binds one
+pipeline per display device, and getting to `Reviewed-by` needs a boot test, a bridge plus
+`panel-dsi` conversion, and the vendor colour and scaler blobs replaced by `CTM` and `DEGAMMA_LUT`.
+None of that is a rewrite.
 
 **Multimedia split three ways.** The JPU is a small, self-contained JPEG encoder with no upstream
 equivalent, so it is in tree as `spacemit,k1-jpeg`, a normal V4L2 M2M driver: GStreamer
