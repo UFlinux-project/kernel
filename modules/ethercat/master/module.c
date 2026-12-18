@@ -42,7 +42,7 @@
 
 /****************************************************************************/
 
-static int ec_mac_parse(uint8_t *, const char *, int);
+static __maybe_unused int ec_mac_parse(uint8_t *, const char *, int);
 
 // prototypes for private functions
 int ec_mac_equal(const uint8_t *, const uint8_t *);
@@ -192,11 +192,10 @@ static int ec_probe(struct platform_device *pdev)
         }
     }
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0)
-    class = class_create(THIS_MODULE, "EtherCAT");
-#else
+    /* class_create() lost its module argument in 6.4; the package only builds
+     * against newer kernels, so no LINUX_VERSION_CODE dance here.
+     */
     class = class_create("EtherCAT");
-#endif
     if (IS_ERR(class)) {
         EC_ERR("Failed to create device class.\n");
         ret = PTR_ERR(class);
@@ -240,7 +239,10 @@ out_return:
     return ret;
 }
 
-static int ec_remove(struct platform_device *pdev)
+/* platform_driver::remove became void-returning; .remove_new, which existed
+ * for the transition, is gone again.
+ */
+static void ec_remove(struct platform_device *pdev)
 {
     unsigned int i;
 
@@ -257,7 +259,6 @@ static int ec_remove(struct platform_device *pdev)
         unregister_chrdev_region(device_number, master_count);
 
     EC_INFO("Master module cleaned up.\n");
-    return 0;
 }
 
 /****************************************************************************/
@@ -363,7 +364,12 @@ int ec_mac_is_broadcast(
  *
  * \return 0 on success, else < 0
  */
-static int ec_mac_parse(uint8_t *mac, const char *src, int allow_empty)
+/* Unused since the vendor replaced upstream's module parameters with the
+ * device-tree probe, but kept: it is the parser for the "main_device=00:11:..."
+ * style of the upstream IgH module.  Annotate rather than delete so that the
+ * vendor copy stays complete.
+ */
+static __maybe_unused int ec_mac_parse(uint8_t *mac, const char *src, int allow_empty)
 {
     unsigned int i, value;
     const char *orig = src;

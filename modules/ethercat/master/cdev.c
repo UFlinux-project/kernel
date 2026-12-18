@@ -48,21 +48,13 @@ static int eccdev_release(struct inode *, struct file *);
 static long eccdev_ioctl(struct file *, unsigned int, unsigned long);
 static int eccdev_mmap(struct file *, struct vm_area_struct *);
 
-/** This is the kernel version from which the .fault member of the
- * vm_operations_struct is usable.
+/* The .fault callback of vm_operations_struct takes only a struct vm_fault *
+ * and returns vm_fault_t.  This used to be picked with LINUX_VERSION_CODE
+ * checks for 4.11/4.17; those kernels are far older than the one this package
+ * builds against, so the callbacks are declared the modern way directly.
  */
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 17, 0)
-# define FAULT_RETURN_TYPE int
-#else
-# define FAULT_RETURN_TYPE vm_fault_t
-#endif
-
-static FAULT_RETURN_TYPE eccdev_vma_fault(
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0)
-        struct vm_area_struct *,
-#endif
-        struct vm_fault *);
+static vm_fault_t eccdev_vma_fault(struct vm_fault *);
 
 /****************************************************************************/
 
@@ -227,11 +219,7 @@ int eccdev_mmap(
     EC_MASTER_DBG(priv->cdev->master, 1, "mmap()\n");
 
     vma->vm_ops = &eccdev_vm_ops;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    vm_flags_set(vma, VM_DONTDUMP);
-#else
-    vma->vm_flags |= VM_DONTDUMP; /* Pages will not be swapped out */
-#endif
+    vm_flags_set(vma, VM_DONTDUMP); /* Pages will not be swapped out */
     vma->vm_private_data = priv;
 
     return 0;
@@ -246,16 +234,11 @@ int eccdev_mmap(
  *
  * \return Zero on success, otherwise a negative error code.
  */
-static FAULT_RETURN_TYPE eccdev_vma_fault(
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0)
-        struct vm_area_struct *vma, /**< Virtual memory area. */
-#endif
+static vm_fault_t eccdev_vma_fault(
         struct vm_fault *vmf /**< Fault data. */
         )
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
     struct vm_area_struct *vma = vmf->vma;
-#endif
     unsigned long offset = vmf->pgoff << PAGE_SHIFT;
     ec_cdev_priv_t *priv = (ec_cdev_priv_t *) vma->vm_private_data;
     struct page *page;
