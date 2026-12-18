@@ -319,8 +319,8 @@ def configure(kernel, obj, target, name, kbuild, bbr, gcc=False):
                "-e", "LRU_GEN", "-e", "LRU_GEN_ENABLED", "-e", "SWAP", "-e", "ZSWAP", "-d", "ZSWAP_DEFAULT_ON",
                "-e", "ZSWAP_COMPRESSOR_DEFAULT_ZSTD", "-e", "CRYPTO_LZ4", "-e", "CRYPTO_ZSTD",
                "-m", "ZRAM", "-e", "ZRAM_BACKEND_LZ4", "-e", "ZRAM_BACKEND_ZSTD",
-               "-e", "ZRAM_DEF_COMP_ZSTD", "-m", "F2FS_FS", "-e", "F2FS_FS_COMPRESSION",
-               "-e", "F2FS_FS_LZ4", "-e", "F2FS_FS_ZSTD",
+               "-e", "ZRAM_DEF_COMP_ZSTD", "-e", "MD", "-m", "BLK_DEV_DM",
+               "-m", "DM_THIN_PROVISIONING", "-m", "XFS_FS",
                *(option for key in crypto for option in ("-e", key)))
     if name == "rpi":
         set_config("-e", "ARM64_4K_PAGES")
@@ -1019,10 +1019,12 @@ def main():
         os.environ.update(UFLINUX_BOLT_PROFILE=str(bolt), UFLINUX_BOLT_BUILD_ID=bolt_data["build_id"])
         if x86:
             os.environ["UFLINUX_BOLT_X86_BUG_SIZE"] = str(bug_entry_size)
+    for feature in ("XFS_FS", "BLK_DEV_DM", "DM_THIN_PROVISIONING"):
+        if settings.get(feature) not in ("m", "y"):
+            raise SystemExit(f"{name}: required storage feature {feature} is unavailable")
     compression = {
         "zram": ("ZRAM", "ZRAM_DEF_COMP", "CRYPTO_LZ4", "CRYPTO_ZSTD"),
         "zswap": ("ZSWAP", "ZSWAP_COMPRESSOR_DEFAULT", "CRYPTO_LZ4", "CRYPTO_ZSTD"),
-        "f2fs": ("F2FS_FS_COMPRESSION", "F2FS_FS_LZ4", "F2FS_FS_ZSTD"),
     }
     for feature, symbols in compression.items():
         if any(key not in settings for key in symbols):

@@ -1,10 +1,10 @@
 # UFlinux kernel builder
 
-GitHub Actions builds installable Alpine APKs for five generic or virtual-machine targets and three board targets. A nightly run resolves upstream sources and skips a release whose inputs have already been published. A manual run can build the whole matrix or export a profiling kernel for a single flavor.
+GitHub Actions builds installable Alpine APKs for six generic or virtual-machine targets and three board targets. A nightly run resolves upstream sources and skips a release whose inputs have already been published. A manual run can build the whole matrix or export a profiling kernel for a single flavor.
 
 | Target | Alpine architecture | Kernel source |
 |---|---|---|
-| `x86_64`, `aarch64` | Matching Alpine architecture | Latest stable kernel.org release, with Alpine's stable generic configs |
+| `x86_64`, `aarch64`, `riscv64` | Matching Alpine architecture | Latest stable kernel.org release, with Alpine's stable generic configs |
 | `nvidia` | `x86_64` | Same as `x86_64`, plus the latest NVIDIA open GPU kernel modules as a third package |
 | `virt-x86_64`, `virt-aarch64` | `x86_64`, `aarch64` | Same kernel.org source, with Alpine's stable VirtIO guest configs |
 | `orangepi-rv2` | `riscv64` | Same kernel.org source as `x86_64`, with the RV2 patch set and `rv2_defconfig` |

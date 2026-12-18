@@ -2,7 +2,7 @@
 set -euo pipefail
 
 case "${1:?Specify a kernel target}" in
-  orangepi-rv2)
+  riscv64|orangepi-rv2)
     sudo apt-get update
     if apt-cache show qemu-user-static 2>/dev/null | grep '^Package: qemu-user-static$' >/dev/null; then
       sudo apt-get install -y qemu-user-static binfmt-support
