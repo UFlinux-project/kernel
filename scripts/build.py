@@ -800,7 +800,9 @@ def external_modules(kernel, obj, stage_dir, name, target, kbuild, abi, jobs):
             run(*build, "modules")
             run(*build, "modules_install", f"INSTALL_MOD_PATH={stage_dir}", "INSTALL_MOD_STRIP=1",
                 f"INSTALL_MOD_DIR={install_dir}")
-            installed = sorted(item.name for item in module_dir.glob("*.ko*"))
+            # The package keeps its own layout under the install directory, and the kernel's
+            # modules_install rules rename what they sign and compress, so look for whatever arrived.
+            installed = sorted(str(item.relative_to(module_dir)) for item in module_dir.rglob("*.ko*"))
             if not installed:
                 raise RuntimeError("the package installed no module")
             record["modules"] = installed

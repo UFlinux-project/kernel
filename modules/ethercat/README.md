@@ -194,5 +194,35 @@ warnings:
 
 The port is a build port: the master's behaviour on the bus is the vendor's,
 unchanged, and nothing here has been run against EtherCAT hardware on 7.3 yet.
-See `/tmp/opencode/report-ethercat.md` for what the package would look like
-rebased onto current upstream IgH, which is the recommended next step.
+The first thing to watch on a board with a slave attached is the reset sequence
+in `emac_mii_reset()`, which had to move off the removed legacy GPIO API.
+
+Two things are worth doing before this is trusted on a bus. Pristine upstream
+IgH 1.6.1 fails the same build with the same errors this package fixed, while
+1.6.14 compiles clean, and `master/module.c` and `devices/ecdev.h` are identical
+between the two — so rebasing onto 1.6.14 is mechanical and would leave this
+package carrying only the device-tree probe, `ec_x1_emac.c`, one include path and
+the build files. Upstream fixed four error-path bugs since 1.6.1 (segmented SDO
+downloads continuing in the wrong state machine state, VoE error handling, EoE
+cleanup, datagram re-ordering) that a real bus will hit.
+
+## How the flavor builds it
+
+`orangepi-rv2-mainline` lists this directory under `external_modules`, so the
+build script copies it into the kernel copy it has already made, builds it with
+`M=` against the object tree, and installs it with the kernel's own
+`modules_install` rules into `kernel/drivers/net/ethercat`. The modules are
+therefore stripped, signed with the flavor's key, compressed and packaged like an
+in-tree driver, and the tree is cleaned afterwards so the published source archive
+holds no build artifacts.
+
+By hand, against a configured object tree:
+
+```bash
+make -C <kernel> O=<obj> ARCH=riscv LLVM=1 LLVM_IAS=1 \
+     M=<kernel>/modules/ethercat modules
+```
+
+There is no `/proc` interface: the control path is `/dev/EtherCAT0` and the ioctls
+of `master/ioctl.h`, unchanged in type and magic from IgH 1.6.1 through 1.6.14, so
+userspace is IgH's `libethercat` and `ethercat` CLI from any 1.6.x release.
