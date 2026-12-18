@@ -1,17 +1,18 @@
 # Orange Pi RV2 on stable mainline
 
-Carries the Orange Pi RV2 (SpacemiT K1) onto the current stable kernel, for the
-`orangepi-rv2-mainline` target. Patches are applied with plain `git apply`, in
-file-name order, onto the extracted kernel tarball, so they are keyed to the
-series the resolver picks and have to be refreshed when it moves.
+Carries the Orange Pi RV2 (SpacemiT K1) onto the current stable kernel. This is
+the whole of the `orangepi-rv2` flavor: the target has no other patch directory
+and no vendor source. Patches are applied with plain `git apply`, in file-name
+order, onto the extracted kernel tarball, so they are keyed to the series the
+resolver picks and have to be refreshed when it moves.
 
-The board already has a target here, `orangepi-rv2`, which builds Orange Pi's
-vendor recipe (`source: orange`, Linux 6.6 with the Kylin `ky/` driver tree and
-a downloaded vendor `.config`). This set is the way onto mainline, so both
-targets build side by side and the vendor one keeps working while the rest of
-the port lands. The patch directory is chosen by target name, which is why the
-two targets can share a source; `patches/orangepi-rv2/` stays with the vendor
-target and holds its four bcmdhd and Realtek fixes.
+The flavor used to be the second of two. The other one built Orange Pi's vendor
+recipe (`source: orange`, Linux 6.6 with the Kylin `ky/` driver tree and a
+downloaded vendor `.config`) and carried four bcmdhd and Realtek build fixes in
+this directory. Those fixes belonged to a tree this flavor does not build, so
+they went with it; `docs/orangepi-rv2-linux-7.3-port.md` records what every
+vendor block was replaced with, which is what a revival of that recipe would
+start from.
 
 ## The set
 
@@ -96,8 +97,8 @@ panel described.
   its device table, the APMU genpd driver the power domain needs is in the
   series the PM maintainer took on 25 Nov 2026 (so 7.4, not 7.3), and
   `powervr/rogue_36.29.52.182_v1.fw` is not in linux-firmware. The node is left
-  out until all four hold. The vendor `img-rogue` driver stays with the vendor
-  target: it is a different generation with a private kernel/user ABI and must
+  out until all four hold. The vendor `img-rogue` driver is not carried either:
+  it is a different generation with a private kernel/user ABI and must
   not be mixed with the Mesa `pvr` driver. The same genpd gap blocks the AI core
   (`ky,x1-rproc` and its mailbox driver).
 - **2D engine and video codec.** Described by a node, no driver. `v2d` is a
@@ -118,7 +119,7 @@ the work: `git am` on these 26 files rebuilds the branch, commit messages and
 authorship included. To move it:
 
 ```bash
-git -C work/orangepi-rv2-mainline/kernel log --oneline -5   # after a build
+git -C work/orangepi-rv2/kernel log --oneline -5   # after a build
 ```
 
 To check a refreshed set without a full build, apply the patches in a scratch
@@ -126,7 +127,7 @@ checkout of the base and compare the trees:
 
 ```bash
 git worktree add --detach /tmp/check v7.3.9
-for p in patches/orangepi-rv2-mainline/*.patch; do git -C /tmp/check apply "$p"; done
+for p in patches/orangepi-rv2/*.patch; do git -C /tmp/check apply "$p"; done
 git -C /tmp/check add -A && git -C /tmp/check commit -m applied
 test "$(git -C /tmp/check rev-parse HEAD^{tree})" = "$(git rev-parse <branch>^{tree})"
 ```

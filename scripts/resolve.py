@@ -85,25 +85,6 @@ def stable():
     return {"version": version, "ref": f"v{version}", "url": release["source"]}
 
 
-def orange():
-    repo = "orangepi-xunlong/orangepi-build"
-    ref = commit(repo, github(repo)["default_branch"])
-    prefix = "external/config"
-    board = fetch(raw(repo, ref, f"{prefix}/boards/orangepirv2.conf")).decode()
-    branch = re.search(r'^KERNEL_TARGET="([^"]+)"', board, re.M)[1]
-    family = fetch(raw(repo, ref, f"{prefix}/sources/families/ky.conf")).decode()
-    stanza = re.search(rf"^\s*{re.escape(branch)}\)(.*?)^\s*;;", family, re.M | re.S)[1]
-    kernel_branch = re.search(r'KERNELBRANCH="branch:([^"]+)"', stanza)[1]
-    kernel = "orangepi-xunlong/linux-orangepi"
-    source = gh_source(kernel, commit(kernel, kernel_branch))
-    patches = [item["path"] for item in tree(repo, ref, True)
-               if re.search(rf"/ky-{re.escape(branch)}/[^/]+\.patch$", item["path"])]
-    source.update(recipe=ref, config_url=raw(repo, ref, f"{prefix}/kernel/linux-ky-{branch}.config"),
-                  dtbs=[re.search(r'^BOOT_FDT_FILE="([^"]+)"', board, re.M)[1]],
-                  vendor_patches=[raw(repo, ref, path) for path in sorted(patches)])
-    return source
-
-
 def radxa():
     repo = "radxa-pkg/linux-qcom"
     latest = github(f"{repo}/releases/latest")
@@ -302,7 +283,7 @@ def resolve(selected=None, *, generate_profiles=False):
     targets = json.loads((ROOT / "targets.json").read_text())
     if selected:
         targets = {selected: targets[selected]}
-    resolvers = {"stable": stable, "orange": orange, "radxa": radxa, "pi": pi}
+    resolvers = {"stable": stable, "radxa": radxa, "pi": pi}
     sources = {name: resolvers[name]() for name in sorted({t["source"] for t in targets.values()})}
     alpine = {arch: alpine_root(arch) for arch in sorted({t["apk"] for t in targets.values()} | {"x86_64", "aarch64"})}
     series = alpine["x86_64"]["series"]

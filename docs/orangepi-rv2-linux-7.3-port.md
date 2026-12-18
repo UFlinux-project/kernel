@@ -123,18 +123,19 @@ SoC description. The correct shape is:
 plain `git apply`, so the set is a flat, numbered sequence, not a tree:
 
 ```
-patches/orangepi-rv2-mainline/
+patches/orangepi-rv2/
 ├── README.md            # what each patch is and its upstream status
 ├── 0001-…-sync-K1-and-Orange-Pi-RV2-with-u…   backport of the v7.4 K1 dts work
 ├── 0002-…-add-the-K1-SDIO-host-and-the-I2S…   new, for linux-riscv
 ├── 0003-…-enable-the-rest-of-the-Orange-Pi…   new, for linux-riscv
-└── 0004-riscv-configs-add-rv2_defconfig       vendor-only
+└── 0004 … 0026                              watchdog, media, SoC, display, config
 ```
 
-Display, GPU, multimedia and SoC patches join the same sequence as `00NN-…` when
-they land. The four existing vendor-driver fixes (bcmdhd include paths, Realtek
-platform files) stay in `patches/orangepi-rv2/`, because that directory is chosen
-by target name and the vendor target still needs them.
+Display, GPU, multimedia and SoC patches join the same sequence as `00NN-…`. The
+four fixes the vendor target used to carry here (bcmdhd include paths, Realtek
+platform files) went with it, because they patched a tree this target does not
+build; the directory is chosen by target name, which is the only reason the two
+could ever coexist.
 
 Rules that keep the set maintainable:
 
@@ -241,11 +242,15 @@ cost of living in the kernel patchset.
 
 **Phase 7 — upstream + maintenance (continuous).** Submit `0xx-core`, `6xx-soc`, `7xx-dtb`
 patches to `linux-riscv`/subsystem trees; track the SpacemiT monthly upstream report and delete
-each patch once it is merged. In the UFlinux builder this is already in place as a **separate
+each patch once it is merged. In the UFlinux builder the port first landed as a **second
 target**, `orangepi-rv2-mainline`, with `source: stable` and no new resolver: the patch directory
-is chosen by target name, so the mainline flavor and the vendor flavor can share one source
-resolver while carrying different patch sets and different DTB paths. Once the mainline flavor has
-been booted and run for a release, the vendor target loses its reason to exist.
+is chosen by target name, so the mainline flavor and the vendor flavor could share one source
+resolver while carrying different patch sets and different DTB paths. The plan was to delete the
+vendor target once the mainline flavor had been booted and run for a release; that has now been
+done on the strength of the build alone, so `orangepi-rv2` is the mainline flavor, and the
+`orange` resolver and the vendor target's four build fixes went with it. If a board turns out to
+need the vendor recipe again, it comes back as `orangepi-rv2-vendor` and the resolver returns from
+history.
 
 Total: **~15 dev-days** for a headless-parity kernel on 7.3 (Phases 0–3), **~35 dev-days**
 including display and GPU packaging, **~65–75 dev-days** for the chosen full-parity scope

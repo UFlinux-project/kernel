@@ -208,7 +208,7 @@ cleanup, datagram re-ordering) that a real bus will hit.
 
 ## How the flavor builds it
 
-`orangepi-rv2-mainline` lists this directory under `external_modules`, so the
+`orangepi-rv2` lists this directory under `external_modules`, so the
 build script copies it into the kernel copy it has already made, builds it with
 `M=` against the object tree, and installs it with the kernel's own
 `modules_install` rules into `kernel/drivers/net/ethercat`. The modules are
