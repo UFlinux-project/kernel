@@ -42,6 +42,7 @@
 
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 
 /****************************************************************************/
 
@@ -1542,7 +1543,12 @@ int ecrt_slave_config_eoe_dns_address(ec_slave_config_t *sc,
 int ecrt_slave_config_eoe_hostname(ec_slave_config_t *sc,
         const char *name)
 {
-    strncpy(sc->eoe_ip_param_request.name, name, EC_MAX_HOSTNAME_SIZE - 1);
+    /* strscpy_pad() instead of the previous strncpy(.., SIZE - 1): the field
+     * is sent verbatim in the EoE set-IP request, so it has to be terminated
+     * and padded to its full width, which strncpy(.., SIZE - 1) did not
+     * guarantee.
+     */
+    strscpy_pad(sc->eoe_ip_param_request.name, name, EC_MAX_HOSTNAME_SIZE);
     sc->eoe_ip_param_request.name_included = 1;
     return 0;
 }

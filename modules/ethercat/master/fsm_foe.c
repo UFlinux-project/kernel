@@ -26,6 +26,9 @@
 
 /****************************************************************************/
 
+#include <linux/module.h>
+#include <linux/string.h>
+
 #include "globals.h"
 #include "master.h"
 #include "mailbox.h"
@@ -776,7 +779,14 @@ void ec_fsm_foe_state_data_read(
                 fsm->request->error_code);
         if (rec_size > 6) {
             uint8_t text[256];
-            strncpy(text, data + 6, min(rec_size - 6, sizeof(text)));
+            /* The error text is not terminated on the wire, so bound the copy
+             * to one less than the buffer and terminate it by hand. strncpy()
+             * left the buffer unterminated whenever the peer filled it
+             * completely, and the %s below then read past it.
+             */
+            size_t len = min_t(size_t, rec_size - 6, sizeof(text) - 1);
+            memcpy(text, data + 6, len);
+            text[len] = 0;
             EC_SLAVE_ERR(slave, "FoE Error Text: %s\n", text);
         }
         ec_foe_set_rx_error(fsm, FOE_OPCODE_ERROR);

@@ -44,15 +44,12 @@ typedef struct rt_mutex ec_lock_t;
 
 static inline void ec_lock_init(ec_lock_t *sem) { rt_mutex_init(sem); }
 static inline void ec_lock_down(ec_lock_t *sem) { rt_mutex_lock(sem); }
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 14, 34)
+/* rt_mutex_lock_interruptible() lost its timeout argument long before the
+ * kernel this package builds against.
+ */
 static inline int ec_lock_down_interruptible(ec_lock_t *sem) {
     return rt_mutex_lock_interruptible(sem);
 }
-#else
-static inline int ec_lock_down_interruptible(ec_lock_t *sem) {
-    return rt_mutex_lock_interruptible(sem, 1);
-}
-#endif
 static inline void ec_lock_up(ec_lock_t *sem) { rt_mutex_unlock(sem); }
 
 #else

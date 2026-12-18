@@ -45,21 +45,15 @@
 #include "datagram.h"
 
 #ifdef EC_EOE
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+/* No LINUX_VERSION_CODE guards here any more: this package builds against one
+ * kernel version only, so the old branches were dead code.
+ */
 #include <uapi/linux/sched/types.h> // struct sched_param
 #include <linux/sched/types.h> // sched_setscheduler
-#endif
 #include "ethernet.h"
 #endif
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 17, 0) || \
-    (defined(CONFIG_PREEMPT_RT_FULL) && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 2, 0))
-#  define ec_rt_lock_interruptible(lock) \
-          rt_mutex_lock_interruptible(lock)
-#else
-#  define ec_rt_lock_interruptible(lock) \
-          rt_mutex_lock_interruptible(lock, 0)
-#endif
+#define ec_rt_lock_interruptible(lock) rt_mutex_lock_interruptible(lock)
 
 #include "master.h"
 
@@ -1657,13 +1651,7 @@ static int ec_master_operation_thread(void *priv_data)
 /* compatibility for priority changes */
 static inline void set_normal_priority(struct task_struct *p, int nice)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
     sched_set_normal(p, nice);
-#else
-    struct sched_param param = { .sched_priority = 0 };
-    sched_setscheduler(p, SCHED_NORMAL, &param);
-    set_user_nice(p, nice);
-#endif
 }
 
 /****************************************************************************/
@@ -2724,7 +2712,7 @@ int ecrt_master_get_slave(ec_master_t *master, uint16_t slave_position,
     slave_info->sync_count = slave->sii.sync_count;
     slave_info->sdo_count = ec_slave_sdo_count(slave);
     if (slave->sii.name) {
-        strncpy(slave_info->name, slave->sii.name, EC_MAX_STRING_LENGTH);
+        strscpy_pad(slave_info->name, slave->sii.name, EC_MAX_STRING_LENGTH);
     } else {
         slave_info->name[0] = 0;
     }

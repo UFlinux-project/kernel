@@ -26,6 +26,7 @@
 /****************************************************************************/
 
 #include <linux/module.h>
+#include <linux/string.h>
 #include <linux/vmalloc.h>
 
 #include "master.h"
@@ -62,14 +63,7 @@
 #else
 # define ec_ioctl_lock(lock)   rt_mutex_lock(lock)
 # define ec_ioctl_unlock(lock) rt_mutex_unlock(lock)
-#  if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 17, 0) || \
-      (defined(CONFIG_PREEMPT_RT_FULL) && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 2, 0))
-#   define ec_ioctl_lock_interruptible(lock) \
-           rt_mutex_lock_interruptible(lock)
-#  else
-#   define ec_ioctl_lock_interruptible(lock) \
-           rt_mutex_lock_interruptible(lock, 0)
-# endif
+# define ec_ioctl_lock_interruptible(lock) rt_mutex_lock_interruptible(lock)
 # define ec_copy_to_user(to, from, n, ctx) copy_to_user(to, from, n)
 # define ec_copy_from_user(to, from, n, ctx) copy_from_user(to, from, n)
 #endif  // EC_IOCTL_RTDM
@@ -84,8 +78,11 @@ static void ec_ioctl_strcpy(
         )
 {
     if (source) {
-        strncpy(target, source, EC_IOCTL_STRING_SIZE);
-        target[EC_IOCTL_STRING_SIZE - 1] = 0;
+        /* strscpy_pad(): the ioctl structure is copied to user space as a
+         * whole, so the field has to be NUL terminated and padded like the
+         * strncpy() + explicit terminator used to leave it.
+         */
+        strscpy_pad(target, source, EC_IOCTL_STRING_SIZE);
     } else {
         target[0] = 0;
     }
@@ -1639,7 +1636,7 @@ static ATTRIBUTES int ec_ioctl_config_ip(
     ioctl->subnet_mask = req->subnet_mask;
     ioctl->gateway = req->gateway;
     ioctl->dns = req->dns;
-    strncpy(ioctl->name, req->name, EC_MAX_HOSTNAME_SIZE);
+    strscpy_pad(ioctl->name, req->name, EC_MAX_HOSTNAME_SIZE);
 
     up(&master->master_sem);
 
