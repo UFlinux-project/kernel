@@ -765,6 +765,61 @@ def gpu_unlock_module(kernel, obj, stage_dir, output, name, target, abi, jobs, d
     return record
 
 
+def external_modules(kernel, obj, stage_dir, name, target, kbuild, abi, jobs):
+    """Build the out-of-tree module packages the target ships and install them into the staged tree.
+
+    A package lives in the repository under modules/<directory> and is a normal Kbuild package: it
+    is built with M= against the object tree and installed through the kernel's own modules_install
+    rules, so each module is stripped, signed with the flavor's key, compressed and covered by
+    depmod exactly like an in-tree module, and lands in the same package as one.
+
+    The reason a package is out of tree at all is recorded in its README. EtherCAT is the current
+    case: the IgH master is a standalone project whose natural home is not drivers/net/, so the
+    tree stays free of it while the flavor still ships it.
+
+    A failure is not fatal, the same way the NVIDIA modules are not: the kernel is still worth
+    publishing, so the reason is recorded in the metadata and the omission is reported.
+    """
+    packages = target.get("external_modules") or []
+    records = []
+    for package in packages:
+        directory = str(package["dir"])
+        source = kernel / directory
+        install_dir = str(package["install_dir"])
+        module_dir = stage_dir / "lib" / "modules" / abi / install_dir
+        record = {"dir": directory, "install_dir": install_dir, "modules": []}
+        try:
+            upstream = ROOT / directory
+            if not (upstream / "Kbuild").is_file() and not (upstream / "Makefile").is_file():
+                raise RuntimeError(f"{directory} holds no Kbuild package")
+            # The package is part of this repository, not of the upstream archive the object tree was
+            # configured from, so it goes into the kernel copy the build already made. That keeps the
+            # published source archive complete and leaves the checkout free of build artifacts.
+            shutil.copytree(upstream, source, dirs_exist_ok=True)
+            build = [*kbuild, f"M={source}", jobs]
+            run(*build, "modules")
+            run(*build, "modules_install", f"INSTALL_MOD_PATH={stage_dir}", "INSTALL_MOD_STRIP=1",
+                f"INSTALL_MOD_DIR={install_dir}")
+            installed = sorted(item.name for item in module_dir.glob("*.ko*"))
+            if not installed:
+                raise RuntimeError("the package installed no module")
+            record["modules"] = installed
+            run("depmod", "-ae", "-F", str(obj / "System.map"), "-b", str(stage_dir), abi)
+            run(*build, "clean")
+        except (subprocess.CalledProcessError, OSError, RuntimeError) as error:
+            reason = (f"exit status {error.returncode}" if isinstance(error, subprocess.CalledProcessError)
+                      else str(error))
+            record["error"] = (f"{directory} did not build against {abi}, so {name} publishes "
+                               f"without it ({reason})")
+            print(f"{name}: {record['error']}", flush=True)
+            # Ship nothing half-built: a package that installed some of its modules would otherwise
+            # leave a module whose partner is missing, which modprobe reports as a bad dependency.
+            shutil.rmtree(module_dir, ignore_errors=True)
+            run("depmod", "-ae", "-F", str(obj / "System.map"), "-b", str(stage_dir), abi)
+        records.append(record)
+    return records
+
+
 def stage(kernel, obj, dest, name, target, kbuild, image, abi):
     boot = dest / "boot"
     boot.mkdir(parents=True)
@@ -1002,6 +1057,8 @@ def main():
     driver = nvidia_modules(kernel, obj, output / "stage", output, name, target, abi, jobs) if target.get("nvidia_open") else None
     unlock = (gpu_unlock_module(kernel, obj, output / "stage", output, name, target, abi, jobs, driver)
               if target.get("gpu_unlock") else None)
+    external = (external_modules(kernel, obj, output / "stage", name, target, kbuild, abi, jobs)
+                if target.get("external_modules") else None)
     module_key = (settings.get("MODULE_SIG_KEY") or '""').strip('"')
     if settings.get("MODULE_SIG_ALL") == "y" and module_key:
         # Publish the certificate modules are signed against. The private key stays in the
@@ -1033,6 +1090,9 @@ def main():
         omissions["NVIDIA open driver"] = driver["error"]
     if unlock and unlock.get("error"):
         omissions["NVIDIA gpu-unlock"] = unlock["error"]
+    for package in external or []:
+        if package.get("error"):
+            omissions[package["dir"]] = package["error"]
     metadata = {"target": name, "arch": target["apk"], "version": target["version"],
                 "source": target["ref"], "source_url": target["url"], "abi": abi, "patches": records,
                 "pgo": bool(pgo), "pgo_instrumented": args.profile_build, "bolt": bolt_applied, "omissions": omissions,
