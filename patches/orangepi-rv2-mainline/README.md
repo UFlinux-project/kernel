@@ -113,11 +113,27 @@ panel described.
 
 ## Refreshing the set
 
-The tree the set was written against is `v7.3.9`. To move it:
+The tree the set was written against is `v7.3.9`, and the set is the record of
+the work: `git am` on these 26 files rebuilds the branch, commit messages and
+authorship included. To move it:
 
 ```bash
 git -C work/orangepi-rv2-mainline/kernel log --oneline -5   # after a build
 ```
+
+To check a refreshed set without a full build, apply the patches in a scratch
+checkout of the base and compare the trees:
+
+```bash
+git worktree add --detach /tmp/check v7.3.9
+for p in patches/orangepi-rv2-mainline/*.patch; do git -C /tmp/check apply "$p"; done
+git -C /tmp/check add -A && git -C /tmp/check commit -m applied
+test "$(git -C /tmp/check rev-parse HEAD^{tree})" = "$(git rev-parse <branch>^{tree})"
+```
+
+The set is green when that comparison is equal, `rv2_defconfig` round-trips
+through `savedefconfig`, and `Image dtbs modules` builds with both gcc and
+`LLVM=1` with `W=1` silent on the new directories.
 
 Patch 0001 disappears on its own once the resolver moves to 7.4, and so does
 much of 0008 and 0019, which describe hardware whose drivers are still waiting
