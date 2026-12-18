@@ -751,3 +751,16 @@ module_platform_driver(ec_master_driver);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Ethercat master driver");
 
+/* Exported so that the device drivers (ec_generic.ko, ec_x1.ko) can register
+ * themselves and reach the master. Upstream IgH has this block at the end of
+ * the file; the device-tree probe that replaced the module parameters dropped
+ * it, which only stays unnoticed while every part of the stack is built into
+ * the kernel: as soon as a device driver is a loadable module, modpost reports
+ * ecdev_offer() as undefined and the module cannot be linked at all.
+ */
+EXPORT_SYMBOL(ecdev_offer);
+
+EXPORT_SYMBOL(ecrt_request_master);
+EXPORT_SYMBOL(ecrt_release_master);
+EXPORT_SYMBOL(ecrt_version_magic);
+
