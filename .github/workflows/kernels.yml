@@ -26,6 +26,7 @@ on:
           - virt-x86_64
           - virt-aarch64
           - orangepi-rv2
+          - orangepi-rv2-mainline
           - dragon-q6a
           - rpi
 

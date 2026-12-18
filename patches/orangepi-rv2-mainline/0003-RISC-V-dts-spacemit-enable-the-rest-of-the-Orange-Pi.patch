@@ -1,0 +1,214 @@
+From d9b2eae582b21de1f16af56b8221292b5a385aa1 Mon Sep 17 00:00:00 2001
+From: UFlinux <build@uflinux>
+Date: Fri, 18 Dec 2026 17:53:27 +0000
+Subject: [RV2 patchset 3/4] RISC-V: dts: spacemit: enable the rest of the
+ Orange Pi RV2
+
+The upstream board description stops at the storage, network, PCIe and USB blocks.
+Everything the vendor kernel drove on this board through its own ky/x1 drivers is
+added here on top of the upstream spacemit,* drivers:
+
+  - the SDIO host that carries the onboard AP6256, with an mmc-pwrseq-simple on
+    WL_REG_ON (pin 67), an OOB host-wake interrupt (pin 66) and the brcm,fmac
+    child node, so Wi-Fi runs on in-tree brcmfmac instead of the 439k line vendor
+    bcmdhd stack;
+  - Bluetooth on uart2 with flow control, attached to hci_uart's bcm protocol
+    driver through the shared pwrseq and its own reset (pin 63);
+  - the ES8323 headphone codec on the existing i2c2 bus plus a simple-audio-card
+    on the K1 I2S controller, replacing the vendor Kylin ASoC machine driver;
+  - the two header I2C buses, PWM14 on the header, and stable i2c/mmc aliases.
+
+The I2S routing follows the usual ES8323 phone-application wiring: line outputs on
+the headphone jack, single-ended mic on LINPUT1/RINPUT1. Every codec control is
+exposed, so a mismatch with the actual board wiring is a userspace fix rather than
+a kernel one; the jack-detect GPIO that the vendor tree carried has no
+representation in the in-tree es8323 driver and is left out.
+
+Upstream status: new, to be submitted to linux-riscv with the k1.dtsi blocks.
+---
+ .../boot/dts/spacemit/k1-orangepi-rv2.dts     | 109 ++++++++++++++++++
+ 1 file changed, 109 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+index 790234f35..69b916fdf 100644
+--- a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+@@ -10,18 +10,24 @@
+ #include "k1-opp.dtsi"
+ #include "k1-pinctrl.dtsi"
+ 
++#include <dt-bindings/interrupt-controller/irq.h>
++
+ / {
+ 	model = "OrangePi RV2";
+ 	compatible = "xunlong,orangepi-rv2", "spacemit,k1";
+ 
+ 	aliases {
+ 		serial0 = &uart0;
++		serial1 = &uart2;
+ 		ethernet0 = &eth0;
+ 		ethernet1 = &eth1;
++		i2c0 = &i2c0;
++		i2c1 = &i2c1;
+ 		i2c2 = &i2c2;
+ 		i2c8 = &i2c8;
+ 		mmc0 = &emmc;
+ 		mmc1 = &sdhci0;
++		mmc2 = &sdio1;
+ 	};
+ 
+ 	chosen {
+@@ -39,6 +45,41 @@ led-1 {
+ 		};
+ 	};
+ 
++	/*
++	 * AP6256 module: WL_REG_ON (pin 67) powers the whole combo chip and is
++	 * shared by the SDIO Wi-Fi function and the Bluetooth function, so the
++	 * Bluetooth side depends on this pwrseq staying asserted while Wi-Fi is
++	 * bound. Pin 63 is the separate BT reset, driven by hci_uart's bcm
++	 * protocol driver as shutdown-gpios.
++	 */
++	wifi_pwrseq: wifi-pwrseq {
++		compatible = "mmc-pwrseq-simple";
++		reset-gpios = <&gpio K1_GPIO(67) GPIO_ACTIVE_HIGH>;
++		post-power-on-delay-ms = <100>;
++	};
++
++	sound {
++		compatible = "simple-audio-card";
++		simple-audio-card,name = "rv2-es8323";
++		simple-audio-card,format = "i2s";
++		simple-audio-card,mclk-fs = <256>;
++		simple-audio-card,widgets =
++			"Headphone", "Headphone Jack",
++			"Microphone", "Mic Jack";
++		simple-audio-card,routing =
++			"Headphone Jack", "LOUT1",
++			"Headphone Jack", "ROUT1",
++			"LINPUT1", "Mic Jack",
++			"RINPUT1", "Mic Jack",
++			"Mic Jack", "Mic Bias";
++		simple-audio-card,cpu {
++			sound-dai = <&i2s0>;
++		};
++		simple-audio-card,codec {
++			sound-dai = <&es8323>;
++		};
++	};
++
+ 	pcie_vcc3v3: regulator-pcie-vcc3v3 {
+ 		compatible = "regulator-fixed";
+ 		enable-active-high;
+@@ -177,6 +218,20 @@ rgmii1: phy@1 {
+ 	};
+ };
+ 
++&i2c0 {
++	/* 40-pin header I2C0 */
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c0_cfg>;
++	status = "okay";
++};
++
++&i2c1 {
++	/* 40-pin header I2C1 */
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c1_cfg>;
++	status = "okay";
++};
++
+ &i2c2 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&i2c2_0_cfg>;
+@@ -204,6 +259,12 @@ product-name {
+ 			};
+ 		};
+ 	};
++
++	es8323: audio-codec@11 {
++		compatible = "everest,es8323";
++		reg = <0x11>;
++		#sound-dai-cells = <0>;
++	};
+ };
+ 
+ &i2c8 {
+@@ -324,6 +385,10 @@ dldo7 {
+ 	};
+ };
+ 
++&i2s0 {
++	status = "okay";
++};
++
+ &pcie1_phy {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&pcie1_3_cfg>;
+@@ -358,6 +423,13 @@ &pdma {
+ 	status = "okay";
+ };
+ 
++&pwm14 {
++	/* 40-pin header PWM14, also the panel backlight input */
++	pinctrl-names = "default";
++	pinctrl-0 = <&pwm14_1_cfg>;
++	status = "okay";
++};
++
+ &qspi {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&qspi_cfg>;
+@@ -421,12 +493,49 @@ &sdhci0 {
+ 	status = "okay";
+ };
+ 
++&sdio1 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&sdio1_cfg>;
++	bus-width = <4>;
++	cap-sdio-irq;
++	non-removable;
++	no-mmc;
++	no-sd;
++	keep-power-in-suspend;
++	mmc-pwrseq = <&wifi_pwrseq>;
++	vqmmc-supply = <&buck3_1v8>;
++	#address-cells = <1>;
++	#size-cells = <0>;
++	status = "okay";
++
++	wifi@1 {
++		reg = <1>;
++		compatible = "brcm,bcm4329-fmac";
++		interrupt-parent = <&gpio>;
++		interrupts = <K1_GPIO(66) IRQ_TYPE_LEVEL_LOW>;
++		interrupt-names = "host-wake";
++	};
++};
++
+ &uart0 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&uart0_2_cfg>;
+ 	status = "okay";
+ };
+ 
++&uart2 {
++	/* AP6256 Bluetooth, 4-wire with flow control */
++	pinctrl-names = "default";
++	pinctrl-0 = <&uart2_0_cfg &uart2_0_cts_rts_cfg>;
++	status = "okay";
++
++	bluetooth {
++		compatible = "brcm,bcm43438-bt";
++		max-speed = <2000000>;
++		shutdown-gpios = <&gpio K1_GPIO(63) GPIO_ACTIVE_HIGH>;
++	};
++};
++
+ &usbphy2 {
+ 	status = "okay";
+ };
+-- 
+2.47.3
+

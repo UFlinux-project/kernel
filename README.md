@@ -8,6 +8,7 @@ GitHub Actions builds installable Alpine APKs for five generic or virtual-machin
 | `nvidia` | `x86_64` | Same as `x86_64`, plus the latest NVIDIA open GPU kernel modules as a third package |
 | `virt-x86_64`, `virt-aarch64` | `x86_64`, `aarch64` | Same kernel.org source, with Alpine's stable VirtIO guest configs |
 | `orangepi-rv2` | `riscv64` | Orange Pi's current RV2 vendor recipe |
+| `orangepi-rv2-mainline` | `riscv64` | Same kernel.org source as `x86_64`, with the RV2 patch set and `rv2_defconfig` |
 | `dragon-q6a` | `aarch64` | The kernel referenced by Radxa's latest stable Q6A `linux-qcom` release |
 | `rpi` | `aarch64` | The kernel referenced by the latest stable Pi firmware release, with one 4 KiB `kernel8.img` for Pi 3, 4, and 5 |
 
@@ -89,6 +90,14 @@ The same driver APK also ships [Zagitta/gpu-unlock](https://github.com/Zagitta/g
 
 The module does nothing until you name the cards to unlock, so installing it changes nothing on its own. Add `gpu_unlock.targets=all` (or a comma-separated list of `PCI` addresses) to the kernel command line or to `/etc/modprobe.d/`, and load it before `nvidia`. It declares every firmware file it requests with `MODULE_FIRMWARE`, but mkinitfs only collects firmware for modules that some enabled feature pulls in, so the APK ships an opt-in feature drop-in at `/etc/mkinitfs/features.d/gpu-unlock.{modules,files}`. To unlock from early userspace, add `gpu-unlock` to `features` in `/etc/mkinitfs/mkinitfs.conf` and rerun `mkinitfs`. The firmware is extracted from NVIDIA's own package rather than redistributed under a free licence, so review the pinned NVIDIA Driver License Agreement in `/usr/share/licenses/gpu-unlock-firmware/NVIDIA-LICENSE` before republishing the package.
 
+### The two Orange Pi RV2 flavors
+
+The RV2 builds twice. `orangepi-rv2` is Orange Pi's vendor recipe: Linux 6.6 with Kylin's `ky/` driver tree, a downloaded vendor `.config`, and the four local fixes in `patches/orangepi-rv2/`. `orangepi-rv2-mainline` is the same board on the kernel.org release the generic flavors use, configured by `rv2_defconfig` in the tree and carried by `patches/orangepi-rv2-mainline/`, so the configuration and the board description are reviewable, diff against the base defconfig, and shrink as the work goes upstream. Both flavors resolve independently, so the vendor recipe keeps working while the port lands. `docs/orangepi-rv2-linux-7.3-port.md` records the vendor-tree anatomy and the phased plan.
+
+What the mainline flavor describes: the console, both EMAC ports with MAC addresses read from the onboard EEPROM, eMMC and the SD slot with UHS modes, QSPI flash and its partitions, both PCIe lanes, USB, the P1 PMIC with its regulators, RTC and restart handler, the thermal sensor, CPU frequency scaling, the sys LED, PWM14 and the two header I2C buses. Onboard Wi-Fi and Bluetooth are described for in-tree `brcmfmac` and `hci_uart`'s bcm protocol instead of the vendor's 439k-line `bcmdhd`, and audio is the ES8323 codec behind `simple-audio-card`. None of it has been booted on a board yet.
+
+The GPU is the one thing deliberately left disabled. Upstream's `powervr` driver supports the K1's BXE-2-32 core, but the BVNC it reports, 36.29.52.182, is not in the driver's device table, the firmware is not in linux-firmware, and the APMU genpd driver the power domain needs only reaches stable in 7.4. The vendor `img-rogue` driver is a different generation with a private kernel-to-userspace ABI, so it stays with the vendor flavor rather than becoming an optional module here; the two must never be mixed, because `img-rogue` pairs with the vendor GL blob and `powervr` pairs with Mesa's `pvr`. Display, camera and the video codecs are ports in progress. EtherCAT stays out of tree, in `modules/ethercat`: it is the IgH EtherCAT master, whose master and device drivers share a private ABI, and IgH is itself an out-of-tree project.
+
 ## Publish and install
 
 Set the protected `apk-signing` environment secret `APK_SIGNING_PRIVATE_KEY` to the PEM-encoded ECDSA P-384 (secp384r1) private key used for UFlinux APK signing. The default-branch publishing job uses it to replace the temporary build signatures and verify every APK. The published release includes the public key, Zstandard-compressed APKv3 packages, SHA-256 checksums, resolved inputs, build manifests, and configured kernel sources.
@@ -113,6 +122,7 @@ running `doas apk update` and `doas apk upgrade`. The signed index for each
 architecture is `Packages.adb`. Old repository addresses have no redirects.
 
 - **Orange Pi RV2.** Use the vendor U-Boot and its existing boot script. Update a test boot entry to load the raw `vmlinuz-uflinux-orangepi-rv2`, matching initramfs, and `dtbs-uflinux-orangepi-rv2/ky/x1_orangepi-rv2.dtb`. Preserve the board’s existing console, root-device, and boot arguments.
+- **Orange Pi RV2, mainline flavor.** Same U-Boot, but the device tree comes from the kernel, so point the boot entry at `dtbs-uflinux-orangepi-rv2-mainline/spacemit/k1-orangepi-rv2.dtb`. The mainline board description names the same console and storage devices, and it is the one to use if you want the in-tree Wi-Fi, Bluetooth and audio drivers.
 - **Dragon Q6A.** Use Radxa's UEFI firmware and a GRUB or extlinux test entry pointing to the matching kernel and initramfs. For device-tree boot, use `dtbs-uflinux-dragon-q6a/qcom/qcs6490-radxa-dragon-q6a.dtb`.
 - **Raspberry Pi 3, 4, and 5.** Put the packaged `kernel8.img`, Broadcom DTBs, and `overlays/` on the firmware partition. In `config.txt` use `arm_64bit=1` and `kernel=kernel8.img` so Pi 5 selects it even when `kernel_2712.img` is present. Copy the generated initramfs onto that partition if it is separate and select it with `initramfs initramfs-uflinux-rpi followkernel`.
 

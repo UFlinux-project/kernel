@@ -1,0 +1,142 @@
+From 96302ae3adcd486964b35b11aa8666830a3d83fb Mon Sep 17 00:00:00 2001
+From: UFlinux <build@uflinux>
+Date: Fri, 18 Dec 2026 17:53:27 +0000
+Subject: [RV2 patchset 2/4] RISC-V: dts: spacemit: add the K1 SDIO host and
+ the I2S controllers
+
+k1.dtsi describes two of the three SD hosts and no audio at all, which is enough
+for the boards upstream enables today but leaves the K1 without an SDIO slot or
+an I2S DAI. Both blocks are already fully supported in the driver tree
+(sdhci-of-k1.c, mmp_pdma.c, sound/soc/spacemit/k1_i2s.c) and the PDMA request
+numbers for the two I2S ports are already in k1-pdma.h, so the only thing missing
+is the description.
+
+Add the SDIO host at 0xd4280800, the SSPA/I2S controllers at 0xd4026000 and
+0xd4026800, and the pinctrl groups for the SDIO pads and the two header I2C buses.
+The SDIO pads sit on a 1.8V rail, so the group carries power-source like the
+existing UHS group for the SD slot.
+
+Upstream status: new, to be submitted with the board changes.
+---
+ arch/riscv/boot/dts/spacemit/k1-pinctrl.dtsi | 34 ++++++++++++++
+ arch/riscv/boot/dts/spacemit/k1.dtsi         | 47 ++++++++++++++++++++
+ 2 files changed, 81 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/spacemit/k1-pinctrl.dtsi b/arch/riscv/boot/dts/spacemit/k1-pinctrl.dtsi
+index 8c57ca05d..18e8e7457 100644
+--- a/arch/riscv/boot/dts/spacemit/k1-pinctrl.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k1-pinctrl.dtsi
+@@ -75,6 +75,20 @@ gmac1-clk-ref-pins {
+ 		};
+ 	};
+ 
++	i2c0_cfg: i2c0-cfg {
++		i2c0-0-pins {
++			pinmux = <K1_PADCONF(54, 1)>,	/* I2C0_SCL */
++				 <K1_PADCONF(55, 1)>;	/* I2C0_SDA */
++		};
++	};
++
++	i2c1_cfg: i2c1-cfg {
++		i2c1-0-pins {
++			pinmux = <K1_PADCONF(56, 1)>,	/* I2C1_SCL */
++				 <K1_PADCONF(57, 1)>;	/* I2C1_SDA */
++		};
++	};
++
+ 	i2c2_0_cfg: i2c2-0-cfg {
+ 		i2c2-0-pins {
+ 			pinmux = <K1_PADCONF(84, 4)>,	/* I2C2_SCL */
+@@ -646,4 +660,24 @@ mmc1-clk-pins {
+ 			power-source = <1800>;
+ 		};
+ 	};
++
++	sdio1_cfg: sdio1-cfg {
++		sdio1-data-cmd-pins {
++			pinmux = <K1_PADCONF(15, 1)>,    /* mmc2_d3 */
++				 <K1_PADCONF(16, 1)>,    /* mmc2_d2 */
++				 <K1_PADCONF(17, 1)>,    /* mmc2_d1 */
++				 <K1_PADCONF(18, 1)>,    /* mmc2_d0 */
++				 <K1_PADCONF(19, 1)>;    /* mmc2_cmd */
++			bias-pull-up = <1>;
++			drive-strength = <42>;
++			power-source = <1800>;
++		};
++
++		sdio1-clk-pins {
++			pinmux = <K1_PADCONF(20, 1)>;     /* mmc2_clk */
++			bias-pull-up = <1>;
++			drive-strength = <42>;
++			power-source = <1800>;
++		};
++	};
+ };
+diff --git a/arch/riscv/boot/dts/spacemit/k1.dtsi b/arch/riscv/boot/dts/spacemit/k1.dtsi
+index 5d5f7f8a3..5b69836df 100644
+--- a/arch/riscv/boot/dts/spacemit/k1.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k1.dtsi
+@@ -1078,6 +1078,40 @@ uart9: serial@d4017800 {
+ 				status = "disabled";
+ 			};
+ 
++			i2s0: i2s@d4026000 {
++				compatible = "spacemit,k1-i2s";
++				reg = <0x0 0xd4026000 0x0 0x30>;
++				clocks = <&syscon_mpmu CLK_I2S_SYSCLK>,
++					 <&syscon_mpmu CLK_I2S_BCLK>,
++					 <&syscon_apbc CLK_SSPA0_BUS>,
++					 <&syscon_apbc CLK_SSPA0>;
++				clock-names = "sysclk", "bclk", "bus", "func";
++				assigned-clocks = <&syscon_apbc CLK_SSPA0>;
++				assigned-clock-rates = <1536000>;
++				dmas = <&pdma K1_PDMA_I2S0_TX>, <&pdma K1_PDMA_I2S0_RX>;
++				dma-names = "tx", "rx";
++				resets = <&syscon_apbc RESET_SSPA0>;
++				#sound-dai-cells = <0>;
++				status = "disabled";
++			};
++
++			i2s1: i2s@d4026800 {
++				compatible = "spacemit,k1-i2s";
++				reg = <0x0 0xd4026800 0x0 0x30>;
++				clocks = <&syscon_mpmu CLK_I2S_SYSCLK>,
++					 <&syscon_mpmu CLK_I2S_BCLK>,
++					 <&syscon_apbc CLK_SSPA1_BUS>,
++					 <&syscon_apbc CLK_SSPA1>;
++				clock-names = "sysclk", "bclk", "bus", "func";
++				assigned-clocks = <&syscon_apbc CLK_SSPA1>;
++				assigned-clock-rates = <1536000>;
++				dmas = <&pdma K1_PDMA_I2S1_TX>, <&pdma K1_PDMA_I2S1_RX>;
++				dma-names = "tx", "rx";
++				resets = <&syscon_apbc RESET_SSPA1>;
++				#sound-dai-cells = <0>;
++				status = "disabled";
++			};
++
+ 			qspi: spi@d420c000 {
+ 				compatible = "spacemit,k1-qspi";
+ 				#address-cells = <1>;
+@@ -1350,6 +1384,19 @@ emmc: mmc@d4281000 {
+ 				interrupts = <101>;
+ 				status = "disabled";
+ 			};
++
++			sdio1: mmc@d4280800 {
++				compatible = "spacemit,k1-sdhci";
++				reg = <0x0 0xd4280800 0x0 0x200>;
++				clocks = <&syscon_apmu CLK_SDH_AXI>,
++					 <&syscon_apmu CLK_SDH1>;
++				clock-names = "core", "io";
++				resets = <&syscon_apmu RESET_SDH_AXI>,
++					 <&syscon_apmu RESET_SDH1>;
++				reset-names = "axi", "sdh";
++				interrupts = <100>;
++				status = "disabled";
++			};
+ 		};
+ 	};
+ };
+-- 
+2.47.3
+
