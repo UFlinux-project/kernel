@@ -31,7 +31,7 @@
 #define __EC_FSM_FOE_H__
 
 #include "globals.h"
-#include "../include/ecrt.h"
+#include "ecrt.h"
 #include "datagram.h"
 #include "slave.h"
 #include "foe_request.h"

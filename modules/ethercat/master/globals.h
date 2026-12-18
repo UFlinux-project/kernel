@@ -27,8 +27,13 @@
 #ifndef __EC_MASTER_GLOBALS_H__
 #define __EC_MASTER_GLOBALS_H__
 
-#include "../include/globals.h"
-#include "../include/ecrt.h"
+/* Pathless, so that the package does not depend on where it is mounted; the
+ * -I flags of the top-level Kbuild provide ../include.  Angle brackets are
+ * required here because this file is itself called globals.h, and gcc searches
+ * the directory of the including file first.
+ */
+#include <globals.h>
+#include "ecrt.h"
 
 /*****************************************************************************
  * EtherCAT master

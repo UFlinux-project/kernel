@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# kbuild artifacts. Building this package with M=<path> puts the objects
+# next to the sources unless KBUILD_EXTMOD_OUTPUT is used, so ignore them all.
+
+*.o
+*.o.*
+.*.cmd
+*.mod
+*.mod.c
+*.ko
+*.symvers
+*.order
+*.d
+.tmp_versions/
+modules.builtin
+modules.builtin.modinfo
+modules.ext.symvers
+Module.symvers
+modules.order

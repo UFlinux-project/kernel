@@ -31,7 +31,7 @@
 
 #include <linux/list.h>
 
-#include "../include/ecrt.h"
+#include "ecrt.h"
 
 #include "globals.h"
 

@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# Build description for the EtherCAT master and device drivers.
+#
+# This file is the single source of truth for what gets built.  It is a
+# kbuild file, so it works both as the top-level description of an external
+# module tree (M=...) and, if the directory is moved back into
+# drivers/net/ethercat/, as the kbuild file of that directory.  The option
+# names come from Kconfig; only the obj-y lines of the old in-tree
+# Makefile are replaced here, by obj-m, because out of tree nothing can be
+# built in.
+#
+# Out of tree the symbols below are not in the kernel configuration, so they
+# default to m.  Override any of them on the command line to skip a module:
+#
+#	make M=$(pwd) CONFIG_EC_X1_EMAC=n modules
+#
+# A kernel that still carries these drivers in tree can have them set to y;
+# out of tree there is no built-in, so any enabled value becomes m.
+
+CONFIG_EC_MASTER ?= m
+CONFIG_EC_GENERIC ?= m
+CONFIG_EC_X1_EMAC ?= m
+
+CONFIG_EC_MASTER := $(if $(filter-out n,$(CONFIG_EC_MASTER)),m)
+CONFIG_EC_GENERIC := $(if $(filter-out n,$(CONFIG_EC_GENERIC)),m)
+CONFIG_EC_X1_EMAC := $(if $(filter-out n,$(CONFIG_EC_X1_EMAC)),m)
+
+export CONFIG_EC_MASTER CONFIG_EC_GENERIC CONFIG_EC_X1_EMAC
+
+obj-$(CONFIG_EC_MASTER) += master/
+obj-$(CONFIG_EC_GENERIC) += device/
+obj-$(CONFIG_EC_X1_EMAC) += device/
+
+# The master, the device drivers and the shared ecrt.h/globals.h/config.h
+# live in sibling directories of this package.  Name them explicitly so that
+# the tree does not depend on where it is placed: neither in the kernel tree
+# nor relative to the object directory.
+#
+# include/ comes first so that a bare #include "globals.h" from a file that
+# has no local globals.h (the device drivers) picks up the shared
+# include/globals.h; the master's own master/globals.h still wins for files
+# in master/, because gcc searches the directory of the including file first.
+subdir-ccflags-y += -I$(src)/include -I$(src)/master -I$(src)/device

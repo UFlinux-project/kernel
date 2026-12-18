@@ -31,7 +31,7 @@
 
 #include <linux/interrupt.h>
 
-#include "../device/ecdev.h"
+#include "ecdev.h"
 #include "globals.h"
 
 /**
