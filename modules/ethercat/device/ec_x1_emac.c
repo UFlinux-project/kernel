@@ -21,7 +21,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
-#include <linux/of_gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/of_net.h>
 #include <linux/of_mdio.h>
 #include <linux/of_irq.h>
@@ -1131,49 +1131,51 @@ static int emac_mii_reset(struct mii_bus *bus)
 {
 	struct emac_priv *priv = bus->priv;
 	struct device *dev = &priv->pdev->dev;
-	int rst_gpio, ldo_gpio;
+	struct device_node *np = dev->of_node;
+	struct gpio_desc *ldo;
+	struct gpio_desc *rst;
 	int active_state;
 	u32 delays[3] = {0};
 
-	if (dev->of_node) {
-		struct device_node *np = dev->of_node;
+	if (!np)
+		return 0;
 
-		if (!np)
-			return 0;
+	/* The legacy integer GPIO API (of_get_named_gpio() + gpio_request())
+	 * was removed from the kernel, so the two lines are looked up as
+	 * descriptors.  Their levels are driven with the *_raw() accessors:
+	 * whether the reset line is active low comes from the vendor
+	 * "emac,reset-active-low" property, not from the flags of the GPIO
+	 * specifier, so gpiod must not apply a polarity on top of the one the
+	 * driver computes here.  Requested with devm_(), which also fixes the
+	 * old code leaking both GPIOs on driver unbind.
+	 */
+	ldo = devm_gpiod_get_index_optional(dev, "emac,ldo", 0, GPIOD_ASIS);
+	if (IS_ERR(ldo))
+		return 0;
+	if (ldo)
+		gpiod_direction_output_raw(ldo, 1);
 
-		ldo_gpio = of_get_named_gpio(np, "emac,ldo-gpio", 0);
-		if (ldo_gpio >= 0) {
-			if (gpio_request(ldo_gpio, "mdio-ldo"))
-				return 0;
+	rst = devm_gpiod_get_index_optional(dev, "emac,reset", 0, GPIOD_ASIS);
+	if (IS_ERR(rst) || !rst)
+		return 0;
 
-			gpio_direction_output(ldo_gpio, 1);
-		}
+	active_state = of_property_read_bool(np,
+					     "emac,reset-active-low");
+	of_property_read_u32_array(np,
+				   "emac,reset-delays-us", delays, 3);
 
-		rst_gpio = of_get_named_gpio(np, "emac,reset-gpio", 0);
-		if (rst_gpio < 0)
-			return 0;
+	gpiod_direction_output_raw(rst, active_state ? 1 : 0);
+	if (delays[0])
+	        msleep(DIV_ROUND_UP(delays[0], 1000));
 
-		active_state = of_property_read_bool(np,
-						     "emac,reset-active-low");
-		of_property_read_u32_array(np,
-					   "emac,reset-delays-us", delays, 3);
+	gpiod_set_raw_value(rst, active_state ? 0 : 1);
+	if (delays[1])
+	        msleep(DIV_ROUND_UP(delays[1], 1000));
 
-		if (gpio_request(rst_gpio, "mdio-reset"))
-			return 0;
+	gpiod_set_raw_value(rst, active_state ? 1 : 0);
+	if (delays[2])
+	        msleep(DIV_ROUND_UP(delays[2], 1000));
 
-		gpio_direction_output(rst_gpio,
-		                      active_state ? 1 : 0);
-		if (delays[0])
-		        msleep(DIV_ROUND_UP(delays[0], 1000));
-
-		gpio_set_value(rst_gpio, active_state ? 0 : 1);
-		if (delays[1])
-		        msleep(DIV_ROUND_UP(delays[1], 1000));
-
-		gpio_set_value(rst_gpio, active_state ? 1 : 0);
-		if (delays[2])
-		        msleep(DIV_ROUND_UP(delays[2], 1000));
-        }
 	return 0;
 }
 
@@ -1634,7 +1636,8 @@ err_netdev:
 	return ret;
 }
 
-static int emac_remove(struct platform_device *pdev)
+/* platform_driver::remove became void-returning. */
+static void emac_remove(struct platform_device *pdev)
 {
 	struct emac_priv *priv = platform_get_drvdata(pdev);
 	ecdev_close(priv->ecdev);
@@ -1647,7 +1650,6 @@ static int emac_remove(struct platform_device *pdev)
 	clk_disable_unprepare(priv->mac_clk);
 	if (priv->ref_clk_frm_soc)
 		clk_disable_unprepare(priv->phy_clk);
-	return 0;
 }
 
 static void emac_shutdown(struct platform_device *pdev)

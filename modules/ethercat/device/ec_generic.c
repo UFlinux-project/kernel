@@ -28,11 +28,12 @@
 #include <linux/module.h>
 #include <linux/device.h>
 #include <linux/err.h>
+#include <linux/string.h>
 #include <linux/version.h>
 #include <linux/if_arp.h> /* ARPHRD_ETHER */
 #include <linux/etherdevice.h>
 
-#include "../include/globals.h"
+#include "globals.h"
 #include "ecdev.h"
 
 #define PFX "ec_generic: "
@@ -40,17 +41,6 @@
 #define ETH_P_ETHERCAT 0x88A4
 
 #define EC_GEN_RX_BUF_SIZE 1600
-
-#if defined(CONFIG_SUSE_KERNEL) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
-#include <linux/suse_version.h>
-#else
-#  ifndef SUSE_VERSION
-#    define SUSE_VERSION 0
-#  endif
-#  ifndef SUSE_PATCHLEVEL
-#    define SUSE_PATCHLEVEL 0
-#  endif
-#endif
 
 /****************************************************************************/
 
@@ -158,12 +148,8 @@ int ec_gen_device_init(
     dev->socket = NULL;
     dev->rx_buf = NULL;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 17, 0)
     dev->netdev = alloc_netdev(sizeof(ec_gen_device_t *), &null,
             NET_NAME_UNKNOWN, ether_setup);
-#else
-    dev->netdev = alloc_netdev(sizeof(ec_gen_device_t *), &null, ether_setup);
-#endif
     if (!dev->netdev) {
         return -ENOMEM;
     }
@@ -215,13 +201,8 @@ int ec_gen_device_create_socket(
         return -ENOMEM;
     }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 2, 0)
     ret = sock_create_kern(&init_net, PF_PACKET, SOCK_RAW,
             htons(ETH_P_ETHERCAT), &dev->socket);
-#else
-    ret = sock_create_kern(PF_PACKET, SOCK_RAW, htons(ETH_P_ETHERCAT),
-            &dev->socket);
-#endif
     if (ret) {
         printk(KERN_ERR PFX "Failed to create socket (ret = %i).\n", ret);
         return ret;
@@ -234,7 +215,11 @@ int ec_gen_device_create_socket(
     sa.sll_family = AF_PACKET;
     sa.sll_protocol = htons(ETH_P_ETHERCAT);
     sa.sll_ifindex = desc->ifindex;
-    ret = kernel_bind(dev->socket, (struct sockaddr *) &sa, sizeof(sa));
+    /* kernel_bind() takes a struct sockaddr_unsized * since the in-kernel
+     * socket API stopped using the sizeless struct sockaddr.
+     */
+    ret = kernel_bind(dev->socket, (struct sockaddr_unsized *) &sa,
+            sizeof(sa));
     if (ret) {
         printk(KERN_ERR PFX "Failed to bind() socket to interface"
                 " (ret = %i).\n", ret);
@@ -258,11 +243,7 @@ int ec_gen_device_offer(
     int ret = 0;
 
     dev->used_netdev = desc->netdev;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0) || (SUSE_VERSION == 15 && SUSE_PATCHLEVEL >= 5)
     eth_hw_addr_set(dev->netdev, desc->dev_addr);
-#else
-    memcpy(dev->netdev->dev_addr, desc->dev_addr, ETH_ALEN);
-#endif
 
     dev->ecdev = ecdev_offer(dev->netdev, ec_gen_poll, THIS_MODULE);
     if (dev->ecdev) {
@@ -433,7 +414,7 @@ int __init ec_gen_init_module(void)
             rcu_read_unlock();
             goto out_err;
         }
-        strncpy(desc->name, netdev->name, IFNAMSIZ);
+        strscpy_pad(desc->name, netdev->name, IFNAMSIZ);
         desc->netdev = netdev;
         desc->ifindex = netdev->ifindex;
         memcpy(desc->dev_addr, netdev->dev_addr, ETH_ALEN);

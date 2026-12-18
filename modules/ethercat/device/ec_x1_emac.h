@@ -6,7 +6,7 @@
 #include <linux/ptp_clock_kernel.h>
 
 /* EtherCAT includes */
-#include "../include/globals.h"
+#include "globals.h"
 #include "ecdev.h"
 
 #define PHY_INTF_RGMII					BIT(2)
@@ -646,6 +646,11 @@ static int emac_init_hw(struct emac_priv *priv);
 static int emac_reset_hw(struct emac_priv *priv);
 static int emac_set_mac_addr(struct emac_priv *priv, const unsigned char *addr);
 static int emac_down(struct emac_priv *priv);
+
+/* Defined in ec_x1_emac.c, handed to the master via ecdev_offer().  Prototype
+ * required by -Wmissing-prototypes.
+ */
+void emac_ec_poll(struct net_device *ndev);
 
 static int emac_alloc_tx_resources(struct emac_priv *priv);
 static int emac_alloc_rx_resources(struct emac_priv *priv);
