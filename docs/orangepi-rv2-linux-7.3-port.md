@@ -300,12 +300,14 @@ counted in port-days rather than rebase-days.
 | 0 harness | done: `v7.3.9` + `rv2_defconfig` builds `Image` and `spacemit/k1-orangepi-rv2.dtb` with gcc and with `LLVM=1` |
 | 1 upstream parity | not started; needs the board, so nothing here is verified beyond compiling |
 | 2 connectivity | in tree: Wi-Fi, BT, EEPROM MAC, cpufreq, thermal. Untested on hardware |
-| 3 board DTS | done as patches `0001`–`0003`; the vendor's 1193 lines are not all relevant and the rest is deliberate |
+| 3 board DTS | done as patches `0001`–`0004`; the vendor's 1193 lines are not all relevant and the rest is deliberate |
 | 4 display | in progress, `drm/ky` → `drivers/gpu/drm/spacemit` |
 | 5 GPU | blocked, see below |
-| 6 multimedia | in progress, JPU/V2D/encoder assessment first |
-| 6b camera | in progress, stage 1 (compile on 7.3) |
-| 6c EtherCAT | in progress as `modules/ethercat`, out of tree |
+| 6 multimedia | JPU ported in tree as `spacemit,k1-jpeg`; V2D and the VeriSilicon codec get nodes but stay out of tree |
+| 6b camera | stage 1 done: eight commits, CSI-2 PHY/CCIC/VI/ISP/CPP/sensor, nodes disabled |
+| 6c EtherCAT | done as `modules/ethercat`: `ec_master`, `ec_generic`, `ec_x1` build against 7.3.9 with no warnings |
+| — watchdog | done: `drivers/watchdog/spacemit_k1_wdt.c`, the one board-enabled vendor block with no upstream counterpart |
+| — SoC | done: `spacemit-k1-reboot-mode` (enabled) and `spacemit-k1-socinfo` (needs an eFuse provider, so disabled) |
 | 7 upstream | patches `0002` and `0003` are ready to send once the tree has been booted |
 
 **Why the GPU node is still absent.** Four independent things must hold and none of them does yet:
@@ -315,6 +317,65 @@ domain needs is 7.4-generation; `powervr` refuses BVNC `36.29.52.182` without `e
 nothing, so `CONFIG_DRM_POWERVR` is set and the node waits. `drivers/pmdomain/spacemit` is still
 absent from `master` as of today, which confirms the 7.4 estimate.
 
+**The watchdog had no upstream counterpart and is now in tree.** `drivers/watchdog/x1_wdt.c`, 857
+vendor lines, is enabled on this board and nothing in `drivers/watchdog` covers the block. The port
+is 212 lines: a 16 bit counter at 256 Hz, an unlock pair in front of every register write, a timeout
+range of one to 255 seconds, and one MPMU bit (`MPMU_APRR` bit 4) that releases the reset output —
+without it a timeout is an event that resets nothing. Three vendor behaviours were left out on
+purpose: its restart handler (this board reboots through the P1 PMIC), the in-kernel hrtimer feed
+(the vendor board file disabled it anyway), and the reboot-command buffer for the bootloader (the
+restart driver's job, no caller here). `include/soc/spacemit/k1-syscon.h` gained the APRR offset.
+
+**Multimedia split three ways.** The JPU is a small, self-contained JPEG encoder with no upstream
+equivalent, so it is in tree as `spacemit,k1-jpeg`, a normal V4L2 M2M driver: GStreamer
+`v4l2jpegenc` and `ffmpeg -c:v mjpeg` work with no SpacemiT library, and the vendor `libjpu`
+`JDI_IOCTL_*` ABI is not carried. The 2D engine (`v2d`) is not a decoder at all — it is a
+misc-device `write()` task ABI with dma-fences, and porting it means choosing between the DRM
+copy/blend uAPI and a vendor module, so it is out of tree with its node described. The VeriSilicon
+codec is 31 990 lines whose frontend is the private `mvx` API and whose firmware is `linlon-*.fwb`;
+the upstream home is the stateless uAPI driver, which is a rewrite rather than a port, so it too is
+described and disabled. The bit layouts of the JPEG encode path are reconstructed from the i.MX6
+JPU and still need hardware.
+
+**Camera is stage 1 only, deliberately.** The eight ported blocks compile and link against 7.3 and
+every node is `status = "disabled"`. The vendor ISP and CPP halves are driven by a closed
+`libisp`/`libcpp` provider in user space, so enabling the nodes today yields media entities no
+application can drive. The board wires the pipeline to the CSI1 and CSI3 connectors with power-down
+and reset on GPIOs 113/111 and 114/97; that is recorded in the board file as a comment so the first
+person to bring a sensor up does not have to rediscover it.
+
+**EtherCAT is a package, and its age is the risk, not the build.** The IgH master builds clean
+against 7.3.9 after eight fixes, and the interface is `/dev/EtherCAT0` plus the ioctls of `master/
+ioctl.h`, unchanged from IgH 1.6.1 through 1.6.14, so any 1.6.x `libethercat` works. Two findings
+matter. The vendor copy dropped the four `EXPORT_SYMBOL()` lines at the end of `master/module.c`, so
+`ecdev_offer()` was unexported: invisible while everything is `=y`, fatal for a loadable `ec_x1.ko`,
+and restored. And pristine upstream 1.6.1 fails the same build with the same six errors while 1.6.14
+compiles clean, with `master/module.c` and `devices/ecdev.h` identical between them — so the package
+should be rebased onto 1.6.14 and left carrying only the DT probe, `ec_x1_emac.c`, one include path
+and the build files. Upstream fixed four error-path bugs since 1.6.1 that a real bus will hit. The
+lasting liability is `ec_x1_emac.c`: 1682 lines of vendor NIC driver no upstream fix will cover.
+
+**Vendor blocks that need no parity work, with the reason.** `i2c3`, `i2c4`, `i2c6`, `i2c7`, `spi3`
+and the goodix touchscreen are `status = "disabled"` in the vendor board file, so nothing to carry.
+eFuse, IR, CAN, ADC and the RNG are not enabled on this board. `ky_lid.c` is dead code (no
+`ky,x1-lid` node exists in any vendor DT; `gpio-keys` with `EV_SW`/`SW_LID` is the replacement),
+`ky-rf/` is replaced by `mmc-pwrseq-simple` plus brcmfmac `host-wake` plus the `brcm,bcm43438-bt`
+shutdown GPIO, `x1-dma-range.c` is an empty shell for `ky-dram-bus` nodes that do not exist
+upstream, and `drivers/soc/ky/pm/` is a copy of the SBI SUSP code already in
+`arch/riscv/kernel/suspend.c`.
+
+**What is blocked behind the APMU power domains.** The AI core (`&rcpu`, `ky,x1-rproc` plus
+`drivers/mailbox/ky`, 567 lines) needs `X1_PMU_AUD_PWR_DOMAIN`, and `ddr-bw/` needs DDRC counters.
+Both wait for the same genpd series as the GPU. That series is also where the gaps that actually
+affect suspend-to-RAM live: the vendor provider additionally does `pm_clk` consumer clock gating,
+regulator gating through `vin-supply-names`, the `BUS` and `DUMMY` domains, sub-domains,
+`GENPD_FLAG_ACTIVE_WAKEUP` for AUDIO, an APCR/AWUCRM syscore save-restore with hard-coded wake
+sources, and the cpuidle QoS votes in `atomic_qos.c`. The posted v5 series covers the domains and
+their power sequences and none of that, so S2R on a mainline kernel is not at parity yet; the seven
+questions for SpacemiT are in `/tmp/opencode/report-soc.md`.
+
 **What has not been done at all yet:** booting. Everything above is compile-and-inspect evidence.
 The first boot of `Image` + `spacemit/k1-orangepi-rv2.dtb` through the vendor U-Boot is the next
-real event, and it is the gate for sending `0002` and `0003` upstream.
+real event, and it is the gate for sending `0002` and `0003` upstream. The rewritten GPIO reset
+sequence in `ec_x1_emac.c` and the JPEG bit layouts are the two things to watch first with hardware
+attached.
