@@ -116,8 +116,8 @@ loop-mounting ask for, `hidraw` and the HID drivers for touchscreens and tablets
 and a 128 MiB CMA area behind the display buffers, the ALSA sequencer and OSS emulation, USB
 webcams, the Bluetooth profiles for headsets, keyboards and tethering, nftables, WireGuard, BPF JIT
 and fanotify. Section 10 of the porting document records the two audits that picked that list and
-what a desktop still does not get on this board: HDMI audio, since the ported display driver has no
-audio path, and 3D, since the GPU still has no node.
+what a desktop still does not get on this board: HDMI audio, which the vendor tree describes but
+leaves disabled and so has never been run by anyone, and 3D, since the GPU still has no node.
 
 The GPU is the one thing deliberately left disabled. Upstream's `powervr` driver (in
 `drivers/gpu/drm/imagination`, enabled as `CONFIG_DRM_POWERVR`) supports the K1's BXE-2-32 core in

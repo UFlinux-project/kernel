@@ -491,8 +491,10 @@ came along, because on a board those are how you get in when nothing else works.
 is a module except the symbols that have to be built in, so the resident footprint is where it was.
 
 **What a desktop still does not get here.** Audio is the 3.5 mm jack: the display port has no
-audio path, because the ported HDMI driver carries no codec and the vendor drove HDMI audio through
-a second I2S controller that is described but not wired to the display. 3D is Mesa's software
-rasteriser, because the GPU has no node. The camera nodes stay disabled. Suspend-to-RAM is not at
-parity. And none of this has been observed on a board: the audits say the drivers will bind, not
-that they work.
+audio path. The vendor tree carries one — `sound/soc/ky/ky-snd-sspa.c`, an ASoC platform driver for
+the HDMI audio block at `0xc0883900`, with a card driver of its own and a dummy codec — but its own
+board description leaves it `disabled`, so it is a driver that has never been heard from, not a
+feature the port dropped; carrying it would mean porting three vendor files and a second
+`simple-audio-card` for a path no one has run. 3D is Mesa's software rasteriser, because the GPU has
+no node. The camera nodes stay disabled. Suspend-to-RAM is not at parity. And none of this has been
+observed on a board: the audits say the drivers will bind, not that they work.
