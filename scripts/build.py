@@ -368,6 +368,9 @@ def configure(kernel, obj, target, name, kbuild, bbr, gcc=False):
                "-d", "DEBUG_INFO_DWARF5", "-d", "DEBUG_INFO_DWARF4",
                "-d", "DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT",
                "-e", "TCP_CONG_ADVANCED", "-e", "TCP_CONG_CUBIC", "-e", symbol, "-e", selector,
+               # Clear the vendor choice before selecting opt-in anonymous huge pages.
+               "-e", "TRANSPARENT_HUGEPAGE", "-d", "TRANSPARENT_HUGEPAGE_ALWAYS",
+               "-d", "TRANSPARENT_HUGEPAGE_NEVER", "-e", "TRANSPARENT_HUGEPAGE_MADVISE",
                "-e", "LRU_GEN", "-e", "LRU_GEN_ENABLED", "-e", "SWAP", "-e", "ZSWAP", "-d", "ZSWAP_DEFAULT_ON",
                "-e", "ZSWAP_COMPRESSOR_DEFAULT_ZSTD", "-e", "CRYPTO_LZ4", "-e", "CRYPTO_ZSTD",
                "-m", "ZRAM", "-e", "ZRAM_BACKEND_LZ4", "-e", "ZRAM_BACKEND_ZSTD",
@@ -467,6 +470,8 @@ def configure(kernel, obj, target, name, kbuild, bbr, gcc=False):
     else:
         set_config("-e", "LTO_NONE", "-d", "LTO_CLANG_THIN", "-d", "LTO_CLANG_THIN_DIST")
     effective = normalize()
+    if effective.get("TRANSPARENT_HUGEPAGE") != "y" or effective.get("TRANSPARENT_HUGEPAGE_MADVISE") != "y":
+        raise SystemExit(f"{name}: transparent huge pages must default to madvise")
     if effective.get(symbol) != "y" or effective.get("DEFAULT_TCP_CONG") != f'"{algorithm}"':
         raise SystemExit("BBRv3 was not built in as the default TCP congestion control")
     missing_crypto = [f"CONFIG_{key}" for key in crypto if effective.get(key) != "y"]

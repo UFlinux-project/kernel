@@ -57,6 +57,11 @@ Profiled ARM64 releases use PGO. Set `KERNEL_AARCH64_BOLT_RUNNER` to an Ubuntu 2
 
 ## Memory footprint policy
 
+All flavors default to `madvise` for anonymous transparent huge pages from early boot,
+including live sessions. The build checks `CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y`
+after Kconfig normalization. To override this default, pass `transparent_hugepage=always`
+or `transparent_hugepage=never` on the kernel command line.
+
 The measured baseline for `virt-x86_64` was about 25.7 MiB resident at `Freeing unused kernel image`. The policy below is per-flavor data in `targets.json`, applied by `scripts/build.py` and re-checked after Kconfig normalization, so a flavor can opt back in without a code change.
 
 - `KALLSYMS_ALL` and `LATENCYTOP` are off. `LATENCYTOP` selects both `KALLSYMS_ALL` and `SCHEDSTATS`, so all three are cleared in one pass. `KALLSYMS_ALL` alone is 1.4 MiB of `.rodata` on the guest flavor. `KALLSYMS` stays on, so `perf`, `ftrace`, and lockdep still resolve symbols.
