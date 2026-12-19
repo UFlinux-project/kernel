@@ -1,7 +1,7 @@
-From ceb672c2bcf6d65509f9d426fbc250378cec246a Mon Sep 17 00:00:00 2001
+From 391ca0407a8dea52cbbb06ab70218581da9560be Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:19:54 +0000
-Subject: [PATCH 07/26] media: spacemit: add K1 JPEG encoder (JPU) driver
+Subject: [PATCH 06/25] media: spacemit: add K1 JPEG encoder (JPU) driver
 
 The SpacemiT K1 contains a Chipidea/VeriSilicon NetMedia MJPEG codec core, called
 "JPU" in the vendor tree, with a local MMU (translation buffer unit, TBU) in front
@@ -171,10 +171,10 @@ index 000000000..9a9514a26
 +
 +...
 diff --git a/MAINTAINERS b/MAINTAINERS
-index 782389bd5..4a6385e39 100644
+index 38fdab455..915a0ec7d 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -25742,6 +25742,13 @@ S:	Maintained
+@@ -26397,6 +26397,13 @@ S:	Maintained
  F:	Documentation/devicetree/bindings/i2c/spacemit,k1-i2c.yaml
  F:	drivers/i2c/busses/i2c-k1.c
  
@@ -233,10 +233,10 @@ index 5caf0dcba..b7e2653c2 100644
  			compatible = "spacemit,k1-syscon-rcpu";
  			reg = <0x0 0xc0880000 0x0 0x2048>;
 diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
-index 5d3632fca..b455e3956 100644
+index 9bbfbdcec..480e8914b 100644
 --- a/arch/riscv/configs/rv2_defconfig
 +++ b/arch/riscv/configs/rv2_defconfig
-@@ -198,6 +198,8 @@ CONFIG_REGULATOR_GPIO=y
+@@ -197,6 +197,8 @@ CONFIG_REGULATOR_GPIO=y
  CONFIG_MEDIA_SUPPORT=m
  CONFIG_MEDIA_PLATFORM_SUPPORT=y
  CONFIG_VIDEO_CADENCE_CSI2RX=m

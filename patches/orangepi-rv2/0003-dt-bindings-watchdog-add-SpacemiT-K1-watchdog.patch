@@ -1,7 +1,7 @@
-From b207d59fb1876318c2ed90002b5266d28e8886fe Mon Sep 17 00:00:00 2001
+From 23b8a702a4efb760f5958139c9f049ca4d058582 Mon Sep 17 00:00:00 2001
 From: RV2 port <build@uflinux>
 Date: Fri, 18 Dec 2026 18:08:31 +0000
-Subject: [PATCH 04/26] dt-bindings: watchdog: add SpacemiT K1 watchdog
+Subject: [PATCH 03/25] dt-bindings: watchdog: add SpacemiT K1 watchdog
 
 The watchdog block in the K1 SoC counts at 256 Hz out of a 16 bit counter, so
 the timeout range is one to 255 seconds, and every write to a counter register

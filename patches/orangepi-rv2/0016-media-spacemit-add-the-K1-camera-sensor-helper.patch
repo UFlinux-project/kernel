@@ -1,7 +1,7 @@
-From 6752e70ed3e4f2dff8cec047797fa9fb2210e4d4 Mon Sep 17 00:00:00 2001
+From b5e8c1ecb03c83f5b2e5c4c3b212c36531df6faa Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:37:39 +0000
-Subject: [PATCH 17/26] media: spacemit: add the K1 camera sensor helper
+Subject: [PATCH 16/25] media: spacemit: add the K1 camera sensor helper
 
 Port the vendor's sensor helper (sensor/cam_sensor.c) as spacemit-sensor.ko.
 

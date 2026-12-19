@@ -1,7 +1,7 @@
-From 159a74e1bd0f6a1b90c10c9e2d3802ebc323fe39 Mon Sep 17 00:00:00 2001
+From 1c7c558a0764f03110b6597a91029d8077428b95 Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:04:17 +0000
-Subject: [PATCH 10/26] soc: spacemit: add K1 boot mode selection driver
+Subject: [PATCH 09/25] soc: spacemit: add K1 boot mode selection driver
 
 The vendor tree the Orange Pi RV2 support came from keeps its SoC support
 code in drivers/soc/ky/. Every file in there was compared against what
@@ -186,10 +186,10 @@ index 5972af1af..f99c8ddff 100644
  			compatible = "spacemit,k1-plic", "sifive,plic-1.0.0";
  			reg = <0x0 0xe0000000 0x0 0x4000000>;
 diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
-index b455e3956..faffb9e93 100644
+index 480e8914b..50a3f14ea 100644
 --- a/arch/riscv/configs/rv2_defconfig
 +++ b/arch/riscv/configs/rv2_defconfig
-@@ -182,7 +182,9 @@ CONFIG_GPIO_SIFIVE=y
+@@ -181,7 +181,9 @@ CONFIG_GPIO_SIFIVE=y
  CONFIG_GPIO_SPACEMIT_K1=y
  CONFIG_GPIO_PCA953X=m
  CONFIG_GPIO_PCA953X_IRQ=y
@@ -200,7 +200,7 @@ index b455e3956..faffb9e93 100644
  CONFIG_CPU_THERMAL=y
  CONFIG_DEVFREQ_THERMAL=y
 diff --git a/drivers/soc/Kconfig b/drivers/soc/Kconfig
-index a2d65adff..2c9a9262b 100644
+index 483cbdcae..f31da0646 100644
 --- a/drivers/soc/Kconfig
 +++ b/drivers/soc/Kconfig
 @@ -24,6 +24,7 @@ source "drivers/soc/renesas/Kconfig"
@@ -208,11 +208,11 @@ index a2d65adff..2c9a9262b 100644
  source "drivers/soc/samsung/Kconfig"
  source "drivers/soc/sophgo/Kconfig"
 +source "drivers/soc/spacemit/Kconfig"
+ source "drivers/soc/st/Kconfig"
+ source "drivers/soc/starfive/Kconfig"
  source "drivers/soc/sunxi/Kconfig"
- source "drivers/soc/tegra/Kconfig"
- source "drivers/soc/ti/Kconfig"
 diff --git a/drivers/soc/Makefile b/drivers/soc/Makefile
-index c9e689080..50eb1e41b 100644
+index 5a3efd683..82c8e7226 100644
 --- a/drivers/soc/Makefile
 +++ b/drivers/soc/Makefile
 @@ -30,6 +30,7 @@ obj-y				+= renesas/
@@ -220,9 +220,9 @@ index c9e689080..50eb1e41b 100644
  obj-$(CONFIG_SOC_SAMSUNG)	+= samsung/
  obj-y				+= sophgo/
 +obj-y				+= spacemit/
+ obj-y				+= st/
+ obj-y				+= starfive/
  obj-y				+= sunxi/
- obj-$(CONFIG_ARCH_TEGRA)	+= tegra/
- obj-y				+= ti/
 diff --git a/drivers/soc/spacemit/Kconfig b/drivers/soc/spacemit/Kconfig
 new file mode 100644
 index 000000000..ab8768e31

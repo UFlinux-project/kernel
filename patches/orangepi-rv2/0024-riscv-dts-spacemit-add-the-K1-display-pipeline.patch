@@ -1,7 +1,7 @@
-From 49a90f0477130cfd7f50e2c9b58f2e288f80f910 Mon Sep 17 00:00:00 2001
+From 2ef25806b0a5f81c1ccd9ee87015813d68967e11 Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:46:10 +0000
-Subject: [PATCH 25/26] riscv: dts: spacemit: add the K1 display pipeline
+Subject: [PATCH 24/25] riscv: dts: spacemit: add the K1 display pipeline
 
 The upstream K1 description has no display nodes at all, so the DRM driver has
 nothing to bind to. The addresses, interrupts and clock and reset indices are

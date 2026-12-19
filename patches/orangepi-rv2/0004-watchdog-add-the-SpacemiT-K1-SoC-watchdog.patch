@@ -1,7 +1,7 @@
-From 84164aaee5b0dea8e12136d74b3c93f0aeee0ad1 Mon Sep 17 00:00:00 2001
+From c88eef6e8017b71fb45f9340a9efa6bfa7a97f5a Mon Sep 17 00:00:00 2001
 From: RV2 port <build@uflinux>
 Date: Fri, 18 Dec 2026 18:08:40 +0000
-Subject: [PATCH 05/26] watchdog: add the SpacemiT K1 SoC watchdog
+Subject: [PATCH 04/25] watchdog: add the SpacemiT K1 SoC watchdog
 
 The K1 watchdog has been carried in the vendor tree as drivers/watchdog/x1_wdt.c
 since the first Kylin release, and the Orange Pi RV2 enables it. Nothing in

@@ -7,7 +7,7 @@ GitHub Actions builds installable Alpine APKs for six generic or virtual-machine
 | `x86_64`, `aarch64`, `riscv64` | Matching Alpine architecture | Latest stable kernel.org release, with Alpine's stable generic configs |
 | `nvidia` | `x86_64` | Same as `x86_64`, plus the latest NVIDIA open GPU kernel modules as a third package |
 | `virt-x86_64`, `virt-aarch64` | `x86_64`, `aarch64` | Same kernel.org source, with Alpine's stable VirtIO guest configs |
-| `orangepi-rv2` | `riscv64` | Same kernel.org source as `x86_64`, with the RV2 patch set and `rv2_defconfig` |
+| `orangepi-rv2` | `riscv64` | Newest release of the series its patch set tracks, 7.4 today, release candidate included, with the RV2 patch set and `rv2_defconfig` |
 | `dragon-q6a` | `aarch64` | The kernel referenced by Radxa's latest stable Q6A `linux-qcom` release |
 | `rpi` | `aarch64` | The kernel referenced by the latest stable Pi firmware release, with one 4 KiB `kernel8.img` for Pi 3, 4, and 5 |
 
@@ -91,20 +91,33 @@ The module does nothing until you name the cards to unlock, so installing it cha
 
 ### The Orange Pi RV2 flavor
 
-The RV2 is the same kernel.org release the generic flavors use, configured by `rv2_defconfig`
-in the tree and carried by `patches/orangepi-rv2/`, so the configuration and the board
-description are reviewable, diff against the base defconfig, and shrink as the work goes
-upstream. It used to build twice: the second flavor was Orange Pi's vendor recipe, Linux 6.6
-with Kylin's `ky/` driver tree, a downloaded vendor `.config` and four local build fixes,
-resolved from `orangepi-build` by an `orange` resolver. That recipe is gone, and with it the
-resolver and those four patches; `docs/orangepi-rv2-linux-7.3-port.md` keeps the vendor-tree
-anatomy, what each vendor block was replaced with, and how to bring the flavor back if a board
-ever needs it. The one thing the switch costs is that the device tree moves from `ky/` to
+The RV2 does not follow the release the generic flavors use. Its patch set is written against a
+kernel that has not been released yet, so the target names a series instead of a source
+(`"source": "rc-7.4"`) and the resolver takes the newest release of that series from kernel.org's
+own list: the release candidate while that is all there is, then 7.4, then 7.4.y, with nothing here
+to edit when the release ships. A candidate's archive comes from GitHub, because kernel.org
+publishes no tarball for one, and its package version is written `7.4_rc7`, since an APK version
+has one hyphen only, for its revision. The set lives in `patches/orangepi-rv2/` and the
+configuration in `rv2_defconfig` in the tree, so both are reviewable, diff against the base
+defconfig, and shrink as the work goes upstream. It used to build twice: the second flavor was
+Orange Pi's vendor recipe, Linux 6.6 with Kylin's `ky/` driver tree, a downloaded vendor `.config`
+and four local build fixes, resolved from `orangepi-build` by an `orange` resolver. That recipe is
+gone, and with it the resolver and those four patches;
+`docs/orangepi-rv2-vendor-to-mainline.md` keeps the vendor-tree anatomy, what each vendor block was
+replaced with, how to refresh the set onto a newer base, and how to bring the flavor back if a
+board ever needs it. The one thing the switch costs is that the device tree moves from `ky/` to
 `spacemit/`, which is a boot-entry change on a board installed under the old flavor.
 
 What the flavor describes: the console, both EMAC ports with MAC addresses read from the onboard EEPROM, eMMC and the SD slot with UHS modes, QSPI flash and its partitions, both PCIe lanes, USB, the P1 PMIC with its regulators, RTC and restart handler, the thermal sensor, CPU frequency scaling, the sys LED, PWM14 and the two header I2C buses. Onboard Wi-Fi and Bluetooth are described for in-tree `brcmfmac` and `hci_uart`'s bcm protocol instead of the vendor's 439k-line `bcmdhd`, and audio is the ES8323 codec behind `simple-audio-card`. None of it has been booted on a board yet.
 
-The GPU is the one thing deliberately left disabled. Upstream's `powervr` driver supports the K1's BXE-2-32 core, but the BVNC it reports, 36.29.52.182, is not in the driver's device table, the firmware is not in linux-firmware, and the APMU genpd driver the power domain needs only reaches stable in 7.4. The vendor `img-rogue` driver is a different generation with a private kernel-to-userspace ABI, so it is not carried as an optional module either; the two must never be mixed, because `img-rogue` pairs with the vendor GL blob and `powervr` pairs with Mesa's `pvr`. The display pipeline is in tree as `drivers/gpu/drm/spacemit`, with the HDMI path enabled and the DSI path described but panel-less; the camera stack is in tree with every node disabled, because its ISP half needs a closed provider library in user space; and the JPEG encoder is an ordinary V4L2 mem-to-mem driver, so `v4l2jpegenc` and `ffmpeg -c:v mjpeg` work with no vendor library. The 2D engine and the VeriSilicon video codec are the two blocks left without a driver, since their upstream homes are a rewrite rather than a port. EtherCAT stays out of tree, in `modules/ethercat`: it is the IgH EtherCAT master, whose master and device drivers share a private ABI, and IgH is itself an out-of-tree project. The flavor builds that package after the kernel and installs its three modules into the kernel module tree, so they are signed, compressed and packaged like an in-tree driver.
+The GPU is the one thing deliberately left disabled. Upstream's `powervr` driver (in
+`drivers/gpu/drm/imagination`, enabled as `CONFIG_DRM_POWERVR`) supports the K1's BXE-2-32 core in
+principle, but the BVNC it reports, 36.29.52.182, is not in the driver's table of accepted cores,
+which holds three entries, the firmware is not in linux-firmware, and the APMU genpd driver the
+power domain needs only reaches stable in 7.4. The vendor `img-rogue` driver is a different
+generation with a private kernel-to-userspace ABI, so it is not carried as an optional module
+either; the two must never be mixed, because `img-rogue` pairs with the vendor GL blob and
+`powervr` pairs with Mesa's `pvr`. The display pipeline is in tree as `drivers/gpu/drm/spacemit`, with the HDMI path enabled and the DSI path described but panel-less; the camera stack is in tree with every node disabled, because its ISP half needs a closed provider library in user space; and the JPEG encoder is an ordinary V4L2 mem-to-mem driver, so `v4l2jpegenc` and `ffmpeg -c:v mjpeg` work with no vendor library. The 2D engine and the VeriSilicon video codec are the two blocks left without a driver, since their upstream homes are a rewrite rather than a port. EtherCAT stays out of tree, in `modules/ethercat`: it is the IgH EtherCAT master, whose master and device drivers share a private ABI, and IgH is itself an out-of-tree project. The flavor builds that package after the kernel and installs its three modules into the kernel module tree, so they are signed, compressed and packaged like an in-tree driver.
 
 ## Publish and install
 

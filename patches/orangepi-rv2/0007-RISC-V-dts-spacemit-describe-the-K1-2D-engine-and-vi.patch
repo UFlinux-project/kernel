@@ -1,7 +1,7 @@
-From 974863360d745a899d230b6ca852f548ca51a0f0 Mon Sep 17 00:00:00 2001
+From 7cdb926da8416c3553db6f734deb0be092d1d67a Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:20:20 +0000
-Subject: [PATCH 08/26] RISC-V: dts: spacemit: describe the K1 2D engine and
+Subject: [PATCH 07/25] RISC-V: dts: spacemit: describe the K1 2D engine and
  video codec
 
 Two multimedia blocks are still missing from k1.dtsi: the 2D engine at

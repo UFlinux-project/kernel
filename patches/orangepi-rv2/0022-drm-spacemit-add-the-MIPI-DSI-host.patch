@@ -1,7 +1,7 @@
-From 4414690d0cecabe1bcf318808732134fc58b8800 Mon Sep 17 00:00:00 2001
+From cffa9d0c731d266bc76371c1c15f328a75e4388c Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:45:33 +0000
-Subject: [PATCH 23/26] drm/spacemit: add the MIPI DSI host
+Subject: [PATCH 22/25] drm/spacemit: add the MIPI DSI host
 
 The Synopsys DSI host of the K1 and the D-PHY behind it. The vendor tree made
 them two devices with the same reg, which is how they are described in its DT,

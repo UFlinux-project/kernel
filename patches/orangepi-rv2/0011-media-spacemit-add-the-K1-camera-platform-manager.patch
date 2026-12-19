@@ -1,7 +1,7 @@
-From 3747622cc0ab6f55bb815c171e319cbb86b863df Mon Sep 17 00:00:00 2001
+From ede9eca4c8779583cbf383b896d0b411ce489fa4 Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:36:55 +0000
-Subject: [PATCH 12/26] media: spacemit: add the K1 camera platform manager
+Subject: [PATCH 11/25] media: spacemit: add the K1 camera platform manager
 
 Add the shared skeleton of a driver directory for the camera capture stack
 of the SpacemiT K1 SoC, ported from the vendor's 6.6.63 tree, together with

@@ -1,8 +1,9 @@
-# Orange Pi RV2 — porting the `orange-pi-6.6-ky` vendor kernel onto Linux 7.3
+# Orange Pi RV2 — porting the `orange-pi-6.6-ky` vendor kernel onto mainline Linux
 
-Analysis of `orangepi-xunlong/linux-orangepi`, branch `orange-pi-6.6-ky`, and an implementation
-plan for a patchset that applies to current stable Linux (**7.3.9**, 2026-12-14) and gives the
-RV2 feature parity with the vendor kernel.
+Analysis of `orangepi-xunlong/linux-orangepi`, branch `orange-pi-6.6-ky`, and the implementation
+plan for the patchset that replaces it. The plan was written against the then-current stable Linux
+(**7.3.9**, 2026-12-14); the set now rides the newest **7.4** release, which is 7.4-rc7 as of
+19 Dec 2026, and section 9 records what that move changed.
 
 ---
 
@@ -300,12 +301,16 @@ drivers in the vendor tree, and only the `spacemit,*` one is upstream. That is w
 migration of individual blocks onto the in-tree drivers, block by block, and why the effort is
 counted in port-days rather than rebase-days.
 
+Patch numbers below are the current ones. The phase table records the state on `v7.3.9` as of
+18 Dec; section 9 covers the move to `v7.4-rc7`, which dropped the sync patch and renumbered the
+rest down by one.
+
 | Phase | State |
 | --- | --- |
 | 0 harness | done: `v7.3.9` + `rv2_defconfig` builds `Image` and `spacemit/k1-orangepi-rv2.dtb` with gcc and with `LLVM=1` |
 | 1 upstream parity | not started; needs the board, so nothing here is verified beyond compiling |
 | 2 connectivity | in tree: Wi-Fi, BT, EEPROM MAC, cpufreq, thermal. Untested on hardware |
-| 3 board DTS | done as patches `0001`–`0004`; the vendor's 1193 lines are not all relevant and the rest is deliberate |
+| 3 board DTS | done as patches `0001`–`0002`; the vendor's 1193 lines are not all relevant and the rest is deliberate |
 | 4 display | done as `drivers/gpu/drm/spacemit`: pipeline, planes, command list, per-plane MMU, DSI host, HDMI. HDMI path enabled, DSI has no panel |
 | 5 GPU | blocked, see below |
 | 6 multimedia | JPU ported in tree as `spacemit,k1-jpeg`; V2D and the VeriSilicon codec get nodes but stay out of tree |
@@ -313,7 +318,7 @@ counted in port-days rather than rebase-days.
 | 6c EtherCAT | done as `modules/ethercat`: `ec_master`, `ec_generic`, `ec_x1` build against 7.3.9 with no warnings |
 | — watchdog | done: `drivers/watchdog/spacemit_k1_wdt.c`, the one board-enabled vendor block with no upstream counterpart |
 | — SoC | done: `spacemit-k1-reboot-mode` (enabled) and `spacemit-k1-socinfo` (needs an eFuse provider, so disabled) |
-| 7 upstream | patches `0002` and `0003` are ready to send once the tree has been booted |
+| 7 upstream | patches `0001` and `0002` are ready to send once the tree has been booted |
 
 **Why the GPU node is still absent.** Four independent things must hold and none of them does yet:
 the `spacemit,k1-gpu` binding and node are still on the lists; the APMU genpd driver the power
@@ -402,6 +407,55 @@ questions for SpacemiT are in `/tmp/opencode/report-soc.md`.
 
 **What has not been done at all yet:** booting. Everything above is compile-and-inspect evidence.
 The first boot of `Image` + `spacemit/k1-orangepi-rv2.dtb` through the vendor U-Boot is the next
-real event, and it is the gate for sending `0002` and `0003` upstream. The rewritten GPIO reset
+real event, and it is the gate for sending `0001` and `0002` upstream. The rewritten GPIO reset
 sequence in `ec_x1_emac.c` and the JPEG bit layouts are the two things to watch first with hardware
 attached.
+
+## 9. Moving the set onto 7.4 — 19 Dec 2026
+
+The base moved to `v7.4-rc7` on branch `rv2-7.4`, and the set is 25 patches where it was 26. The
+table above describes the work as it landed on 7.3.9; what follows is the delta of the move.
+
+**One patch disappeared, as it was written it would.** `0001`, the sync of the K1 and RV2 board
+files with what upstream took during the 7.4 merge window, cherry-picked empty onto the new base:
+every one of those nine commits is in 7.4. The other 25 kept their content and moved down one
+number, so the board description now starts at the upstream 454-line file rather than at a
+backport of it.
+
+**The flavor names a series, not a version.** `targets.json` says `"source": "rc-7.4"` and
+`scripts/resolve.py` reads the newest entry of that series out of kernel.org's own release list:
+the candidate while that is all there is, then 7.4, then 7.4.y. Nothing here is edited when the
+release ships, and the patch set is never left behind a release it was written against. Two
+details are not obvious from the code. kernel.org publishes no tarball for a candidate — the source
+URL its release list gives is a cgit snapshot that answers with an empty body — so while the series
+is unreleased the archive comes from GitHub, as it does for the two vendor flavors, and the resolved
+version is checked against the list so a mis-tagged ref fails rather than builds the wrong kernel.
+And the version is written `7.4_rc7`, not `7.4-rc7`, because an APK version has one hyphen only,
+for its revision, so the package installs as `linux-uflinux-orangepi-rv2-7.4_rc7-r<revision>.apk`.
+
+**Two 7.4 API changes the ports had to follow.** In DRM, `drm_crtc_funcs.reset` and
+`drm_plane_funcs.reset` are gone: an object's initial state now comes from `atomic_create_state`,
+so the pipeline's CRTC and plane code builds that state with
+`__drm_atomic_helper_crtc_state_init()` and `__drm_atomic_helper_plane_state_init()` instead of
+resetting one, and `drm_simple_encoder_init()` was removed, so the HDMI transmitter calls
+`drm_encoder_init()` with its own `drm_encoder_funcs`. In V4L2, `v4l2_subdev_pad_ops.set_fmt` gained
+a `const struct v4l2_subdev_client_info *` argument ahead of the state, which touches all eight
+camera implementations and all seven call sites. Both fixes are folded into the commits that
+introduce the files they fix, not stacked on top, so the history stays bisectable and the exported
+patch set carries them. `drivers/gpu/drm/powervr` moved to `drivers/gpu/drm/imagination`, with the
+symbol unchanged; its table of accepted cores is still three BVNCs and still refuses the K1's, so
+the GPU stays node-less for the same three reasons as before.
+
+**The defconfig regenerated rather than merged.** `rv2_defconfig` was rewritten with
+`savedefconfig` on the new base instead of hand-merging lines. It is 332 lines and round-trips
+clean. Two lines fell out and neither is a lost feature: `CONFIG_PHY_SPACEMIT_K1_USB2` grew
+`default ARCH_SPACEMIT` upstream and `CONFIG_BLK_CGROUP` is now selected by something else the
+configuration already enables, and both are still on in the built `.config`. `CONFIG_SPI_MXIC`
+moved line because the base defconfig reordered its neighbours.
+
+**How the move was checked.** `make ARCH=riscv LLVM=1 Image dtbs modules` builds clean with no
+warnings, and `W=1` over `drivers/gpu/drm/spacemit` and `drivers/media/platform/spacemit` is silent.
+The exported set applies to a pristine `v7.4-rc7` checkout in file-name order and reproduces the
+branch tree exactly, compared by tree hash, which is the check `patches/orangepi-rv2/README.md`
+documents. Neither the 7.3.9 nor the 7.4-rc7 build has been booted, and `dt_binding_check` has
+never run on the fifteen schemas the set adds, because this host has no dtschema install.

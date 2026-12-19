@@ -1,7 +1,7 @@
-From 19875efb7ef93c6d72a1d8bd6f0dcd2960a7907d Mon Sep 17 00:00:00 2001
+From 163ee4ccc1849b01f75c62445f28be7319688b4d Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:37:14 +0000
-Subject: [PATCH 14/26] media: spacemit: add the K1 video input and ISP front
+Subject: [PATCH 13/25] media: spacemit: add the K1 video input and ISP front
  end
 
 Port the capture side of the K1 camera pipeline: the video input block
@@ -51,7 +51,7 @@ media controller and v4l2 API before submission.
 ---
  .../media/platform/spacemit/camera/Kconfig    |   23 +
  .../media/platform/spacemit/camera/Makefile   |    6 +
- .../spacemit/camera/isp-core/fe_isp.c         | 5432 +++++++++++++++++
+ .../spacemit/camera/isp-core/fe_isp.c         | 5439 +++++++++++++++++
  .../spacemit/camera/isp-core/fe_isp.h         |  284 +
  .../spacemit/camera/isp-core/hw-seq/hw_dma.c  |  346 ++
  .../spacemit/camera/isp-core/hw-seq/hw_dma.h  |  134 +
@@ -72,11 +72,11 @@ media controller and v4l2 API before submission.
  .../spacemit/camera/vi/spacemit-videobuf2.h   |   41 +
  .../platform/spacemit/camera/vi/subdev.c      |  476 ++
  .../platform/spacemit/camera/vi/subdev.h      |   79 +
- .../media/platform/spacemit/camera/vi/vdev.c  | 2379 ++++++++
+ .../media/platform/spacemit/camera/vi/vdev.c  | 2379 +++++++
  .../media/platform/spacemit/camera/vi/vdev.h  |  170 +
- .../platform/spacemit/camera/vi/vsensor.c     |  238 +
+ .../platform/spacemit/camera/vi/vsensor.c     |  239 +
  .../platform/spacemit/camera/vi/vsensor.h     |   49 +
- 27 files changed, 13472 insertions(+)
+ 27 files changed, 13480 insertions(+)
  create mode 100644 drivers/media/platform/spacemit/camera/isp-core/fe_isp.c
  create mode 100644 drivers/media/platform/spacemit/camera/isp-core/fe_isp.h
  create mode 100644 drivers/media/platform/spacemit/camera/isp-core/hw-seq/hw_dma.c
@@ -151,10 +151,10 @@ index e9f4bdfab..f1317fa43 100644
 +		 isp-core/hw-seq/hw_postpipe.o isp-core/hw-seq/hw_iommu.o
 diff --git a/drivers/media/platform/spacemit/camera/isp-core/fe_isp.c b/drivers/media/platform/spacemit/camera/isp-core/fe_isp.c
 new file mode 100644
-index 000000000..56f5e0e26
+index 000000000..4f395d9e3
 --- /dev/null
 +++ b/drivers/media/platform/spacemit/camera/isp-core/fe_isp.c
-@@ -0,0 +1,5432 @@
+@@ -0,0 +1,5439 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * fe_isp.c - x1isp front end
@@ -1087,6 +1087,7 @@ index 000000000..56f5e0e26
 +}
 +
 +static int fe_rawdump_subdev_pad_set_fmt(struct v4l2_subdev *sd,
++					 const struct v4l2_subdev_client_info *ci,
 +					 struct v4l2_subdev_state *state,
 +					 struct v4l2_subdev_format *format)
 +{
@@ -1378,6 +1379,7 @@ index 000000000..56f5e0e26
 +}
 +
 +static int fe_offline_channel_subdev_pad_set_fmt(struct v4l2_subdev *sd,
++						 const struct v4l2_subdev_client_info *ci,
 +						 struct v4l2_subdev_state *state,
 +						 struct v4l2_subdev_format *format)
 +{
@@ -1522,6 +1524,7 @@ index 000000000..56f5e0e26
 +}
 +
 +static int fe_formatter_subdev_pad_set_fmt(struct v4l2_subdev *sd,
++					   const struct v4l2_subdev_client_info *ci,
 +					   struct v4l2_subdev_state *state,
 +					   struct v4l2_subdev_format *format)
 +{
@@ -1866,6 +1869,7 @@ index 000000000..56f5e0e26
 +}
 +
 +static int fe_dwt_subdev_pad_set_fmt(struct v4l2_subdev *sd,
++				     const struct v4l2_subdev_client_info *ci,
 +				     struct v4l2_subdev_state *state,
 +				     struct v4l2_subdev_format *format)
 +{
@@ -1939,7 +1943,7 @@ index 000000000..56f5e0e26
 +		sd_format.format.height = dwt->pad_fmts[PAD_OUT].format.height;
 +		sd_format.stream = 0;
 +		remote_sd_in = media_entity_to_v4l2_subdev(remote_pad_in->entity);
-+		ret = v4l2_subdev_call(remote_sd_in, pad, set_fmt, NULL, &sd_format);
++		ret = v4l2_subdev_call(remote_sd_in, pad, set_fmt, NULL, NULL, &sd_format);
 +		if (ret) {
 +			cam_err("%s(%s) remote_pad_in set format(%ux%u code=0x%08x) failed",
 +				__func__, sc_subdev->name, sd_format.format.width, sd_format.format.height,
@@ -2144,6 +2148,7 @@ index 000000000..56f5e0e26
 +}
 +
 +static int fe_pipe_subdev_pad_set_fmt(struct v4l2_subdev *sd,
++				      const struct v4l2_subdev_client_info *ci,
 +				      struct v4l2_subdev_state *state,
 +				      struct v4l2_subdev_format *format)
 +{
@@ -2836,6 +2841,7 @@ index 000000000..56f5e0e26
 +}
 +
 +static int fe_hdr_combine_subdev_pad_set_fmt(struct v4l2_subdev *sd,
++					     const struct v4l2_subdev_client_info *ci,
 +					     struct v4l2_subdev_state *state,
 +					     struct v4l2_subdev_format *format)
 +{
@@ -2897,6 +2903,7 @@ index 000000000..56f5e0e26
 +}
 +
 +static int csi_subdev_pad_set_fmt(struct v4l2_subdev *sd,
++				  const struct v4l2_subdev_client_info *ci,
 +				  struct v4l2_subdev_state *state,
 +				  struct v4l2_subdev_format *format)
 +{
@@ -9250,7 +9257,7 @@ index 000000000..34d79d08a
 +#endif
 diff --git a/drivers/media/platform/spacemit/camera/vi/mlink.c b/drivers/media/platform/spacemit/camera/vi/mlink.c
 new file mode 100644
-index 000000000..120630cdb
+index 000000000..65a7791cd
 --- /dev/null
 +++ b/drivers/media/platform/spacemit/camera/vi/mlink.c
 @@ -0,0 +1,838 @@
@@ -9639,7 +9646,7 @@ index 000000000..120630cdb
 +		cam_dbg("set format(%dx%d mbus_code=0x%08x) to %s pad%d.",
 +			fmt.format.width, fmt.format.height, fmt.format.code,
 +			media_entity_name(remote_me), fmt.pad);
-+		ret = v4l2_subdev_call(remote_sd, pad, set_fmt, NULL, &fmt);
++		ret = v4l2_subdev_call(remote_sd, pad, set_fmt, NULL, NULL, &fmt);
 +		if (ret && ret != -ENOIOCTLCMD) {
 +			cam_err("%s set pad(%d) fmt(%dx%d code:0x%08x) to %s failed.",
 +				__func__, sink_pad_id, fmt.format.width,
@@ -10318,7 +10325,7 @@ index 000000000..6e2eb7728
 +#endif
 diff --git a/drivers/media/platform/spacemit/camera/vi/subdev.c b/drivers/media/platform/spacemit/camera/vi/subdev.c
 new file mode 100644
-index 000000000..614e59241
+index 000000000..c1f0e1123
 --- /dev/null
 +++ b/drivers/media/platform/spacemit/camera/vi/subdev.c
 @@ -0,0 +1,476 @@
@@ -10480,7 +10487,7 @@ index 000000000..614e59241
 +		return 0;
 +	case VIDIOC_SUBDEV_S_FMT:
 +		format = (struct v4l2_subdev_format *)arg;
-+		return v4l2_subdev_call(sd, pad, set_fmt, NULL, format);
++		return v4l2_subdev_call(sd, pad, set_fmt, NULL, NULL, format);
 +		break;
 +	default:
 +		cam_warn("%s(%s) unknown ioctl(%d)", __func__, sc_subdev->name, cmd);
@@ -10738,7 +10745,7 @@ index 000000000..614e59241
 +			v4l2_subdev_call(sd, pad, get_fmt, NULL, &pad_fmts[i]);
 +		}
 +		for (i = 0; i < sd->entity.num_pads; i++) {
-+			v4l2_subdev_call(sd, pad, set_fmt, NULL, &pad_fmts[i]);
++			v4l2_subdev_call(sd, pad, set_fmt, NULL, NULL, &pad_fmts[i]);
 +		}
 +	} else if (RESET_STAGE2 == val) {
 +		for (i = 0; i < sd->entity.num_pads; i++) {
@@ -10885,7 +10892,7 @@ index 000000000..bad9a0799
 +#endif
 diff --git a/drivers/media/platform/spacemit/camera/vi/vdev.c b/drivers/media/platform/spacemit/camera/vi/vdev.c
 new file mode 100644
-index 000000000..f7b0bb80c
+index 000000000..1c4b577bb
 --- /dev/null
 +++ b/drivers/media/platform/spacemit/camera/vi/vdev.c
 @@ -0,0 +1,2379 @@
@@ -12347,7 +12354,7 @@ index 000000000..f7b0bb80c
 +	pad_format.pad = remote_pad->index;
 +	if (sc_vnode->direction == KY_VNODE_DIR_OUT) {
 +		spm_vdev_fill_subdev_format(f, &pad_format);
-+		ret = v4l2_subdev_call(remote_sd, pad, set_fmt, NULL, &pad_format);
++		ret = v4l2_subdev_call(remote_sd, pad, set_fmt, NULL, NULL, &pad_format);
 +		if (ret) {
 +			cam_err("%s set format failed on remote subdev(%s).", __func__,
 +				remote_sc_subdev->name);
@@ -12368,7 +12375,7 @@ index 000000000..f7b0bb80c
 +				__func__, remote_sc_subdev->name);
 +			return -EINVAL;
 +		}
-+		ret = v4l2_subdev_call(remote_sd, pad, set_fmt, NULL, &pad_format);
++		ret = v4l2_subdev_call(remote_sd, pad, set_fmt, NULL, NULL, &pad_format);
 +		if (ret) {
 +			cam_err("%s set format failed on remote subdev(%s).", __func__, remote_sc_subdev->name);
 +			return ret;
@@ -13446,10 +13453,10 @@ index 000000000..9813752eb
 +#endif
 diff --git a/drivers/media/platform/spacemit/camera/vi/vsensor.c b/drivers/media/platform/spacemit/camera/vi/vsensor.c
 new file mode 100644
-index 000000000..03b1dbefc
+index 000000000..b83a0519a
 --- /dev/null
 +++ b/drivers/media/platform/spacemit/camera/vi/vsensor.c
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,239 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * vsensor.c - virtual sensor funcitons
@@ -13557,6 +13564,7 @@ index 000000000..03b1dbefc
 +};
 +
 +static int spm_sensor_pad_set_fmt(struct v4l2_subdev *sd,
++				  const struct v4l2_subdev_client_info *ci,
 +				  struct v4l2_subdev_state *state,
 +				  struct v4l2_subdev_format *format)
 +{
@@ -13598,7 +13606,7 @@ index 000000000..03b1dbefc
 +	remote_sd = media_entity_to_v4l2_subdev(remote_pad->entity);
 +	remote_pad_fmt = *format;
 +	remote_pad_fmt.pad = remote_pad->index;
-+	ret = v4l2_subdev_call(remote_sd, pad, set_fmt, NULL, &remote_pad_fmt);
++	ret = v4l2_subdev_call(remote_sd, pad, set_fmt, NULL, NULL, &remote_pad_fmt);
 +	if (ret) {
 +		cam_err("%s didn't support format(%dx%d code=0x%08x)",
 +			sd->name,

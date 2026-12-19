@@ -1,7 +1,7 @@
-From 254bc807195768fb0820b433ecd85d109c828cec Mon Sep 17 00:00:00 2001
+From aead381e68d02198a0c0427d52438296b7f4020b Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:44:21 +0000
-Subject: [PATCH 21/26] dt-bindings: display: spacemit: add the K1 display
+Subject: [PATCH 20/25] dt-bindings: display: spacemit: add the K1 display
  pipeline
 
 The K1 display block is a composition unit (DPU) with several read and scale

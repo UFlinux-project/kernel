@@ -1,7 +1,7 @@
-From bbd76ccec62f0644716c01dbf54bce054ec1538e Mon Sep 17 00:00:00 2001
+From 40447c86c517f3b5fe5ac62811c55f65c6afed8d Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:21:35 +0000
-Subject: [PATCH 09/26] Documentation: media: document the K1 codec stack
+Subject: [PATCH 08/25] Documentation: media: document the K1 codec stack
  decisions
 
 Of the three K1 multimedia blocks, one now has an in-tree driver and two do not, and

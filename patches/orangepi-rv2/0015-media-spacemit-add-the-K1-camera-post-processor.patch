@@ -1,7 +1,7 @@
-From 8c9f83607f8113f1ca411f181ac1b8af7aba7504 Mon Sep 17 00:00:00 2001
+From 43793842baab418bd77e0de438dde797c1ad3dfc Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:37:31 +0000
-Subject: [PATCH 16/26] media: spacemit: add the K1 camera post processor
+Subject: [PATCH 15/25] media: spacemit: add the K1 camera post processor
 
 Port the CPP, the camera post processor (cpp/), as spacemit-cpp.ko.
 

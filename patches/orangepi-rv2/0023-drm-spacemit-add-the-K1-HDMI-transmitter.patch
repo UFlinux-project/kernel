@@ -1,7 +1,7 @@
-From 825bd0117d14d6a3390f315b6e685ee76296bf8b Mon Sep 17 00:00:00 2001
+From 397b42ee397a2fce7be9164f29350e6a8756acdd Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:45:57 +0000
-Subject: [PATCH 24/26] drm/spacemit: add the K1 HDMI transmitter
+Subject: [PATCH 23/25] drm/spacemit: add the K1 HDMI transmitter
 
 The HDMI 2.0 transmitter of the K1: a controller window and a PHY ("CIU") window,
 one interrupt for hot plug and DDC, and a TMDS clock derived from the same clock
@@ -37,9 +37,9 @@ Upstream status: for submission, the 10 bpp quirk list will not survive review.
  drivers/gpu/drm/spacemit/Makefile        |    1 +
  drivers/gpu/drm/spacemit/spacemit_drm.c  |    1 +
  drivers/gpu/drm/spacemit/spacemit_drm.h  |    1 +
- drivers/gpu/drm/spacemit/spacemit_hdmi.c | 1062 ++++++++++++++++++++++
+ drivers/gpu/drm/spacemit/spacemit_hdmi.c | 1072 ++++++++++++++++++++++
  drivers/gpu/drm/spacemit/spacemit_hdmi.h |   55 ++
- 5 files changed, 1120 insertions(+)
+ 5 files changed, 1130 insertions(+)
  create mode 100644 drivers/gpu/drm/spacemit/spacemit_hdmi.c
  create mode 100644 drivers/gpu/drm/spacemit/spacemit_hdmi.h
 
@@ -80,10 +80,10 @@ index 62de4af37..cf505b822 100644
  #endif /* _SPACEMIT_DRM_H_ */
 diff --git a/drivers/gpu/drm/spacemit/spacemit_hdmi.c b/drivers/gpu/drm/spacemit/spacemit_hdmi.c
 new file mode 100644
-index 000000000..ad6a4296c
+index 000000000..8e72fc7ef
 --- /dev/null
 +++ b/drivers/gpu/drm/spacemit/spacemit_hdmi.c
-@@ -0,0 +1,1062 @@
+@@ -0,0 +1,1072 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (C) 2023 Ky Co., Ltd.
@@ -895,10 +895,15 @@ index 000000000..ad6a4296c
 +	.mode_valid = spacemit_hdmi_connector_mode_valid,
 +};
 +
++static const struct drm_encoder_funcs spacemit_hdmi_encoder_funcs = {
++	.destroy = drm_encoder_cleanup,
++};
++
 +static int spacemit_hdmi_register(struct drm_device *drm, struct spacemit_hdmi *hdmi)
 +{
 +	struct drm_encoder *encoder = &hdmi->encoder;
 +	struct device *dev = hdmi->dev;
++	int ret;
 +
 +	encoder->possible_crtcs = drm_of_find_possible_crtcs(drm, dev->of_node);
 +
@@ -912,7 +917,12 @@ index 000000000..ad6a4296c
 +		return -EPROBE_DEFER;
 +
 +	drm_encoder_helper_add(encoder, &spacemit_hdmi_encoder_helper_funcs);
-+	drm_simple_encoder_init(drm, encoder, DRM_MODE_ENCODER_TMDS);
++	ret = drm_encoder_init(drm, encoder, &spacemit_hdmi_encoder_funcs,
++			       DRM_MODE_ENCODER_TMDS, NULL);
++	if (ret) {
++		DRM_ERROR("failed to init hdmi encoder\n");
++		return ret;
++	}
 +
 +	hdmi->connector.polled = DRM_CONNECTOR_POLL_HPD;
 +

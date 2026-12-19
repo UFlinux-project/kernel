@@ -1,7 +1,7 @@
-From f75f4fe05099c44e0a3bb795a6bb75235648bc57 Mon Sep 17 00:00:00 2001
+From b6d9637115c61b667c665223cc1fcdb97c172ebf Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:45:08 +0000
-Subject: [PATCH 22/26] drm/spacemit: add the K1 display pipeline
+Subject: [PATCH 21/25] drm/spacemit: add the K1 display pipeline
 
 The vendor kernel drives the K1 display block from drivers/gpu/drm/ky, a tree
 that grew around a vendor user space API: its own GEM with import/export ioctls,
@@ -76,13 +76,13 @@ Upstream status: for submission, together with the bindings and the DT nodes.
  drivers/gpu/drm/spacemit/spacemit_cmdlist.h   |   72 +
  drivers/gpu/drm/spacemit/spacemit_dmmu.c      |  137 ++
  drivers/gpu/drm/spacemit/spacemit_dmmu.h      |   72 +
- drivers/gpu/drm/spacemit/spacemit_dpu.c       |  747 +++++++++
+ drivers/gpu/drm/spacemit/spacemit_dpu.c       |  753 +++++++++
  drivers/gpu/drm/spacemit/spacemit_dpu.h       |  286 ++++
  drivers/gpu/drm/spacemit/spacemit_dpu_reg.h   |   40 +
  drivers/gpu/drm/spacemit/spacemit_drm.c       |  368 +++++
  drivers/gpu/drm/spacemit/spacemit_drm.h       |   78 +
- drivers/gpu/drm/spacemit/spacemit_planes.c    |  716 +++++++++
- 34 files changed, 10124 insertions(+)
+ drivers/gpu/drm/spacemit/spacemit_planes.c    |  709 +++++++++
+ 34 files changed, 10123 insertions(+)
  create mode 100644 drivers/gpu/drm/spacemit/Kconfig
  create mode 100644 drivers/gpu/drm/spacemit/Makefile
  create mode 100644 drivers/gpu/drm/spacemit/dpu_saturn.c
@@ -116,10 +116,10 @@ Upstream status: for submission, together with the bindings and the DT nodes.
  create mode 100644 drivers/gpu/drm/spacemit/spacemit_planes.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index 4a6385e39..7218f5663 100644
+index 915a0ec7d..84d41199e 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -25736,6 +25736,15 @@ S:	Maintained
+@@ -26391,6 +26391,15 @@ S:	Maintained
  F:	Documentation/devicetree/bindings/net/spacemit,k3-dwmac.yaml
  F:	drivers/net/ethernet/stmicro/stmmac/dwmac-spacemit.c
  
@@ -136,10 +136,10 @@ index 4a6385e39..7218f5663 100644
  M:	Troy Mitchell <troy.mitchell@linux.spacemit.com>
  S:	Maintained
 diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
-index 323422861..81081562a 100644
+index 61111d50b..76abdfb25 100644
 --- a/drivers/gpu/drm/Kconfig
 +++ b/drivers/gpu/drm/Kconfig
-@@ -341,6 +341,7 @@ source "drivers/gpu/drm/renesas/Kconfig"
+@@ -345,6 +345,7 @@ source "drivers/gpu/drm/renesas/Kconfig"
  source "drivers/gpu/drm/rockchip/Kconfig"
  source "drivers/gpu/drm/sitronix/Kconfig"
  source "drivers/gpu/drm/solomon/Kconfig"
@@ -148,10 +148,10 @@ index 323422861..81081562a 100644
  source "drivers/gpu/drm/sti/Kconfig"
  source "drivers/gpu/drm/stm/Kconfig"
 diff --git a/drivers/gpu/drm/Makefile b/drivers/gpu/drm/Makefile
-index 7283cf878..7a18524f4 100644
+index 2c6bc093a..ffb9c7cb3 100644
 --- a/drivers/gpu/drm/Makefile
 +++ b/drivers/gpu/drm/Makefile
-@@ -204,6 +204,7 @@ obj-$(CONFIG_DRM_VIRTIO_GPU) += virtio/
+@@ -203,6 +203,7 @@ obj-$(CONFIG_DRM_VIRTIO_GPU) += virtio/
  obj-$(CONFIG_DRM_MSM) += msm/
  obj-$(CONFIG_DRM_TEGRA) += tegra/
  obj-$(CONFIG_DRM_STM) += stm/
@@ -8189,10 +8189,10 @@ index 000000000..5f1aaa16d
 +#endif /* _SPACEMIT_DMMU_H_ */
 diff --git a/drivers/gpu/drm/spacemit/spacemit_dpu.c b/drivers/gpu/drm/spacemit/spacemit_dpu.c
 new file mode 100644
-index 000000000..d55b34b09
+index 000000000..d2fef4525
 --- /dev/null
 +++ b/drivers/gpu/drm/spacemit/spacemit_dpu.c
-@@ -0,0 +1,747 @@
+@@ -0,0 +1,753 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (C) 2023 Ky Co., Ltd.
@@ -8505,26 +8505,32 @@ index 000000000..d55b34b09
 +	}
 +}
 +
-+static void spacemit_crtc_reset(struct drm_crtc *crtc)
++static struct drm_crtc_state *spacemit_crtc_create_state(struct drm_crtc *crtc)
 +{
-+	struct spacemit_crtc_state *state =
-+		kzalloc(sizeof(*state), GFP_KERNEL);
++	struct spacemit_crtc_state *state;
 +	struct spacemit_drm *priv = to_spacemit_drm(crtc->dev);
 +	struct spacemit_hw_device *hwdev = &priv->hw;
-+	u8 n_rdma;
++	u8 n_rdma, i;
 +
-+	if (crtc->state)
-+		spacemit_crtc_destroy_state(crtc, crtc->state);
++	state = kzalloc(sizeof(*state), GFP_KERNEL);
++	if (!state)
++		return NULL;
 +
-+	__drm_atomic_helper_crtc_reset(crtc, &state->base);
++	__drm_atomic_helper_crtc_state_init(&state->base, crtc);
 +
 +	n_rdma = hwdev->rdma_nums;
 +	state->rdmas = kzalloc(sizeof(struct spacemit_dpu_rdma) * n_rdma, GFP_KERNEL);
 +	if (!state->rdmas) {
-+		DRM_ERROR("Failed to allocate memory of struct spacemit_dpu_rdma!\n");
-+		return;
++		kfree(state);
++		return NULL;
++	}
++	/* Rdma use UP_DOWN mode by default */
++	for (i = 0; i < n_rdma; i++) {
++		state->rdmas[i].mode = UP_DOWN;
++		state->rdmas[i].in_use = false;
 +	}
 +
++	return &state->base;
 +}
 +
 +static int spacemit_crtc_enable_vblank(struct drm_crtc *crtc)
@@ -8615,7 +8621,7 @@ index 000000000..d55b34b09
 +	.destroy = drm_crtc_cleanup,
 +	.set_config = drm_atomic_helper_set_config,
 +	.page_flip = drm_atomic_helper_page_flip,
-+	.reset = spacemit_crtc_reset,
++	.atomic_create_state = spacemit_crtc_create_state,
 +	.atomic_duplicate_state = spacemit_crtc_duplicate_state,
 +	.atomic_destroy_state = spacemit_crtc_destroy_state,
 +	.enable_vblank = spacemit_crtc_enable_vblank,
@@ -9738,10 +9744,10 @@ index 000000000..d09b9ddb9
 +#endif /* _SPACEMIT_DRM_H_ */
 diff --git a/drivers/gpu/drm/spacemit/spacemit_planes.c b/drivers/gpu/drm/spacemit/spacemit_planes.c
 new file mode 100644
-index 000000000..f77d88883
+index 000000000..1f4337d32
 --- /dev/null
 +++ b/drivers/gpu/drm/spacemit/spacemit_planes.c
-@@ -0,0 +1,716 @@
+@@ -0,0 +1,709 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Copyright (C) 2023 Ky Co., Ltd.
@@ -10120,34 +10126,27 @@ index 000000000..f77d88883
 +
 +// }
 +
-+static void spacemit_plane_reset(struct drm_plane *plane)
++static struct drm_plane_state *
++spacemit_plane_atomic_create_state(struct drm_plane *plane)
 +{
 +	struct spacemit_plane *p = to_spacemit_plane(plane);
 +	struct spacemit_plane_state *s;
 +	struct spacemit_drm *priv = to_spacemit_drm(plane->dev);
 +	struct spacemit_hw_device *hwdev = &priv->hw;
-+	struct spacemit_dpu *dpu = NULL;
 +
 +	DRM_DEBUG("%s()\n", __func__);
 +
-+	if (plane->state) {
-+		s = to_spacemit_plane_state(plane->state);
-+		dpu = crtc_to_dpu(plane->crtc);
-+		if (dpu)
-+
-+		__drm_atomic_helper_plane_destroy_state(plane->state);
-+		kfree(s);
-+		plane->state = NULL;
-+	}
-+
 +	s = kzalloc(sizeof(*s), GFP_KERNEL);
-+	if (s) {
-+		__drm_atomic_helper_plane_reset(plane, &s->state);
-+		s->state.zpos = hwdev->plane_nums - p->hw_pid - 1;
-+		s->rdma_id = RDMA_INVALID_ID;
-+		s->is_crop = false;
-+		s->scaler_id = SCALER_INVALID_ID;
-+	}
++	if (!s)
++		return NULL;
++
++	__drm_atomic_helper_plane_state_init(&s->state, plane);
++	s->state.zpos = hwdev->plane_nums - p->hw_pid - 1;
++	s->rdma_id = RDMA_INVALID_ID;
++	s->is_crop = false;
++	s->scaler_id = SCALER_INVALID_ID;
++
++	return &s->state;
 +}
 +
 +static struct drm_plane_state *
@@ -10374,7 +10373,7 @@ index 000000000..f77d88883
 +	.update_plane = drm_atomic_helper_update_plane,
 +	.disable_plane	= drm_atomic_helper_disable_plane,
 +	.destroy = drm_plane_cleanup,
-+	.reset = spacemit_plane_reset,
++	.atomic_create_state = spacemit_plane_atomic_create_state,
 +	.atomic_duplicate_state = spacemit_plane_atomic_duplicate_state,
 +	.atomic_destroy_state = spacemit_plane_atomic_destroy_state,
 +	.atomic_set_property = spacemit_plane_atomic_set_property,
