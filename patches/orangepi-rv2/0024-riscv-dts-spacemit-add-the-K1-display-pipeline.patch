@@ -1,4 +1,4 @@
-From 9d35d019c720a37e19f895fefb9c344685a2c9f9 Mon Sep 17 00:00:00 2001
+From d503346aabab28f4035fdb5fa07dbdf9dd6f65c7 Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:46:10 +0000
 Subject: [PATCH 24/25] riscv: dts: spacemit: add the K1 display pipeline

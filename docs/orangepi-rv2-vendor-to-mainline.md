@@ -460,8 +460,24 @@ moved line because the base defconfig reordered its neighbours.
 warnings, and `W=1` over `drivers/gpu/drm/spacemit` and `drivers/media/platform/spacemit` is silent.
 The exported set applies to a pristine `v7.4-rc7` checkout in file-name order and reproduces the
 branch tree exactly, compared by tree hash, which is the check `patches/orangepi-rv2/README.md`
-documents. Neither the 7.3.9 nor the 7.4-rc7 build has been booted, and `dt_binding_check` has
-never run on the fifteen schemas the set adds, because this host has no dtschema install.
+documents. Neither the 7.3.9 nor the 7.4-rc7 build has been booted.
+
+**The bindings, once validated, were wrong in six places.** `dt_binding_check` over the fifteen
+schemas the set adds, and `dt-validate` over the six built K1 board trees against the processed
+schema, are both clean now; they were not the first time they were run. Every one of the errors was
+in a schema rather than a device tree, which is what a binding nobody has ever validated looks like:
+`spacemit,k1-jpeg` named a meta-schema that does not exist; the ccic's `spacemit,csiphy` property
+referenced a `phandle.yaml` file that has never existed, where the meta-schema wants
+`types.yaml#/definitions/phandle`; three examples wrote `reg` in the two-cell form the K1 uses while
+the example wrapper declares one cell, and two of them put `reg` on a single `endpoint@0`, which
+`graph.yaml` does not allow; `spacemit,k1-dpu` set `minItems` above the length of its own `items`
+list, which the items meta-schema rejects outright; and `spacemit,k1-cam-sensor` pinned
+`clock-names` to `cam_mclk0`, a name only socket 0 uses, where the driver accepts `cam_mclk0`
+through `cam_mclk2` and every board in the tree writes the number matching its `cell-index`. The
+device trees were right in all six cases. The fixes are folded into the three commits that add the
+schemas, so the set is still 25 patches. What this licenses is the documentation half of a camera
+submission; the code half still waits on a board that has been booted, because a binding review will
+ask what the driver does with the property.
 
 ## 10. What a graphical desktop needs — 19 Dec 2026
 

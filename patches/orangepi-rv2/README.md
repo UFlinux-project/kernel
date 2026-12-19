@@ -122,6 +122,9 @@ The tree the set was written against is `v7.4-rc7`, and the set is the record of
 on these 25 files rebuilds the branch, commit messages and authorship included. Refresh it on a
 branch off that tag, one commit per patch, and keep a fix to a 7.4 API change inside the commit that
 introduces the file it touches rather than stacking it on top, so the history stays bisectable.
+Export with plain `git format-patch -o patches/orangepi-rv2 v7.4-rc7..<branch>`: the numbered
+subjects and the `From` lines are what make a refresh diffable against what is committed here, so
+flags that drop them (`--zero-commit`, `--no-numbered`) turn a review into a guess.
 
 To check a refreshed set without a full build, apply the patches in a scratch checkout of the base
 and compare the trees:
@@ -151,6 +154,24 @@ scripts/dtc/dtc -I dtb -O dts arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dtb
 For each `compatible` in a node whose `status` is not `disabled`, grep the string out of the tree
 and check that the matching source file has a `.o`. A node with no built driver is a device that
 will sit unbound, which is how a missing display or audio card shows up on a board you cannot see.
+
+The fifteen bindings the set adds (`0003`, `0006`, `0009`, `0010`, `0017` and `0020`) have never been
+through a review, so check them against the tooling that review uses. This needs the `dtschema` and
+`yamllint` Python packages (`python3 -m venv && pip install dtschema` is enough) and is the only
+check here that is not part of a build:
+
+```bash
+SCHEMAS=$(find Documentation/devicetree/bindings -name 'spacemit*.yaml' | paste -sd:)
+make ARCH=riscv LLVM=1 dt_binding_check DT_SCHEMA_FILES="$SCHEMAS"
+make ARCH=riscv LLVM=1 dtbs
+dt-validate -u Documentation/devicetree/bindings \
+  -p Documentation/devicetree/bindings/processed-schema.json arch/riscv/boot/dts/spacemit/*.dtb
+```
+
+The first command checks the schemas and their examples, the second validates the six K1 board trees
+against them. Both are clean on `v7.4-rc7`; the errors they found the first time they were run were
+all in the schemas, not the device trees, which is the failure mode of a binding nobody has ever
+validated.
 
 Patches `0001`, `0002`, `0003`, `0004` and `0006` should go upstream and then disappear; the point
 of splitting them the way they are is that each one is a self-contained submission. Much of `0007`

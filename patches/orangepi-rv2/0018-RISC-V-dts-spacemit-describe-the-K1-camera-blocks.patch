@@ -1,4 +1,4 @@
-From 1d101370c505f0a7c14357f4010f4b899c70fd71 Mon Sep 17 00:00:00 2001
+From df7ec17e50257a995741ab5647f94264f65778c9 Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:37:50 +0000
 Subject: [PATCH 18/25] RISC-V: dts: spacemit: describe the K1 camera blocks

@@ -1,4 +1,4 @@
-From a843a27fad5563493f1aa2350c3e64e8c564c1c4 Mon Sep 17 00:00:00 2001
+From 68ff2477f4553c5651373da4568090f4ca89c04d Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:46:34 +0000
 Subject: [PATCH 25/25] riscv: configs: rv2: build the K1 display driver
