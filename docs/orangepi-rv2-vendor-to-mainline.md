@@ -517,3 +517,33 @@ feature the port dropped; carrying it would mean porting three vendor files and 
 `simple-audio-card` for a path no one has run. 3D is Mesa's software rasteriser, because the GPU has
 no node. The camera nodes stay disabled. Suspend-to-RAM is not at parity. And none of this has been
 observed on a board: the audits say the drivers will bind, not that they work.
+
+## 11. The release — 19 Dec 2026
+
+Release `kernels-b93adad18159c9924249e5c6` carries `linux-uflinux-orangepi-rv2-7.4_rc7-r72.apk` and
+`linux-uflinux-orangepi-rv2-modules-7.4_rc7-r72.apk`, the first mainline kernel this board ships: the
+previous release had the vendor recipe's `6.6.63`. All nine flavors built, `build` and both
+`coexist` jobs passed, and the release is not a draft.
+
+Two things about that build are worth knowing before trusting a local check in its place. It is a
+clang build, so `scripts/build.py` switches it to distributed ThinLTO (`LTO_CLANG_THIN_DIST`, with
+`LTO_CLANG_THIN` as the fallback) and Alpine's clang 23.1.6 at `-O3`; a local gcc build forces
+`LTO_NONE` and so does not exercise the path the release ships. And the flavor's out-of-tree EtherCAT
+package is installed through the kernel's own `modules_install` rules after the in-tree modules, which
+is why its log ends with a `depmod` complaint about a `vmlinuz` that is written a moment later: the
+dependency files it writes do list all 304 modules, including the three EtherCAT ones.
+
+What was checked against the published artifact rather than the branch: the staged tree holds
+`vmlinuz-uflinux-orangepi-rv2`, the matching config and System map, the signing certificate, the whole
+riscv64 device-tree set including `spacemit/k1-orangepi-rv2.dtb`, 304 zstd-compressed modules and a
+`modules.dep` covering every one of them; the config in the package is the one the desktop audit
+decided, with the display driver, PowerVR, the input drivers, USB audio, the sequencer and OSS
+emulation, the codec and simple-audio cards, CMA at 128 MiB, UDF, exFAT, CIFS and WireGuard all
+present; and the release's own `build-orangepi-rv2.json` records version `7.4_rc7`, source
+`v7.4-rc7`, and a sha256 for each of the 25 patches that matches the file in this repository.
+
+What has not been checked is the board itself. Nothing has been booted on either 7.3.9 or 7.4-rc7, so
+every claim here is that the driver will bind, not that the display lights up. An installation from
+before this release also has to have its `FDT` line in `/boot/extlinux/extlinux.conf` pointed at
+`dtbs/spacemit/k1-orangepi-rv2.dtb` before the upgrade, or the boot loader will ask for a device tree
+the new package no longer carries.

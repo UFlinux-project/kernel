@@ -138,10 +138,13 @@ test "$(git -C /tmp/check rev-parse HEAD^{tree})" = "$(git rev-parse <branch>^{t
 
 The set is green when that comparison is equal, `rv2_defconfig` round-trips through
 `savedefconfig`, and `Image dtbs modules` builds with both gcc and `LLVM=1` with `W=1` silent on
-the new directories. Regenerate the defconfig rather than hand-merging it: a line that
-`savedefconfig` drops is usually one upstream now defaults or selects, and the built `.config` is
-where you check that it is still on. Note that `savedefconfig` writes `./defconfig` in the build
-directory, not `arch/riscv/configs/rv2_defconfig`, so the regenerated file has to be copied over.
+the new directories. Neither local build is the release build: `scripts/build.py` switches a clang
+build to distributed ThinLTO, which a defconfig-driven build does not enable, so the LTO path is
+what the release workflow checks and nothing else. Regenerate the defconfig rather than hand-merging
+it: a line that `savedefconfig` drops is usually one upstream now defaults or selects, and the built
+`.config` is where you check that it is still on. Note that `savedefconfig` writes `./defconfig` in
+the build directory, not `arch/riscv/configs/rv2_defconfig`, so the regenerated file has to be
+copied over.
 
 One more check is worth running after a refresh, because a defconfig edit and a device-tree edit
 both fail silently until a board is attached: decompile the built device tree and confirm every
