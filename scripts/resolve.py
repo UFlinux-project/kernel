@@ -67,14 +67,25 @@ def tree(repo, ref, recursive=False):
     return github(f"{repo}/git/trees/{ref}{suffix}")["tree"]
 
 
-def gh_source(repo, ref):
+def gh_source(repo, ref, *, candidate=False):
+    """Version, ref and tarball URL for a ref on GitHub, with the version read from its Makefile.
+
+    A release candidate is a mistake for a flavor that ships a released kernel, so it is refused
+    unless the caller asked for one. A candidate's version keeps its suffix, written the way a
+    package version needs it, because a package version has one hyphen only, for its revision.
+    """
     makefile = fetch(raw(repo, ref, "Makefile")).decode()
     parts = [re.search(rf"^{name}\s*=\s*(\d+)\s*$", makefile, re.M)[1]
              for name in ("VERSION", "PATCHLEVEL", "SUBLEVEL")]
     extra = re.search(r"^EXTRAVERSION\s*=([^\n]*)", makefile, re.M)[1].strip()
-    if extra.startswith("-rc"):
+    if extra.startswith("-rc") and not candidate:
         raise ValueError(f"Release candidate selected for {repo}: {ref}")
-    return {"version": ".".join(parts), "ref": ref,
+    suffix = extra.replace("-rc", "_rc") if candidate and extra.startswith("-rc") else ""
+    if suffix and parts[2] == "0":
+        # A candidate's Makefile still carries the zero sublevel of the release it previews, but
+        # the candidate is named after that release, without it, everywhere a name is read.
+        parts = parts[:2]
+    return {"version": ".".join(parts) + suffix, "ref": ref,
             "url": f"https://codeload.github.com/{repo}/tar.gz/{ref}"}
 
 
@@ -83,6 +94,57 @@ def stable():
     version = data["latest_stable"]["version"]
     release = next(item for item in data["releases"] if item["version"] == version)
     return {"version": version, "ref": f"v{version}", "url": release["source"]}
+
+
+def kernel_series(version):
+    """The series a version belongs to, which is the first two numbers of it.
+
+    A release candidate has no third number to drop and its suffix is written both ways (`7.4-rc7`
+    upstream, `7.4_rc7` as a package version), so the series is read as a prefix rather than cut
+    off at the last dot.
+    """
+    if not (match := re.match(r"\d+\.\d+", version)):
+        raise ValueError(f"{version!r} is not a kernel version")
+    return match[0]
+
+
+def release_key(version):
+    """Sort kernel versions, placing a release candidate before the release it previews."""
+    version, _, candidate = version.partition("-rc")
+    numbers = [int(part) for part in version.split(".")]
+    numbers += [0] * (3 - len(numbers))
+    return [*numbers, (1, 0) if not candidate else (0, int(candidate))]
+
+
+def rc(series):
+    """Newest release of one series, release candidate included.
+
+    For a flavor whose patch set is written against a version that has not been released yet: the
+    newest entry of the series is the candidate while that is all there is, and then the release,
+    and then its fixes, from the moment it comes out. A target therefore names a series rather
+    than a version and needs no edit when the version it was waiting for ships.
+
+    kernel.org publishes no tarball for a candidate: the source URL its release list gives is a
+    cgit snapshot, and that answers with an empty body. The archive comes from GitHub instead, as
+    it does for the two vendor flavors. Once the series is released the tarball kernel.org signs is
+    used, which is the one every other flavor already downloads.
+    """
+    if not re.fullmatch(r"\d+\.\d+", series):
+        raise ValueError(f"Release-candidate source must name a major.minor series, not {series!r}")
+    data = json.loads(fetch("https://www.kernel.org/releases.json"))
+    listed = [item for item in data["releases"]
+              if item["version"] == series or item["version"].startswith(f"{series}.")
+              or item["version"].startswith(f"{series}-rc")]
+    if not listed:
+        raise ValueError(f"kernel.org lists no release or release candidate for {series}")
+    release = max(listed, key=lambda item: release_key(item["version"]))
+    tag = f"v{release['version']}"
+    if "-rc" not in release["version"]:
+        return {"version": release["version"], "ref": tag, "url": release["source"]}
+    source = gh_source("torvalds/linux", tag, candidate=True)
+    if source["version"] != release["version"].replace("-rc", "_rc"):
+        raise ValueError(f"{tag} is not the {release['version']} kernel.org lists")
+    return source
 
 
 def radxa():
@@ -284,7 +346,15 @@ def resolve(selected=None, *, generate_profiles=False):
     if selected:
         targets = {selected: targets[selected]}
     resolvers = {"stable": stable, "radxa": radxa, "pi": pi}
-    sources = {name: resolvers[name]() for name in sorted({t["source"] for t in targets.values()})}
+    sources = {}
+    for name in sorted({t["source"] for t in targets.values()}):
+        # A source named `rc-<series>` is the one parameterised kind: the newest release of that
+        # series, candidate included. Keeping the series in the name means two flavors can track
+        # different versions without a second field to keep them straight.
+        if name.startswith("rc-"):
+            sources[name] = rc(name[len("rc-"):])
+        else:
+            sources[name] = resolvers[name]()
     alpine = {arch: alpine_root(arch) for arch in sorted({t["apk"] for t in targets.values()} | {"x86_64", "aarch64"})}
     series = alpine["x86_64"]["series"]
     if any(item["series"] != series for item in alpine.values()):
@@ -300,23 +370,23 @@ def resolve(selected=None, *, generate_profiles=False):
         patch_repos[name] = (repo, ref, [item["path"] for item in tree(repo, ref, True)])
     groups = {}
     for source in sources.values():
-        kernel_series = source["version"].rsplit(".", 1)[0]
-        if kernel_series in groups:
+        kernel_series_name = kernel_series(source["version"])
+        if kernel_series_name in groups:
             continue
-        bore = candidates(*patch_repos["bore"], r"^patches/stable/[^/]*linux(\d+\.\d+)\D", kernel_series)
-        bore += candidates(*patch_repos["cachy"], r"^(\d+\.\d+)/sched/[^/]*-bore\.patch$", kernel_series)
-        le9 = candidates(*patch_repos["le9uo"], r"^le9uo_patches/stable/base/[^/]*linux(\d+\.\d+)\D", kernel_series)
-        le9 += candidates(*patch_repos["cachy"], r"^(\d+\.\d+)/misc/[^/]*le9uo\.patch$", kernel_series)
+        bore = candidates(*patch_repos["bore"], r"^patches/stable/[^/]*linux(\d+\.\d+)\D", kernel_series_name)
+        bore += candidates(*patch_repos["cachy"], r"^(\d+\.\d+)/sched/[^/]*-bore\.patch$", kernel_series_name)
+        le9 = candidates(*patch_repos["le9uo"], r"^le9uo_patches/stable/base/[^/]*linux(\d+\.\d+)\D", kernel_series_name)
+        le9 += candidates(*patch_repos["cachy"], r"^(\d+\.\d+)/misc/[^/]*le9uo\.patch$", kernel_series_name)
         nearby = candidates(*patch_repos["le9uo"], r"^le9uo_patches/stable/base/[^/]*linux(\d+\.\d+)\D",
-                            kernel_series, previous=2)
+                            kernel_series_name, previous=2)
         le9.extend(url for url in nearby if url not in le9)
-        bbr = topic_patch(kernel_series)
-        bbr.extend(candidates(*patch_repos["cachy"], r"^(\d+\.\d+)/[^/]*bbr3\.patch$", kernel_series))
-        groups[kernel_series] = {"bore": bore, "le9uo": le9, "bbr": bbr}
+        bbr = topic_patch(kernel_series_name)
+        bbr.extend(candidates(*patch_repos["cachy"], r"^(\d+\.\d+)/[^/]*bbr3\.patch$", kernel_series_name))
+        groups[kernel_series_name] = {"bore": bore, "le9uo": le9, "bbr": bbr}
     drivers = {}
     for name, target in targets.items():
         target.update(sources[target["source"]])
-        target.update(groups[target["version"].rsplit(".", 1)[0]])
+        target.update(groups[kernel_series(target["version"])])
         if target.get("nvidia_open"):
             if "nvidia" not in drivers:
                 drivers["nvidia"] = nvidia_open()
