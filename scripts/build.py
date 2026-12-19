@@ -86,6 +86,25 @@ def block_files(patch):
     return files
 
 
+def applied_digest(kernel, patch):
+    """A digest of what a fetched patch leaves in the tree, not of the bytes it arrived in.
+
+    A GitHub compare diff is re-rendered: the same two pinned commits have been served to one build
+    with different hunk context than to another, so a digest of the response makes what a build was
+    made from depend on how GitHub happened to answer. The files the patch touches are what the
+    compiler reads, so those say what was built, and they change only when the applied change does.
+    Listing them sorted also means a response that carries the same files in another order, or
+    splits a hunk at another line, still says the same thing.
+    """
+    digest = hashlib.sha256()
+    for relative in sorted({name for name, _ in block_files(patch)}):
+        path = kernel / relative
+        digest.update(relative.encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).hexdigest().encode()
+                      if path.is_file() else b"absent")
+    return digest.hexdigest()
+
+
 def applies(kernel, block):
     """Whether one file's diff still matches the tree, checked without touching it."""
     with tempfile.TemporaryDirectory() as scratch:
@@ -206,11 +225,11 @@ def apply_candidates(kernel, name, urls, records, required=False):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if check.returncode == 0:
             run("git", "apply", str(path), cwd=kernel)
-            records[name] = {"source": url, "sha256": hashlib.sha256(patch).hexdigest()}
+            records[name] = {"source": url, "sha256": applied_digest(kernel, patch)}
             return True
         print(f"{name}: {url}: {check.stderr.strip()}", flush=True)
         if merge_apply(kernel, name, patch, url):
-            records[name] = {"source": url, "sha256": hashlib.sha256(patch).hexdigest(),
+            records[name] = {"source": url, "sha256": applied_digest(kernel, patch),
                              "merged": True}
             return True
     if required:
@@ -1032,10 +1051,20 @@ def main():
         "config_sha256": kernel_pgo.checksum(obj / ".config"), "compiler": compiler,
         "optimization": flags,
     }
-    if args.profile_build or (pgo and pgo_data.get("identity") != identity):
+    stale = []
+    if pgo and not args.profile_build:
+        recorded = pgo_data.get("identity") or {}
+        stale = [key for key, value in sorted(identity.items()) if recorded.get(key) != value]
+        if stale:
+            print(f"{name}: the collected profile was built from another tree:", flush=True)
+            for key in stale:
+                print(f"  {key}: profiled {json.dumps(recorded.get(key))[:160]}\n"
+                      f"  {' ' * len(key)}built    {json.dumps(identity[key])[:160]}", flush=True)
+    if stale or args.profile_build:
         pgo = None
     if (args.pgo_build or args.bolt_baseline) and not pgo:
-        raise SystemExit(f"{name}: the requested build requires a matching PGO profile")
+        raise SystemExit(f"{name}: the requested build requires a matching PGO profile"
+                         + (f", the collected one differs in {', '.join(stale)}" if stale else ""))
     if args.profile_build or pgo:
         version = re.search(r"clang version (\d+)\.", compiler)
         if not version or int(version[1]) not in kernel_pgo.RAW_FORMATS:
@@ -1119,7 +1148,8 @@ def main():
             kernel_pgo.elf_regions(output / "vmlinux")
     bolt_applied = (obj / ".uflinux-bolt-applied").exists()
     if not pgo:
-        omissions["PGO"] = "No matching UFlinux instrumentation profile"
+        omissions["PGO"] = ("Collected profile built from another tree: " + ", ".join(stale)
+                            if stale else "No matching UFlinux instrumentation profile")
     if not bolt_applied:
         omissions["BOLT"] = "No compatible Linux kernel rewriter or exact matching profile, or BOLT failed"
     if settings.get("LTO_CLANG_THIN_DIST") != "y":
