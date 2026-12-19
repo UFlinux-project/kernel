@@ -1,4 +1,4 @@
-From 391ca0407a8dea52cbbb06ab70218581da9560be Mon Sep 17 00:00:00 2001
+From 06c876e66344ca3cd024c40f383d4fcad5c0824f Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:19:54 +0000
 Subject: [PATCH 06/25] media: spacemit: add K1 JPEG encoder (JPU) driver
@@ -233,12 +233,12 @@ index 5caf0dcba..b7e2653c2 100644
  			compatible = "spacemit,k1-syscon-rcpu";
  			reg = <0x0 0xc0880000 0x0 0x2048>;
 diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
-index 9bbfbdcec..480e8914b 100644
+index e76d11a6c..0f9183f16 100644
 --- a/arch/riscv/configs/rv2_defconfig
 +++ b/arch/riscv/configs/rv2_defconfig
-@@ -197,6 +197,8 @@ CONFIG_REGULATOR_GPIO=y
- CONFIG_MEDIA_SUPPORT=m
- CONFIG_MEDIA_PLATFORM_SUPPORT=y
+@@ -223,6 +223,8 @@ CONFIG_MEDIA_PLATFORM_SUPPORT=y
+ CONFIG_MEDIA_USB_SUPPORT=y
+ CONFIG_USB_VIDEO_CLASS=m
  CONFIG_VIDEO_CADENCE_CSI2RX=m
 +CONFIG_V4L2_SPACEMIT_PLATFORM=y
 +CONFIG_VIDEO_SPACEMIT_K1_JPEG=m

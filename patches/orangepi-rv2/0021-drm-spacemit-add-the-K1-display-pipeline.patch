@@ -1,4 +1,4 @@
-From b6d9637115c61b667c665223cc1fcdb97c172ebf Mon Sep 17 00:00:00 2001
+From adfd6d8a768b782dffb1ae17aed772a89820f7eb Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:45:08 +0000
 Subject: [PATCH 21/25] drm/spacemit: add the K1 display pipeline

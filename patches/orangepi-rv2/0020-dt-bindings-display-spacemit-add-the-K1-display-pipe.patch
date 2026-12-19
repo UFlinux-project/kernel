@@ -1,4 +1,4 @@
-From aead381e68d02198a0c0427d52438296b7f4020b Mon Sep 17 00:00:00 2001
+From 044c6e6548b9a40508316b6da717404aa7bcde21 Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:44:21 +0000
 Subject: [PATCH 20/25] dt-bindings: display: spacemit: add the K1 display

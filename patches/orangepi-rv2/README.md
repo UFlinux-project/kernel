@@ -65,7 +65,14 @@ reboot-command buffer for the bootloader) belong to other drivers and are not ca
 
 Patch 0005 replaces the downloaded vendor `.config` with a defconfig in the tree, so the
 configuration is reviewable and diffs against the base defconfig. `PREEMPT_RT`, module signing and
-compression stay with the build recipe, which already sets them for every flavour.
+compression stay with the build recipe, which already sets them for every flavour. On top of parity
+with the vendor config it carries what a graphical session asks for, chosen by diffing against the
+generic config the same desktop packages run on elsewhere: the filesystems automounting and
+loop-mounting need, `hidraw` and the HID drivers for touchscreens and tablets, the dma-buf heaps and
+a 128 MiB CMA area for display buffers, the ALSA sequencer and OSS emulation, USB webcams, the
+Bluetooth profiles for headsets and keyboards and tethering, nftables, WireGuard, BPF JIT,
+fanotify, and the USB serial and printer drivers. Everything there is a module except what has to
+be built in. The reasoning, and the two audits behind it, are in section 10 of the porting document.
 
 The media patches (0006–0019) replace the vendor's `drivers/soc/ky/{jpu,v2d}` and
 `drivers/media/platform/ky`. The JPEG encoder is a normal V4L2 M2M driver, so GStreamer's
@@ -130,7 +137,20 @@ The set is green when that comparison is equal, `rv2_defconfig` round-trips thro
 `savedefconfig`, and `Image dtbs modules` builds with both gcc and `LLVM=1` with `W=1` silent on
 the new directories. Regenerate the defconfig rather than hand-merging it: a line that
 `savedefconfig` drops is usually one upstream now defaults or selects, and the built `.config` is
-where you check that it is still on.
+where you check that it is still on. Note that `savedefconfig` writes `./defconfig` in the build
+directory, not `arch/riscv/configs/rv2_defconfig`, so the regenerated file has to be copied over.
+
+One more check is worth running after a refresh, because a defconfig edit and a device-tree edit
+both fail silently until a board is attached: decompile the built device tree and confirm every
+enabled node's compatible resolves to a driver the build produced.
+
+```bash
+scripts/dtc/dtc -I dtb -O dts arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dtb
+```
+
+For each `compatible` in a node whose `status` is not `disabled`, grep the string out of the tree
+and check that the matching source file has a `.o`. A node with no built driver is a device that
+will sit unbound, which is how a missing display or audio card shows up on a board you cannot see.
 
 Patches `0001`, `0002`, `0003`, `0004` and `0006` should go upstream and then disappear; the point
 of splitting them the way they are is that each one is a self-contained submission. Much of `0007`

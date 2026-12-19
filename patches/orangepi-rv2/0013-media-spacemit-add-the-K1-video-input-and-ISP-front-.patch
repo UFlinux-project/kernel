@@ -1,4 +1,4 @@
-From 163ee4ccc1849b01f75c62445f28be7319688b4d Mon Sep 17 00:00:00 2001
+From ea28b76d95b77e7b16fadd4a1559b9e5c81f57e1 Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:37:14 +0000
 Subject: [PATCH 13/25] media: spacemit: add the K1 video input and ISP front

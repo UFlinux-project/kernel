@@ -1,4 +1,4 @@
-From 397b42ee397a2fce7be9164f29350e6a8756acdd Mon Sep 17 00:00:00 2001
+From 99e6879c3d024aeec041828c211f0297fd74f653 Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:45:57 +0000
 Subject: [PATCH 23/25] drm/spacemit: add the K1 HDMI transmitter

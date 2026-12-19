@@ -1,4 +1,4 @@
-From 2bbc62dd64e2ec1a0b369786cb3a9170fa9c5627 Mon Sep 17 00:00:00 2001
+From 6ed9254b12c44298a1565fff33ca8aef13024d8b Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:37:23 +0000
 Subject: [PATCH 14/25] media: spacemit: add the K1 ISP back end

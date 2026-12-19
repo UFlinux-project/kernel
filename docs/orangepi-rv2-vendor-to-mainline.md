@@ -459,3 +459,40 @@ The exported set applies to a pristine `v7.4-rc7` checkout in file-name order an
 branch tree exactly, compared by tree hash, which is the check `patches/orangepi-rv2/README.md`
 documents. Neither the 7.3.9 nor the 7.4-rc7 build has been booted, and `dt_binding_check` has
 never run on the fifteen schemas the set adds, because this host has no dtschema install.
+
+## 10. What a graphical desktop needs — 19 Dec 2026
+
+A flavor that is meant to run a desktop has to carry more than the board's own drivers, and a
+vendor-derived config does not do that on its own: the vendor config was built for a phone-style
+image with a Android userspace. Two audits decided what to add, both of them mechanical rather than
+impressionistic.
+
+**Every enabled node has a driver.** The built `k1-orangepi-rv2.dtb` was decompiled, and each
+enabled node's first compatible string was looked up in the tree's `of_device_id` tables, then
+checked against the objects the build actually produced. Ninety-two nodes carry a compatible; all
+of them have a built driver, except the CLINT node, which is correct: the timer comes from
+`RISCV_TIMER` through the SBI, and `timer-clint` would fight it. The two entries with no driver are
+USB hub devices the USB core drives generically. This is the check that says the display pipeline,
+the ES8323 card, the SDIO Wi-Fi, the two EMACs and the sensors will all bind.
+
+**The config is not behind the config the same desktop runs on elsewhere.** The reference was the
+generic configuration the distribution's own desktop packages are installed against, diffed symbol
+by symbol, keeping only what a desktop touches rather than everything an x86_64 kernel carries.
+What was missing fell into seven groups, and `rv2_defconfig` now carries all of them: removable
+media and images (FUSE, SquashFS, UDF, exFAT, NTFS-3, CIFS, dm-crypt, dm-verity, the UTF-8 NLS
+table, which automounting asks for by name); input (`hidraw`, the multitouch, Apple and Wacom HID
+drivers); display buffers (the system and CMA dma-buf heaps, and a 128 MiB CMA area, since a 4K
+scanout buffer is 33 MB on its own and 64 MB cannot hold double buffering next to a codec buffer);
+the ALSA sequencer and OSS emulation; USB webcams, which needed the camera and USB media menus
+opened; the Bluetooth profiles a desktop uses, RFCOMM for headsets, BNEP for tethering and HIDP for
+a keyboard or mouse, since the flavor already had the UART transport the AP6256 needs but no L2CAP
+client above it; and nftables, WireGuard, BPF JIT and fanotify. USB serial adapters and printers
+came along, because on a board those are how you get in when nothing else works. Everything added
+is a module except the symbols that have to be built in, so the resident footprint is where it was.
+
+**What a desktop still does not get here.** Audio is the 3.5 mm jack: the display port has no
+audio path, because the ported HDMI driver carries no codec and the vendor drove HDMI audio through
+a second I2S controller that is described but not wired to the display. 3D is Mesa's software
+rasteriser, because the GPU has no node. The camera nodes stay disabled. Suspend-to-RAM is not at
+parity. And none of this has been observed on a board: the audits say the drivers will bind, not
+that they work.

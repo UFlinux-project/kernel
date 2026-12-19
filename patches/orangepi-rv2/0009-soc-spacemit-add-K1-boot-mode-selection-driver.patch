@@ -1,4 +1,4 @@
-From 1c7c558a0764f03110b6597a91029d8077428b95 Mon Sep 17 00:00:00 2001
+From 16e4ea3a62ae77c058e87331726749322cd5b3fa Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:04:17 +0000
 Subject: [PATCH 09/25] soc: spacemit: add K1 boot mode selection driver
@@ -186,10 +186,10 @@ index 5972af1af..f99c8ddff 100644
  			compatible = "spacemit,k1-plic", "sifive,plic-1.0.0";
  			reg = <0x0 0xe0000000 0x0 0x4000000>;
 diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
-index 480e8914b..50a3f14ea 100644
+index 0f9183f16..28da89256 100644
 --- a/arch/riscv/configs/rv2_defconfig
 +++ b/arch/riscv/configs/rv2_defconfig
-@@ -181,7 +181,9 @@ CONFIG_GPIO_SIFIVE=y
+@@ -204,7 +204,9 @@ CONFIG_GPIO_SIFIVE=y
  CONFIG_GPIO_SPACEMIT_K1=y
  CONFIG_GPIO_PCA953X=m
  CONFIG_GPIO_PCA953X_IRQ=y

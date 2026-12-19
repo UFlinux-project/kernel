@@ -1,41 +1,62 @@
-From 90c756d0340df30f1bb9fceb6cba3e6e58733233 Mon Sep 17 00:00:00 2001
+From 4481f076baed65af6ccbe948cc57f0ee07210968 Mon Sep 17 00:00:00 2001
 From: RV2 port <build@uflinux>
 Date: Fri, 18 Dec 2026 18:37:09 +0000
-Subject: [PATCH 05/25] riscv: configs: add rv2_defconfig
+Subject: [PATCH 05/25] riscv: configs: add rv2_defconfig for the Orange Pi RV2
 
-The vendor recipe builds the RV2 from a downloaded .config that no one reviews.
-Replace that with a defconfig in the tree: the generic RISC-V defconfig plus what
-this board needs, so the configuration is reviewable, diffs against upstream, and
-survives a version bump without a human re-merging 9500 lines.
+The vendor recipe builds the RV2 from a downloaded .config that no one reviews. Replace
+that with a defconfig in the tree: the generic RISC-V defconfig plus what this board needs,
+so the configuration is reviewable, diffs against upstream, and survives a version bump
+without a human re-merging 9500 lines. Generated with savedefconfig, and it round-trips:
+rv2_defconfig through olddefconfig reproduces the .config it was saved from.
 
-On top of the base defconfig this turns on the K1 platform drivers (pinctrl,
-reset, EMAC, SD hosts, I2C, SPI, QSPI flash, PDMA, thermal sensor, watchdog, PCIe
-and USB PHYs, DWC3, PWM, P1 PMIC with its regulators, RTC and restart handler),
-the in-tree Wi-Fi and Bluetooth stack for the AP6256, the I2S controller with the
-ES8323 codec and a simple-audio-card, the EEPROM and ONIE TLV layout that supply
-the MAC addresses, GPIO LEDs, CMA for the display and codec buffers, and the
-powervr DRM driver for the GPU.
+This turns on the K1 platform drivers (pinctrl, reset, EMAC, SD hosts, I2C, SPI, QSPI
+flash, PDMA, thermal sensor, watchdog, PCIe and USB PHYs, DWC3, PWM, P1 PMIC with its
+regulators, RTC and restart handler), the in-tree Wi-Fi and Bluetooth stack for the AP6256,
+the I2S controller with the ES8323 codec and a simple-audio-card, the EEPROM and ONIE TLV
+layout that supply the MAC addresses, GPIO LEDs, CMA for the display and codec buffers, and
+the powervr DRM driver for the GPU. PREEMPT_RT, module signing, compression and the TCP
+congestion policy stay with the build recipe, which already sets them for every flavour.
 
-PREEMPT_RT, module signing, compression and the rest stay with the build recipe,
-which already sets them for every flavour.
+On top of that the config carries what a graphical session needs. The reference is the
+generic configuration the same desktop packages run on elsewhere in the distribution, since
+a package installed against that kernel has to keep working here: the filesystems
+automounting and loop-mounting ask for (FUSE, SquashFS with LZ4, XZ and Zstandard, UDF,
+exFAT, NTFS-3 with LZX-xpress decompression, CIFS, dm-crypt and dm-verity, and the UTF-8
+NLS table, which automounting names explicitly); input devices (`hidraw` and the
+multitouch, Apple and Wacom HID drivers); display buffers (the system and CMA dma-buf
+heaps, which the GPU and the codecs use once they have drivers, and a 128 MiB CMA area: a
+4K scanout buffer is 33 MB on its own, so 64 MB cannot hold double buffering next to a
+codec buffer); the ALSA sequencer and OSS emulation desktop audio clients open; USB webcams,
+which needs the camera and USB media menus opened; the Bluetooth profiles a desktop uses,
+RFCOMM for headsets, BNEP for tethering and HIDP for a keyboard or mouse, since the board
+already has the UART transport the AP6256 needs but nothing above it; and the modules a
+firewall, a VPN and a file watcher load, nftables, WireGuard, BPF JIT and fanotify. USB
+serial adapters and printers come along, because on a board those are how you get in when
+nothing else works.
+
+Everything added is a module except the handful of symbols that have to be built in, so the
+resident footprint is where it was; lines the vendor config carried that savedefconfig drops
+are upstream defaults or selections now, checked against the built .config rather than
+assumed.
 
 Upstream status: vendor-only, not for submission.
 ---
- arch/riscv/configs/rv2_defconfig | 332 +++++++++++++++++++++++++++++++
- 1 file changed, 332 insertions(+)
+ arch/riscv/configs/rv2_defconfig | 389 +++++++++++++++++++++++++++++++
+ 1 file changed, 389 insertions(+)
  create mode 100644 arch/riscv/configs/rv2_defconfig
 
 diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
 new file mode 100644
-index 000000000..9bbfbdcec
+index 000000000..e76d11a6c
 --- /dev/null
 +++ b/arch/riscv/configs/rv2_defconfig
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,389 @@
 +CONFIG_SYSVIPC=y
 +CONFIG_POSIX_MQUEUE=y
 +CONFIG_NO_HZ_IDLE=y
 +CONFIG_HIGH_RES_TIMERS=y
 +CONFIG_BPF_SYSCALL=y
++CONFIG_BPF_JIT=y
 +CONFIG_IKCONFIG=y
 +CONFIG_IKCONFIG_PROC=y
 +CONFIG_CGROUPS=y
@@ -101,6 +122,16 @@ index 000000000..9bbfbdcec
 +CONFIG_NF_CONNTRACK=m
 +CONFIG_NF_CONNTRACK_FTP=m
 +CONFIG_NF_CONNTRACK_TFTP=m
++CONFIG_NF_TABLES=m
++CONFIG_NF_TABLES_INET=y
++CONFIG_NF_TABLES_NETDEV=y
++CONFIG_NFT_CT=m
++CONFIG_NFT_LOG=m
++CONFIG_NFT_LIMIT=m
++CONFIG_NFT_MASQ=m
++CONFIG_NFT_NAT=m
++CONFIG_NFT_REJECT=m
++CONFIG_NFT_COMPAT=m
 +CONFIG_NETFILTER_XT_MARK=m
 +CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=m
 +CONFIG_NETFILTER_XT_MATCH_CONNTRACK=m
@@ -110,6 +141,7 @@ index 000000000..9bbfbdcec
 +CONFIG_IP_VS_PROTO_UDP=y
 +CONFIG_IP_VS_RR=m
 +CONFIG_IP_VS_NFCT=y
++CONFIG_NF_TABLES_ARP=y
 +CONFIG_NF_LOG_ARP=m
 +CONFIG_NF_LOG_IPV4=m
 +CONFIG_IP_NF_IPTABLES=m
@@ -125,9 +157,17 @@ index 000000000..9bbfbdcec
 +CONFIG_CGROUP_NET_PRIO=y
 +CONFIG_CAN=m
 +CONFIG_BT=m
++CONFIG_BT_RFCOMM=m
++CONFIG_BT_RFCOMM_TTY=y
++CONFIG_BT_BNEP=m
++CONFIG_BT_BNEP_MC_FILTER=y
++CONFIG_BT_BNEP_PROTO_FILTER=y
++CONFIG_BT_HIDP=m
 +CONFIG_BT_HCIUART=m
 +CONFIG_BT_HCIUART_BCM=y
++CONFIG_BT_HCIVHCI=m
 +CONFIG_CFG80211=m
++CONFIG_CFG80211_WEXT=y
 +CONFIG_MAC80211=m
 +CONFIG_NET_9P=y
 +CONFIG_NET_9P_VIRTIO=y
@@ -157,9 +197,12 @@ index 000000000..9bbfbdcec
 +CONFIG_SATA_AHCI_PLATFORM=y
 +CONFIG_MD=y
 +CONFIG_BLK_DEV_DM=m
++CONFIG_DM_CRYPT=m
 +CONFIG_DM_THIN_PROVISIONING=m
++CONFIG_DM_VERITY=m
 +CONFIG_NETDEVICES=y
 +CONFIG_DUMMY=m
++CONFIG_WIREGUARD=m
 +CONFIG_MACVLAN=m
 +CONFIG_IPVLAN=m
 +CONFIG_VXLAN=m
@@ -228,7 +271,10 @@ index 000000000..9bbfbdcec
 +CONFIG_REGULATOR_AXP20X=y
 +CONFIG_REGULATOR_GPIO=y
 +CONFIG_MEDIA_SUPPORT=m
++CONFIG_MEDIA_CAMERA_SUPPORT=y
 +CONFIG_MEDIA_PLATFORM_SUPPORT=y
++CONFIG_MEDIA_USB_SUPPORT=y
++CONFIG_USB_VIDEO_CLASS=m
 +CONFIG_VIDEO_CADENCE_CSI2RX=m
 +CONFIG_DRM=m
 +CONFIG_DRM_POWERVR=m
@@ -240,6 +286,13 @@ index 000000000..9bbfbdcec
 +CONFIG_BACKLIGHT_CLASS_DEVICE=y
 +CONFIG_SOUND=y
 +CONFIG_SND=y
++CONFIG_SND_OSSEMUL=y
++CONFIG_SND_MIXER_OSS=m
++CONFIG_SND_PCM_OSS=m
++CONFIG_SND_HRTIMER=m
++CONFIG_SND_SEQUENCER=m
++CONFIG_SND_SEQ_DUMMY=m
++CONFIG_SND_SEQUENCER_OSS=m
 +CONFIG_SND_USB_AUDIO=m
 +CONFIG_SND_SOC=y
 +CONFIG_SND_DESIGNWARE_I2S=m
@@ -249,6 +302,10 @@ index 000000000..9bbfbdcec
 +CONFIG_SND_SOC_ES8323=m
 +CONFIG_SND_SOC_WM8978=m
 +CONFIG_SND_SIMPLE_CARD=m
++CONFIG_HIDRAW=y
++CONFIG_HID_APPLE=m
++CONFIG_HID_MULTITOUCH=m
++CONFIG_HID_WACOM=m
 +CONFIG_USB=y
 +CONFIG_USB_OTG=y
 +CONFIG_USB_XHCI_HCD=y
@@ -256,6 +313,8 @@ index 000000000..9bbfbdcec
 +CONFIG_USB_EHCI_HCD_PLATFORM=y
 +CONFIG_USB_OHCI_HCD=y
 +CONFIG_USB_OHCI_HCD_PLATFORM=y
++CONFIG_USB_ACM=m
++CONFIG_USB_PRINTER=m
 +CONFIG_USB_STORAGE=y
 +CONFIG_USB_UAS=y
 +CONFIG_USB_CDNS_SUPPORT=m
@@ -265,6 +324,10 @@ index 000000000..9bbfbdcec
 +CONFIG_USB_MUSB_HDRC=m
 +CONFIG_USB_MUSB_SUNXI=m
 +CONFIG_USB_DWC3=y
++CONFIG_USB_SERIAL=m
++CONFIG_USB_SERIAL_CH341=m
++CONFIG_USB_SERIAL_CP210X=m
++CONFIG_USB_SERIAL_FTDI_SIO=m
 +CONFIG_NOP_USB_XCEIV=m
 +CONFIG_USB_GADGET=y
 +CONFIG_USB_CONFIGFS=m
@@ -289,10 +352,8 @@ index 000000000..9bbfbdcec
 +CONFIG_MMC_DW=y
 +CONFIG_MMC_DW_STARFIVE=y
 +CONFIG_MMC_SUNXI=y
-+CONFIG_NEW_LEDS=y
 +CONFIG_LEDS_CLASS=y
 +CONFIG_LEDS_GPIO=y
-+CONFIG_LEDS_TRIGGERS=y
 +CONFIG_LEDS_TRIGGER_HEARTBEAT=y
 +CONFIG_RTC_CLASS=y
 +CONFIG_RTC_DRV_SUN6I=y
@@ -300,6 +361,9 @@ index 000000000..9bbfbdcec
 +CONFIG_DMA_SUN6I=m
 +CONFIG_DW_AXI_DMAC=y
 +CONFIG_MMP_PDMA=m
++CONFIG_DMABUF_HEAPS=y
++CONFIG_DMABUF_HEAPS_SYSTEM=y
++CONFIG_DMABUF_HEAPS_CMA=m
 +CONFIG_VIRTIO_PCI=y
 +CONFIG_VIRTIO_BALLOON=y
 +CONFIG_VIRTIO_INPUT=y
@@ -332,24 +396,37 @@ index 000000000..9bbfbdcec
 +CONFIG_EXT4_FS_SECURITY=y
 +CONFIG_BTRFS_FS=m
 +CONFIG_BTRFS_FS_POSIX_ACL=y
++CONFIG_FANOTIFY=y
 +CONFIG_AUTOFS_FS=y
++CONFIG_FUSE_FS=m
 +CONFIG_OVERLAY_FS=m
 +CONFIG_ISO9660_FS=y
 +CONFIG_JOLIET=y
 +CONFIG_ZISOFS=y
++CONFIG_UDF_FS=m
 +CONFIG_MSDOS_FS=y
 +CONFIG_VFAT_FS=y
++CONFIG_FAT_DEFAULT_UTF8=y
++CONFIG_EXFAT_FS=m
++CONFIG_NTFS3_FS=m
++CONFIG_NTFS3_LZX_XPRESS=y
 +CONFIG_TMPFS=y
 +CONFIG_TMPFS_POSIX_ACL=y
 +CONFIG_HUGETLBFS=y
++CONFIG_SQUASHFS=m
++CONFIG_SQUASHFS_LZ4=y
++CONFIG_SQUASHFS_XZ=y
++CONFIG_SQUASHFS_ZSTD=y
 +CONFIG_NFS_FS=y
 +CONFIG_NFS_V4=y
 +CONFIG_NFS_V4_2=y
 +CONFIG_ROOT_NFS=y
 +CONFIG_RPCSEC_GSS_KRB5=m
++CONFIG_CIFS=m
 +CONFIG_9P_FS=y
 +CONFIG_NLS_CODEPAGE_437=y
 +CONFIG_NLS_ISO8859_1=y
++CONFIG_NLS_UTF8=m
 +CONFIG_SECURITY=y
 +CONFIG_SECURITY_SELINUX=y
 +CONFIG_SECURITY_APPARMOR=y
@@ -357,7 +434,7 @@ index 000000000..9bbfbdcec
 +CONFIG_CRYPTO_USER_API_HASH=m
 +CONFIG_CRYPTO_DEV_VIRTIO=m
 +CONFIG_DMA_CMA=y
-+CONFIG_CMA_SIZE_MBYTES=64
++CONFIG_CMA_SIZE_MBYTES=128
 +CONFIG_PRINTK_TIME=y
 +CONFIG_DEBUG_KERNEL=y
 +CONFIG_DEBUG_FS=y

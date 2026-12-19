@@ -1,4 +1,4 @@
-From 90529e76785d60ead4ae24501e4961b0a87259b7 Mon Sep 17 00:00:00 2001
+From d3cb69fa66ea479509438ec06961f1e5f72e434a Mon Sep 17 00:00:00 2001
 From: RV2 port <build@uflinux>
 Date: Fri, 18 Dec 2026 18:57:09 +0000
 Subject: [PATCH 19/25] media: spacemit: gate the drivers on the SoC, not on a
@@ -38,10 +38,10 @@ Upstream status: part of the codec and camera ports.
  5 files changed, 16 insertions(+), 18 deletions(-)
 
 diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
-index 892998271..2dc093425 100644
+index 0ab02a28a..218913173 100644
 --- a/arch/riscv/configs/rv2_defconfig
 +++ b/arch/riscv/configs/rv2_defconfig
-@@ -181,10 +181,7 @@ CONFIG_GPIO_SIFIVE=y
+@@ -204,10 +204,7 @@ CONFIG_GPIO_SIFIVE=y
  CONFIG_GPIO_SPACEMIT_K1=y
  CONFIG_GPIO_PCA953X=m
  CONFIG_GPIO_PCA953X_IRQ=y
@@ -52,9 +52,9 @@ index 892998271..2dc093425 100644
  CONFIG_SENSORS_SFCTEMP=m
  CONFIG_CPU_THERMAL=y
  CONFIG_DEVFREQ_THERMAL=y
-@@ -200,8 +197,14 @@ CONFIG_REGULATOR_GPIO=y
- CONFIG_MEDIA_SUPPORT=m
- CONFIG_MEDIA_PLATFORM_SUPPORT=y
+@@ -226,8 +223,14 @@ CONFIG_MEDIA_PLATFORM_SUPPORT=y
+ CONFIG_MEDIA_USB_SUPPORT=y
+ CONFIG_USB_VIDEO_CLASS=m
  CONFIG_VIDEO_CADENCE_CSI2RX=m
 -CONFIG_V4L2_SPACEMIT_PLATFORM=y
  CONFIG_VIDEO_SPACEMIT_K1_JPEG=m
@@ -68,7 +68,7 @@ index 892998271..2dc093425 100644
  CONFIG_DRM=m
  CONFIG_DRM_POWERVR=m
  CONFIG_DRM_NOUVEAU=m
-@@ -287,6 +290,8 @@ CONFIG_SUN50I_IOMMU=y
+@@ -331,6 +334,8 @@ CONFIG_SUN50I_IOMMU=y
  CONFIG_RPMSG_CHAR=y
  CONFIG_RPMSG_CTRL=y
  CONFIG_RPMSG_VIRTIO=y

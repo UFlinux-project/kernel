@@ -1,4 +1,4 @@
-From f713778c7c75f97fc49c65cc4640d0c36b80dae7 Mon Sep 17 00:00:00 2001
+From 7bf0e7f65dea778013fa93e0a2c65562a02c735c Mon Sep 17 00:00:00 2001
 From: RV2 port <port@uflinux>
 Date: Fri, 18 Dec 2026 18:11:44 +0000
 Subject: [PATCH 10/25] soc: spacemit: add K1 SoC identification driver
@@ -133,10 +133,10 @@ index f99c8ddff..494af36fe 100644
  			compatible = "spacemit,k1-syscon-rcpu";
  			reg = <0x0 0xc0880000 0x0 0x2048>;
 diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
-index 50a3f14ea..892998271 100644
+index 28da89256..0ab02a28a 100644
 --- a/arch/riscv/configs/rv2_defconfig
 +++ b/arch/riscv/configs/rv2_defconfig
-@@ -184,6 +184,7 @@ CONFIG_GPIO_PCA953X_IRQ=y
+@@ -207,6 +207,7 @@ CONFIG_GPIO_PCA953X_IRQ=y
  CONFIG_POWER_RESET=y
  CONFIG_POWER_RESET_GPIO_RESTART=y
  CONFIG_SPACEMIT_K1_REBOOT_MODE=y

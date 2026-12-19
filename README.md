@@ -110,6 +110,15 @@ board ever needs it. The one thing the switch costs is that the device tree move
 
 What the flavor describes: the console, both EMAC ports with MAC addresses read from the onboard EEPROM, eMMC and the SD slot with UHS modes, QSPI flash and its partitions, both PCIe lanes, USB, the P1 PMIC with its regulators, RTC and restart handler, the thermal sensor, CPU frequency scaling, the sys LED, PWM14 and the two header I2C buses. Onboard Wi-Fi and Bluetooth are described for in-tree `brcmfmac` and `hci_uart`'s bcm protocol instead of the vendor's 439k-line `bcmdhd`, and audio is the ES8323 codec behind `simple-audio-card`. None of it has been booted on a board yet.
 
+The configuration is meant to run a desktop, not only the board. `rv2_defconfig` carries the
+vendor config's equivalents plus what a graphical session loads: the filesystems automounting and
+loop-mounting ask for, `hidraw` and the HID drivers for touchscreens and tablets, the dma-buf heaps
+and a 128 MiB CMA area behind the display buffers, the ALSA sequencer and OSS emulation, USB
+webcams, the Bluetooth profiles for headsets, keyboards and tethering, nftables, WireGuard, BPF JIT
+and fanotify. Section 10 of the porting document records the two audits that picked that list and
+what a desktop still does not get on this board: HDMI audio, since the ported display driver has no
+audio path, and 3D, since the GPU still has no node.
+
 The GPU is the one thing deliberately left disabled. Upstream's `powervr` driver (in
 `drivers/gpu/drm/imagination`, enabled as `CONFIG_DRM_POWERVR`) supports the K1's BXE-2-32 core in
 principle, but the BVNC it reports, 36.29.52.182, is not in the driver's table of accepted cores,
@@ -142,7 +151,7 @@ Check the signing keys in `/etc/apk/keys` against the distribution source before
 running `doas apk update` and `doas apk upgrade`. The signed index for each
 architecture is `Packages.adb`. Old repository addresses have no redirects.
 
-- **Orange Pi RV2.** Use the vendor U-Boot and its existing boot script. Update a test boot entry to load the raw `vmlinuz-uflinux-orangepi-rv2`, matching initramfs, and `dtbs-uflinux-orangepi-rv2/spacemit/k1-orangepi-rv2.dtb`. Preserve the board’s existing console, root-device, and boot arguments. A board installed under the old vendor flavor has an `FDT` line naming `ky/x1_orangepi-rv2.dtb`, which this flavor no longer ships, so that line has to move with it. The package carries every K1 and K3 device tree the build produces, including `spacemit/k1-orangepi-r2s.dtb` and `spacemit/k1-bananapi-f3.dtb`.
+- **Orange Pi RV2.** Use the vendor U-Boot and its existing boot script. Update a test boot entry to load the raw `vmlinuz-uflinux-orangepi-rv2`, matching initramfs, and the device tree the package installs at `/boot/dtbs-uflinux-orangepi-rv2/spacemit/k1-orangepi-rv2.dtb`; a generated entry names the boot-partition copy of that directory, `/dtbs/spacemit/k1-orangepi-rv2.dtb`. Preserve the board’s existing console, root-device, and boot arguments. A board installed under the old vendor flavor has an `FDT` line naming `ky/x1_orangepi-rv2.dtb`, which this flavor no longer ships, so that line has to move with it. The package carries every K1 and K3 device tree the build produces, including `spacemit/k1-orangepi-r2s.dtb` and `spacemit/k1-bananapi-f3.dtb`.
 - **Dragon Q6A.** Use Radxa's UEFI firmware and a GRUB or extlinux test entry pointing to the matching kernel and initramfs. For device-tree boot, use `dtbs-uflinux-dragon-q6a/qcom/qcs6490-radxa-dragon-q6a.dtb`.
 - **Raspberry Pi 3, 4, and 5.** Put the packaged `kernel8.img`, Broadcom DTBs, and `overlays/` on the firmware partition. In `config.txt` use `arm_64bit=1` and `kernel=kernel8.img` so Pi 5 selects it even when `kernel_2712.img` is present. Copy the generated initramfs onto that partition if it is separate and select it with `initramfs initramfs-uflinux-rpi followkernel`.
 
