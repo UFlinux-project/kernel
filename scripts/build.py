@@ -33,8 +33,41 @@ MODULE_SIG_HASHES = ("MODULE_SIG_SHA1", "MODULE_SIG_SHA224", "MODULE_SIG_SHA256"
 
 
 def get(url, dest):
-    run("curl", "--fail", "--location", "--retry", "3", "--silent", "--show-error",
-        "--output", str(dest), url)
+    # Patient on purpose. A source that is not kernel.org's own CDN can answer a build with a
+    # throttling status for minutes at a time, and a kernel build has the time to wait it out.
+    run("curl", "--fail", "--location", "--retry", "8", "--retry-max-time", "900",
+        "--silent", "--show-error", "--output", str(dest), url)
+
+
+def kernel_version(makefile):
+    """The version a kernel Makefile declares, written the way kernel.org writes it.
+
+    A release candidate's Makefile still carries the zero sublevel of the release it previews, but
+    the candidate is named after that release without it, everywhere a version is read.
+    """
+    parts = [re.search(rf"^{name}\s*=\s*(\d+)\s*$", makefile, re.M)[1]
+             for name in ("VERSION", "PATCHLEVEL", "SUBLEVEL")]
+    extra = re.search(r"^EXTRAVERSION\s*=([^\n]*)", makefile, re.M)[1].strip()
+    if extra.startswith("-rc") and parts[2] == "0":
+        parts = parts[:2]
+    return ".".join(parts) + extra
+
+
+def get_tree(target, kernel):
+    """Fetch one tag of a git tree as the source, shallow, with the objects dropped afterwards.
+
+    A release candidate arrives this way, because it has no tarball to fetch: see `rc` in
+    resolve.py. The clone is shallow and single-ref since the tree is hundreds of megabytes of
+    objects for a build that reads the files once, and the objects go once the files are on disk, so
+    that what the patches are applied to is the same untracked directory a tarball extraction leaves.
+    The Makefile has to declare the version the resolver resolved: a ref that is not the release
+    kernel.org lists would otherwise build a kernel the feed mislabels.
+    """
+    run("git", "clone", "--quiet", "--depth", "1", "--branch", target["ref"], "--no-tags",
+        target["url"], str(kernel))
+    if f"v{kernel_version((kernel / 'Makefile').read_text())}" != target["ref"]:
+        raise SystemExit(f"{target['url']} {target['ref']} is not the kernel the resolver resolved")
+    shutil.rmtree(kernel / ".git")
 
 
 # A GitHub compare diff names the one revision it was generated against, so the pre-image of
@@ -956,10 +989,13 @@ def main():
         return
     kernel.mkdir()
     obj.mkdir()
-    archive = output / "upstream.tar"
-    get(target["url"], archive)
-    run("tar", "-xf", str(archive), "-C", str(kernel), "--strip-components=1")
-    archive.unlink()
+    if target.get("checkout") == "git":
+        get_tree(target, kernel)
+    else:
+        archive = output / "upstream.tar"
+        get(target["url"], archive)
+        run("tar", "-xf", str(archive), "-C", str(kernel), "--strip-components=1")
+        archive.unlink()
     run("git", "init", "--quiet", cwd=kernel)
 
     records = {}

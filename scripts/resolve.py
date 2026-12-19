@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ALPINE = "https://cdn.alpinelinux.org"
 API = "https://api.github.com"
 RAW = "https://raw.githubusercontent.com"
+KERNEL_GIT = "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git"
 PLATFORMS = {"x86_64": "amd64", "aarch64": "arm64", "riscv64": "riscv64"}
 LLVM_APT_CODENAME = "resolute"
 
@@ -67,25 +68,18 @@ def tree(repo, ref, recursive=False):
     return github(f"{repo}/git/trees/{ref}{suffix}")["tree"]
 
 
-def gh_source(repo, ref, *, candidate=False):
+def gh_source(repo, ref):
     """Version, ref and tarball URL for a ref on GitHub, with the version read from its Makefile.
 
-    A release candidate is a mistake for a flavor that ships a released kernel, so it is refused
-    unless the caller asked for one. A candidate's version keeps its suffix, written the way a
-    package version needs it, because a package version has one hyphen only, for its revision.
+    A release candidate is a mistake for a flavor that ships a released kernel.
     """
     makefile = fetch(raw(repo, ref, "Makefile")).decode()
     parts = [re.search(rf"^{name}\s*=\s*(\d+)\s*$", makefile, re.M)[1]
              for name in ("VERSION", "PATCHLEVEL", "SUBLEVEL")]
     extra = re.search(r"^EXTRAVERSION\s*=([^\n]*)", makefile, re.M)[1].strip()
-    if extra.startswith("-rc") and not candidate:
+    if extra.startswith("-rc"):
         raise ValueError(f"Release candidate selected for {repo}: {ref}")
-    suffix = extra.replace("-rc", "_rc") if candidate and extra.startswith("-rc") else ""
-    if suffix and parts[2] == "0":
-        # A candidate's Makefile still carries the zero sublevel of the release it previews, but
-        # the candidate is named after that release, without it, everywhere a name is read.
-        parts = parts[:2]
-    return {"version": ".".join(parts) + suffix, "ref": ref,
+    return {"version": ".".join(parts), "ref": ref,
             "url": f"https://codeload.github.com/{repo}/tar.gz/{ref}"}
 
 
@@ -124,10 +118,15 @@ def rc(series):
     and then its fixes, from the moment it comes out. A target therefore names a series rather
     than a version and needs no edit when the version it was waiting for ships.
 
-    kernel.org publishes no tarball for a candidate: the source URL its release list gives is a
-    cgit snapshot, and that answers with an empty body. The archive comes from GitHub instead, as
-    it does for the two vendor flavors. Once the series is released the tarball kernel.org signs is
-    used, which is the one every other flavor already downloads.
+    A released entry comes from the tarball kernel.org signs, which is the one every other flavor
+    already downloads. A candidate has no tarball: the source URL kernel.org's own release list
+    gives for it is a cgit snapshot, and kernel.org does not generate snapshots for this repository,
+    so that request answers 200 with an empty body. GitHub does have an archive of the tag, but it
+    serves one for a repository this size only until its scraping limit answers 429, which is what
+    broke a release build. So a candidate is fetched from the git tree kernel.org names instead,
+    shallow, and the record says so, because the build then checks the tree out rather than
+    unpacking it. The version keeps the candidate suffix, written `7.4_rc7`, because an APK version
+    has one hyphen only, for its revision.
     """
     if not re.fullmatch(r"\d+\.\d+", series):
         raise ValueError(f"Release-candidate source must name a major.minor series, not {series!r}")
@@ -141,10 +140,8 @@ def rc(series):
     tag = f"v{release['version']}"
     if "-rc" not in release["version"]:
         return {"version": release["version"], "ref": tag, "url": release["source"]}
-    source = gh_source("torvalds/linux", tag, candidate=True)
-    if source["version"] != release["version"].replace("-rc", "_rc"):
-        raise ValueError(f"{tag} is not the {release['version']} kernel.org lists")
-    return source
+    return {"version": release["version"].replace("-rc", "_rc"), "ref": tag, "url": KERNEL_GIT,
+            "checkout": "git"}
 
 
 def radxa():

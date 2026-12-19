@@ -95,8 +95,8 @@ The RV2 does not follow the release the generic flavors use. Its patch set is wr
 kernel that has not been released yet, so the target names a series instead of a source
 (`"source": "rc-7.4"`) and the resolver takes the newest release of that series from kernel.org's
 own list: the release candidate while that is all there is, then 7.4, then 7.4.y, with nothing here
-to edit when the release ships. A candidate's archive comes from GitHub, because kernel.org
-publishes no tarball for one, and its package version is written `7.4_rc7`, since an APK version
+to edit when the release ships. A candidate has no tarball, so its source is a shallow fetch of the
+tag from kernel.org's git tree, and its package version is written `7.4_rc7`, since an APK version
 has one hyphen only, for its revision. The set lives in `patches/orangepi-rv2/` and the
 configuration in `rv2_defconfig` in the tree, so both are reviewable, diff against the base
 defconfig, and shrink as the work goes upstream. It used to build twice: the second flavor was

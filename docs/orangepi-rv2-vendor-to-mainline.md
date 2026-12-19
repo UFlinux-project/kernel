@@ -425,13 +425,16 @@ backport of it.
 **The flavor names a series, not a version.** `targets.json` says `"source": "rc-7.4"` and
 `scripts/resolve.py` reads the newest entry of that series out of kernel.org's own release list:
 the candidate while that is all there is, then 7.4, then 7.4.y. Nothing here is edited when the
-release ships, and the patch set is never left behind a release it was written against. Two
-details are not obvious from the code. kernel.org publishes no tarball for a candidate — the source
-URL its release list gives is a cgit snapshot that answers with an empty body — so while the series
-is unreleased the archive comes from GitHub, as it does for the two vendor flavors, and the resolved
-version is checked against the list so a mis-tagged ref fails rather than builds the wrong kernel.
-And the version is written `7.4_rc7`, not `7.4-rc7`, because an APK version has one hyphen only,
-for its revision, so the package installs as `linux-uflinux-orangepi-rv2-7.4_rc7-r<revision>.apk`.
+release ships, and the patch set is never left behind a release it was written against. Two details
+are not obvious from the code. kernel.org publishes no tarball for a candidate: the source URL its
+release list gives is a cgit snapshot and kernel.org does not generate snapshots for this repository,
+so that request answers 200 with an empty body. GitHub has an archive of the tag and was used at
+first; it is the same path the two vendor flavors take, and it failed a release build on GitHub's
+scraping limit, which it applies to a repository this size. The candidate's source is therefore the
+git tree kernel.org itself names, fetched shallow, and the build checks the Makefile against the ref
+so a wrong tag fails rather than builds the wrong kernel. And the version is written `7.4_rc7`, not
+`7.4-rc7`, because an APK version has one hyphen only, for its revision, so the package installs as
+`linux-uflinux-orangepi-rv2-7.4_rc7-r<revision>.apk`.
 
 **Two 7.4 API changes the ports had to follow.** In DRM, `drm_crtc_funcs.reset` and
 `drm_plane_funcs.reset` are gone: an object's initial state now comes from `atomic_create_state`,
