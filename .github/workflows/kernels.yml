@@ -48,7 +48,7 @@ jobs:
       publish: ${{ steps.sources.outputs.publish }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: sources
@@ -106,7 +106,7 @@ jobs:
           fi
           printf 'matrix=%s\nprofile_matrix=%s\nbolt_matrix=%s\nfingerprint=%s\nbuild=%s\ngenerate_profiles=%s\nforce_publish=%s\nfull_release=%s\npublish=%s\n' \
             "$matrix" "$profile_matrix" "$bolt_matrix" "$fingerprint" "$build" "$GENERATE_PROFILES" "$FORCE_PUBLISH" "$full_release" "$publish" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resolved-inputs
           path: work/resolved.json
@@ -127,10 +127,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: resolved-inputs
           path: work
@@ -140,7 +140,7 @@ jobs:
         run: |
           source scripts/container.sh
           fetch_kernel_packages work/resolved.json "$BUILDER_ARCH" work/kernel-packages
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: alpine-build-deps-${{ matrix.arch }}
           path: work/kernel-packages/*.apk
@@ -154,10 +154,10 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: resolved-inputs
           path: work
@@ -185,7 +185,7 @@ jobs:
           UFLINUX_BOLT_BINARY="$PWD/work/kernel-bolt/llvm-bolt" \
             scripts/prepare-bolt.sh x86_64 work/bolt-tool --bundle
           tar -C work/bolt-tool -cf work/bolt-tool.tar bolt
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bolt-tool-x86
           path: work/bolt-tool.tar
@@ -205,14 +205,14 @@ jobs:
       UFLINUX_KERNEL_PACKAGES: work/kernel-packages
       UFLINUX_MODULE_SIGNING_KEY: ${{ secrets.UFLINUX_MODULE_SIGNING_KEY }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: resolved-inputs
           path: work
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: alpine-build-deps-${{ matrix.builder }}
           path: work/kernel-packages
@@ -222,7 +222,7 @@ jobs:
           time scripts/container.sh "$TARGET" work/resolved.json "work/$TARGET" --profile-build
           time tar -C "work/$TARGET" -I 'zstd -T2 -3' -cf work/collection.tar.zst \
             stage kernel.config build.json vmlinux
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: collection-${{ matrix.target }}
           path: work/collection.tar.zst
@@ -242,20 +242,20 @@ jobs:
       UFLINUX_KERNEL_PACKAGES: work/kernel-packages
       UFLINUX_PKGREL: ${{ github.run_number }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: resolved-inputs
           path: work
       - name: Install emulators
         run: scripts/install-emulators.sh "$TARGET"
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: alpine-build-deps-${{ matrix.builder }}
           path: work/kernel-packages
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: collection-${{ matrix.target }}
           path: work
@@ -267,7 +267,7 @@ jobs:
             scripts/container.sh "$TARGET" work/resolved.json "work/$TARGET"
           time scripts/collect-release-profiles.sh work/resolved.json "work/$TARGET/profiles" "$TARGET" pgo "work/$TARGET"
           time env UFLINUX_KERNEL_PHASE=merge-pgo scripts/container.sh "$TARGET" work/resolved.json "work/$TARGET"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compiler-profile-${{ matrix.target }}
           path: work/${{ matrix.target }}/profiles
@@ -293,19 +293,19 @@ jobs:
       BOLT_RELEASE: ${{ matrix.profile && needs.resolve.outputs.generate_profiles == 'true' && (matrix.builder == 'x86_64' || vars.KERNEL_AARCH64_BOLT_RUNNER != '') }}
       UFLINUX_MODULE_SIGNING_KEY: ${{ secrets.UFLINUX_MODULE_SIGNING_KEY }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: resolved-inputs
           path: work
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.resolve.outputs.generate_profiles == 'true'
         with:
           name: alpine-build-deps-${{ matrix.builder }}
           path: work/kernel-packages
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: env.REQUIRE_PROFILE == 'true'
         with:
           name: compiler-profile-${{ matrix.target }}
@@ -345,7 +345,7 @@ jobs:
             files+=(vmlinux)
           fi
           time tar --format=posix -C "work/$TARGET" -I 'zstd -T2 -3' -cf work/compiled.tar.zst "${files[@]}"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compiled-${{ matrix.target }}
           path: work/compiled.tar.zst
@@ -367,25 +367,25 @@ jobs:
       UFLINUX_KERNEL_PACKAGES: work/kernel-packages
       UFLINUX_MODULE_SIGNING_KEY: ${{ secrets.UFLINUX_MODULE_SIGNING_KEY }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: resolved-inputs
           path: work
       - name: Install emulators
         run: scripts/install-emulators.sh "$TARGET"
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: alpine-build-deps-${{ matrix.builder }}
           path: work/kernel-packages
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.builder == 'x86_64'
         with:
           name: bolt-tool-x86
           path: work
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: compiled-${{ matrix.target }}
           path: work
@@ -411,14 +411,14 @@ jobs:
           jq -e '.pgo and .bolt' "$output/build.json"
           time tar -C "$output" -I 'zstd -T2 -3' -cf work/rewritten.tar.zst \
             stage kernel.config build.json "source-$TARGET.tar.zst"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rewritten-${{ matrix.target }}
           path: work/rewritten.tar.zst
           compression-level: 0
           if-no-files-found: error
           overwrite: true
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bolt-profile-${{ matrix.target }}
           path: |
@@ -442,16 +442,16 @@ jobs:
       BOLT_RELEASE: ${{ matrix.profile && needs.resolve.outputs.generate_profiles == 'true' && (matrix.builder == 'x86_64' || vars.KERNEL_AARCH64_BOLT_RUNNER != '') }}
       UFLINUX_MODULE_SIGNING_KEY: ${{ secrets.UFLINUX_MODULE_SIGNING_KEY }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: resolved-inputs
           path: work
       - name: Install emulators
         run: scripts/install-emulators.sh "$TARGET"
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ env.BOLT_RELEASE == 'true' && 'rewritten' || 'compiled' }}-${{ matrix.target }}
           path: work
@@ -487,14 +487,14 @@ jobs:
           if [[ "$PROFILE_TARGET" != none ]]; then
             zstd -T2 "work/$TARGET/vmlinux" -o "dist/vmlinux-$TARGET.zst"
           fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kernel-${{ matrix.target }}
           path: dist
           if-no-files-found: error
           compression-level: 0
           overwrite: true
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.resolve.outputs.full_release == 'true'
         with:
           name: install-${{ matrix.target }}
@@ -505,7 +505,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           overwrite: true
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: diagnostics-${{ matrix.target }}
@@ -532,18 +532,18 @@ jobs:
       TARGET_ARCH: ${{ matrix.arch }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: resolved-inputs
           path: work
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: install-${{ matrix.arch }}
           path: work/generic
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: install-virt-${{ matrix.arch }}
           path: work/virt
@@ -587,19 +587,19 @@ jobs:
       GENERATED_PROFILES: ${{ needs.resolve.outputs.generate_profiles == 'true' }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: kernel-*
           merge-multiple: true
           path: dist
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: resolved-inputs
           path: work
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.resolve.outputs.generate_profiles == 'true'
         with:
           pattern: "*-profile-*"
