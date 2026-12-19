@@ -42,8 +42,16 @@ check_source repo-hash-sha1.patch
     tar xzf "$archive"
     cd "apk-tools-v$version"
     patch -p1 <../repo-hash-sha1.patch
-    test "$version" = 3.0.12
-    sh "$here/build-tools.sh" static
+    # The archive is checksum-verified against the Alpine APKBUILD of the resolved commit and the
+    # patch above has to apply, so Alpine moving to the next apk-tools release inside the series
+    # that introduced the v3 index costs nothing but a rebuild. A jump out of that series does:
+    # this tool has to keep writing the index and signature layout the published repository
+    # declares, and that is a decision for whoever reads the failing release, not a silent build.
+    case $version in
+        3.0.*) ;;
+        *) printf 'Unsupported apk-tools release %s\n' "$version" >&2; exit 1 ;;
+    esac
+    sh "$here/build-tools.sh" static "$version"
 )
 mkdir -p "$destination"
 install -m755 "$tmp/apk-tools-v$version/standalone/src/apk" "$destination/apk-zstd"
