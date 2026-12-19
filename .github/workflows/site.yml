@@ -66,9 +66,9 @@ jobs:
   publish:
     needs: prepare
     if: needs.prepare.outputs.changed == 'true'
-    uses: UFlinux-project/uflinux/.github/workflows/publish-apk.yml@6a5ebe65437fed63f16bf93ac6f6a729c69ebf5f
+    uses: UFlinux-project/uflinux/.github/workflows/publish-apk.yml@d8665cc1a499ffa710871d0aac817d636ba6434a
     with:
-      publisher_sha: "6a5ebe65437fed63f16bf93ac6f6a729c69ebf5f"
+      publisher_sha: "d8665cc1a499ffa710871d0aac817d636ba6434a"
       epoch: ${{ needs.prepare.outputs.epoch }}
       revision: ${{ needs.prepare.outputs.tag }}
     # Explicit SFTP-only mapping hides the protected signing key in the called workflow.
