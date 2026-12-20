@@ -1,0 +1,12 @@
+--- a/src/fs/os/linux_kernel/codegen.rs
++++ b/src/fs/os/linux_kernel/codegen.rs
+@@ -284,7 +284,8 @@
+ /// Structs only ever had by pointer, their fields not bound: exportfs.h's
+ /// fid has a member named gen, a keyword in our edition that bindgen before
+ /// 0.71 doesn't escape.
+-const OPAQUE_TYPE: &[&str] = &["fid"];
++// The compat futex lists can leak in through kernel headers on PowerPC.
++const OPAQUE_TYPE: &[&str] = &["fid", "compat_robust_list", "compat_robust_list_head"];
+ const ALLOWLIST_VAR: &[&str] = &["nop_posix_acl_access", "nop_posix_acl_default",
+                                  "ACL_USER", "ACL_GROUP", "LOOKUP_FOLLOW", "FIEMAP_EXTENT_.*", "FALLOC_FL_.*",
+                                  "RUST_CONST_HELPER_.*", "key_type_user", "NUMA_NO_NODE",

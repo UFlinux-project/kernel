@@ -39,6 +39,76 @@ def get(url, dest):
         "--silent", "--show-error", "--output", str(dest), url)
 
 
+BCACHEFS_SOURCE = Path("modules/bcachefs")
+BCACHEFS_KBUILD = Path("src/fs/bcachefs")
+BCACHEFS_MODULE = Path("kernel/fs/bcachefs/bcachefs.ko.zst")
+
+
+def prepare_bcachefs(kernel, source, target, records):
+    """Keep the original external module sources alongside the configured kernel tree."""
+    with tempfile.TemporaryDirectory(dir=kernel.parent) as scratch:
+        work = Path(scratch)
+        archive = work / "bcachefs.tar.zst"
+        get(source["url"], archive)
+        if kernel_pgo.checksum(archive) != source["sha256"]:
+            raise SystemExit("Bcachefs source archive checksum mismatch")
+        run("tar", "-xf", str(archive), "-C", str(work), "--strip-components=1")
+        run("env", "CARGO_NET_OFFLINE=true", "make", "install_dkms", f"DESTDIR={kernel}",
+            f"DKMSDIR=/{BCACHEFS_SOURCE}", f"VERSION={source['version']}", cwd=work)
+
+    if target["arch"] == "powerpc":
+        tree = kernel / BCACHEFS_SOURCE / "src/fs/os/linux_kernel"
+        header = tree / "codegen.h"
+        codegen = tree / "codegen.rs"
+        bug = tree / "vendor/kernel/bug.rs"
+        powerpc_bug = kernel / "arch/powerpc/include/asm/bug.h"
+        patches = []
+        if header.is_file() and "RUST_CONST_HELPER_MAX_PAGECACHE_ORDER" in header.read_text():
+            patches.append("0001-Read-the-PowerPC-page-cache-order-at-runtime.patch")
+        if (bug.is_file() and "not(CONFIG_PPC)" not in bug.read_text()
+                and "ARCH_WARN_ASM" not in powerpc_bug.read_text()):
+            patches.append("0002-Use-the-kernel-C-warning-path-on-PowerPC.patch")
+        if codegen.is_file() and 'const OPAQUE_TYPE: &[&str] = &["fid"];' in codegen.read_text():
+            patches.append("0003-Keep-unused-compat-futex-types-opaque.patch")
+        for name in patches:
+            patch = ROOT / "patches/bcachefs" / name
+            run("git", "apply", f"--directory={BCACHEFS_SOURCE}", str(patch), cwd=kernel)
+            records[name] = {"sha256": kernel_pgo.checksum(patch)}
+
+    relative = BCACHEFS_SOURCE / BCACHEFS_KBUILD / "Kconfig"
+    kconfig = kernel / "fs/Kconfig"
+    contents = kconfig.read_text()
+    if "fs/bcachefs/Kconfig" in contents or (kernel / "fs/bcachefs").exists():
+        raise SystemExit("Kernel already contains an in-tree Bcachefs")
+    if contents.count("endif # BLOCK") < 1:
+        raise SystemExit("Could not locate the kernel's block filesystem Kconfig")
+    kconfig.write_text(contents.replace("endif # BLOCK", f'source "{relative}"\n\nendif # BLOCK', 1))
+    # These are promptless library symbols. The upstream Kconfig selects them with the
+    # right tristate semantics, so scripts/config does not have to force hidden options.
+    _, declaration, definition = (kernel / relative).read_text().partition("config BCACHEFS_FS\n")
+    if not declaration:
+        raise SystemExit("Bcachefs source did not define CONFIG_BCACHEFS_FS")
+    dependencies = re.findall(r"^\s*select (\w+)\s*$", definition.split("\nconfig ", 1)[0], re.M)
+    return sorted(set(dependencies) | {"CRC64", "LZ4_COMPRESS", "LZ4HC_COMPRESS", "LZ4_DECOMPRESS"})
+
+
+def build_bcachefs(kernel, obj, stage_dir, source, kbuild, abi, jobs):
+    with tempfile.TemporaryDirectory(dir=kernel.parent) as scratch:
+        tree = Path(scratch) / "bcachefs"
+        shutil.copytree(kernel / BCACHEFS_SOURCE, tree)
+        # Compile from source while retaining the upstream version in modinfo.
+        build = ["env", "CARGO_NET_OFFLINE=true", "BCACHEFS_MODULE_URL=file:///nonexistent",
+                 *kbuild, f"M={tree / BCACHEFS_KBUILD}", f"BCACHEFS_VERSION={source['version']}", jobs]
+        run(*build, "modules")
+        run(*build, "modules_install", f"INSTALL_MOD_PATH={stage_dir}", "INSTALL_MOD_STRIP=1",
+            f"INSTALL_MOD_DIR={BCACHEFS_MODULE.parent}")
+    path = stage_dir / "lib/modules" / abi / BCACHEFS_MODULE
+    if not path.is_file():
+        raise SystemExit(f"Bcachefs {source['version']} did not install {path.name}")
+    run("depmod", "-ae", "-F", str(obj / "System.map"), "-b", str(stage_dir), abi)
+    return {**source, "module": str(BCACHEFS_MODULE)}
+
+
 def kernel_version(makefile):
     """The version a kernel Makefile declares, written the way kernel.org writes it.
 
@@ -334,7 +404,7 @@ def module_signing_key(kernel, obj, target, name):
     return relative
 
 
-def configure(kernel, obj, target, name, kbuild, bbr, gcc=False):
+def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc=False):
     config = obj / ".config"
     if "config_url" in target:
         get(target["config_url"], config)
@@ -377,6 +447,16 @@ def configure(kernel, obj, target, name, kbuild, bbr, gcc=False):
                "-e", "ZRAM_DEF_COMP_ZSTD", "-e", "MD", "-m", "BLK_DEV_DM",
                "-m", "DM_THIN_PROVISIONING", "-m", "XFS_FS",
                *(option for key in crypto for option in ("-e", key)))
+    set_config("-m", "BCACHEFS_FS", "-e", "QUOTA", "-e", "BCACHEFS_QUOTA",
+               "-e", "CRC_OPTIMIZATIONS", "-d", "BCACHEFS_NO_LATENCY_ACCT",
+               "-d", "BCACHEFS_DEBUG", "-d", "BCACHEFS_INJECT_TRANSACTION_RESTARTS",
+               "-d", "BCACHEFS_TESTS", "-d", "BCACHEFS_LOCK_TIME_STATS",
+               "-d", "BCACHEFS_PATH_TRACEPOINTS", "-d", "BCACHEFS_TRANS_KMALLOC_TRACE")
+    if target["arch"] == "powerpc":
+        set_config("-e", "PPC64", "-e", "CPU_LITTLE_ENDIAN", "-e", "PPC_PSERIES",
+                   "-e", "PPC_POWERNV", "-e", "HVC_CONSOLE", "-e", "VIRTIO_PCI",
+                   "-e", "VIRTIO_BLK", "-e", "VIRTIO_NET", "-e", "DEVTMPFS",
+                   "-e", "BLK_DEV_INITRD", "-e", "EXT4_FS")
     if name == "rpi":
         set_config("-e", "ARM64_4K_PAGES")
     virt = name.startswith("virt-")
@@ -470,6 +550,11 @@ def configure(kernel, obj, target, name, kbuild, bbr, gcc=False):
     else:
         set_config("-e", "LTO_NONE", "-d", "LTO_CLANG_THIN", "-d", "LTO_CLANG_THIN_DIST")
     effective = normalize()
+    if effective.get("BCACHEFS_FS") != "m" or effective.get("BCACHEFS_QUOTA") != "y":
+        raise SystemExit(f"{name}: Bcachefs and its quota support are required")
+    missing = [key for key in bcachefs_dependencies if effective.get(key) not in {"y", "m"}]
+    if missing:
+        raise SystemExit(f"{name}: missing Bcachefs kernel features: {', '.join(missing)}")
     if effective.get("TRANSPARENT_HUGEPAGE") != "y" or effective.get("TRANSPARENT_HUGEPAGE_MADVISE") != "y":
         raise SystemExit(f"{name}: transparent huge pages must default to madvise")
     if effective.get(symbol) != "y" or effective.get("DEFAULT_TCP_CONG") != f'"{algorithm}"':
@@ -524,6 +609,8 @@ def configure(kernel, obj, target, name, kbuild, bbr, gcc=False):
 
 
 def profile(name, kind, target):
+    if not target.get("profiles", True):
+        return None, {}
     folder = Path(os.environ.get("UFLINUX_PROFILE_DIR", ROOT / "profiles" / name))
     path = folder / ("kernel.profdata" if kind == "pgo" else "kernel.fdata")
     metadata = folder / f"{kind}.json"
@@ -890,10 +977,10 @@ def stage(kernel, obj, dest, name, target, kbuild, image, abi):
     for link in ("build", "source"):
         (modules / link).unlink(missing_ok=True)
     (modules / "kernel-suffix").write_text(f"-uflinux-{name}\n")
-    (modules / "vmlinuz").symlink_to(f"/boot/vmlinuz-uflinux-{name}")
+    (modules / "vmlinuz").symlink_to(f"../../../boot/vmlinuz-uflinux-{name}")
     if name in ("x86_64", "nvidia") and not list(modules.rglob("i915.ko*")):
         raise SystemExit("Missing i915 module")
-    if target["arch"] != "x86":
+    if target["arch"] not in {"x86", "powerpc"}:
         dtbs = boot / f"dtbs-uflinux-{name}"
         if not name.startswith("virt-"):
             run(*kbuild, f"INSTALL_DTBS_PATH={dtbs}", "dtbs_install")
@@ -998,7 +1085,11 @@ def main():
     mode.add_argument("--apply-collected-bolt", action="store_true")
     args = parser.parse_args()
     name = args.target
-    target = json.loads(args.resolved.read_text())["targets"][name]
+    resolved = json.loads(args.resolved.read_text())
+    target = resolved["targets"][name]
+    if not target.get("profiles", True) and (args.profile_build or args.pgo_build or
+                                           args.bolt_baseline or args.apply_collected_bolt):
+        parser.error(f"{name} builds without PGO and BOLT")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     kernel, obj = output / "kernel", output / "obj"
@@ -1040,13 +1131,15 @@ def main():
         raise SystemExit("Patch did not install a verifiable BBRv3 implementation")
     apply_candidates(kernel, "bore", target["bore"], records)
     apply_candidates(kernel, "le9uo", target["le9uo"], records)
+    bcachefs_source = resolved["bcachefs"]
+    bcachefs_dependencies = prepare_bcachefs(kernel, bcachefs_source, target, records)
     if args.prepare_only:
         print(json.dumps(records, indent=2))
         return
 
     pgo, pgo_data = profile(name, "pgo", target)
     bolt, bolt_data = profile(name, "bolt", target)
-    settings = configure(kernel, obj, target, name, kbuild, bbr, gcc)
+    settings = configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc)
     flags = ["KCFLAGS=-O3"] if not target.get("disable_o3") else []
     compiler = run("gcc" if gcc else "clang", "--version", capture=True).splitlines()[0]
     identity = {
@@ -1105,7 +1198,7 @@ def main():
         raise SystemExit("Missing zram Zstandard backend")
     image = obj / target["image"]
     goals = [image.name, "modules"]
-    if target["arch"] != "x86" and not name.startswith("virt-"):
+    if target["arch"] not in {"x86", "powerpc"} and not name.startswith("virt-"):
         goals.append("dtbs")
     jobs = f"-j{min(4, os.cpu_count() or 1)}"
     omissions = {}
@@ -1121,13 +1214,16 @@ def main():
         omissions["O3"] = "Build succeeded only with Kbuild's optimization level"
     machine = {
         "x86_64": r"Advanced Micro Devices X86-64",
-        "aarch64": r"AArch64", "riscv64": r"RISC-V",
+        "aarch64": r"AArch64", "riscv64": r"RISC-V", "ppc64le": r"PowerPC64",
     }[target["apk"]]
     header = run("readelf", "-h", str(obj / "vmlinux"), capture=True)
     if not re.search(rf"^\s*Machine:\s*{machine}\s*$", header, re.M):
         raise SystemExit(f"Unexpected kernel ELF machine for {target['apk']}")
+    if target["apk"] == "ppc64le" and not re.search(r"^\s*Data:.*little endian", header, re.M):
+        raise SystemExit("PPC64LE kernel ELF is not little-endian")
     abi = run(*kbuild, "-s", "kernelrelease", capture=True).strip()
     stage(kernel, obj, output / "stage", name, target, kbuild, image, abi)
+    bcachefs = build_bcachefs(kernel, obj, output / "stage", bcachefs_source, kbuild, abi, jobs)
     driver = nvidia_modules(kernel, obj, output / "stage", output, name, target, abi, jobs) if target.get("nvidia_open") else None
     unlock = (gpu_unlock_module(kernel, obj, output / "stage", output, name, target, abi, jobs, driver)
               if target.get("gpu_unlock") else None)
@@ -1176,7 +1272,7 @@ def main():
                 "optimization": "-O3" if flags else "Kbuild default",
                 "config_sha256": hashlib.sha256((obj / ".config").read_bytes()).hexdigest(),
                 "module_signing_key": module_key,
-                "compiler": compiler, "pgo_identity": identity,
+                "compiler": compiler, "pgo_identity": identity, "bcachefs": bcachefs,
                 "pgo_sha256": pgo_data["sha256"] if pgo else None}
     if driver:
         metadata["nvidia"] = driver

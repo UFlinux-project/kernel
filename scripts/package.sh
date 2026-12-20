@@ -124,6 +124,8 @@ test -s "/guest/$map"
 cmp "/out/stage/$map" "/guest/$map"
 abi=$(find /out/stage/lib/modules -mindepth 1 -maxdepth 1 -type d -printf '%f\n')
 test -s "/guest/lib/modules/$abi/modules.dep"
+python3 "$(dirname "$0")/verify-bcachefs.py" --root /guest \
+    --resolved /out/resolved.json --metadata /out/build.json
 module=$(find "/guest/lib/modules/$abi" -type f -name '*.ko*' -print -quit)
 test -n "$module"
 test "$(modinfo -F vermagic "$module" | cut -d ' ' -f1)" = "$abi"
@@ -135,7 +137,7 @@ sigmodule=$(awk -F: '$2 == "" && $1 ~ /^kernel\/(crypto|lib)\// {print $1; exit}
 test -n "$sigmodule" || sigmodule=$(awk -F: '$2 == "" && $1 ~ /\.ko/ {print $1; exit}' "$depfile")
 sigmodule=${sigmodule##*/}
 sigmodule=${sigmodule%%.ko*}
-sigmodule=${sigmodule//-/_}
+sigmodule=$(printf '%s' "$sigmodule" | tr '-' '_')
 signer=
 if [ -s "/out/stage/boot/module-cert-uflinux-$name.x509" ]; then
     # The signer field is the subject commonName of the embedded certificate.
@@ -189,9 +191,13 @@ chmod 644 /out/initramfs
 /out/apk-zstd verify /out/*.apk
 
 case "$name" in
-  x86_64|nvidia|aarch64|virt-*) ;;
+  x86_64|nvidia|aarch64|ppc64le|virt-*) ;;
   *) exit 0;;
 esac
+apk add --no-progress bcachefs-tools
+truncate -s 0 /out/boot-test-bcachefs.raw
+truncate -s 512M /out/boot-test-bcachefs.raw
+bcachefs format --compression=lz4 --data_checksum=crc64 --metadata_checksum=crc64 /out/boot-test-bcachefs.raw >/dev/null
 if [ -n "$profile_guest" ]; then
     apk --root /guest add --no-progress fio iperf3
     install -m 755 "$(dirname "$0")/profile-guest.sh" /guest/sbin/uflinux-profile
@@ -231,6 +237,18 @@ ip link set eth0 up
 ip addr add 10.0.2.15/24 dev eth0
 ping -c 1 -W 3 10.0.2.2
 test -b /dev/vda
+test -b /dev/vdb
+modprobe bcachefs
+grep -q '^bcachefs ' /proc/modules
+mkdir /bcachefs-test
+mount -t bcachefs /dev/vdb /bcachefs-test
+yes 'UFlinux Bcachefs smoke test' | head -c 2097152 >/bcachefs-test/sample
+sha256sum /bcachefs-test/sample >/bcachefs.sha256
+umount /bcachefs-test
+mount -t bcachefs /dev/vdb /bcachefs-test
+sha256sum -c /bcachefs.sha256
+umount /bcachefs-test
+@TAINT@
 echo UFLINUX_BOOT_OK
 poweroff -f
 '''

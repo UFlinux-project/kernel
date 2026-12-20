@@ -5,6 +5,7 @@ import shutil
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -42,6 +43,15 @@ def check_release(release):
 def packages_by_arch(release):
     """Group the release's packages by the architecture apk names them."""
     groups = {}
+    for target in TARGETS:
+        prefix = f"linux-uflinux-{target}-"
+        kernels = [path for path in release.glob(f"{prefix}[0-9]*.apk")
+                   if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*(?:_rc[0-9]+)?-r[0-9]+\.apk",
+                                   path.name.removeprefix(prefix))]
+        modules = list(release.glob(f"{prefix}modules-[0-9]*.apk"))
+        if len(kernels) != 1 or len(modules) != 1 or modules[0].name != (
+                f"{prefix}modules-" + kernels[0].name.removeprefix(prefix)):
+            raise SystemExit(f"{target}: missing or mismatched kernel release package pair")
     for path in sorted(release.glob("linux-uflinux-*.apk")):
         # Every package a target publishes starts with the target's name, including
         # the driver package, which is versioned by the driver rather than by the
@@ -51,8 +61,6 @@ def packages_by_arch(release):
         if target is None:
             raise SystemExit(f"{path.name}: names no configured kernel target")
         groups.setdefault(TARGETS[target]["apk"], []).append(path)
-    if not groups:
-        raise SystemExit("The release carries no kernel packages")
     return groups
 
 

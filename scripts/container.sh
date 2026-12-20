@@ -37,8 +37,10 @@ kernel_packages() {
         | ($toolchain.major | tostring) as $major
         | ["alpine-sdk", "bash", "bc", "bison", "flex", "perl", "python3", "curl", "openssl-dev",
            "elfutils-dev", "linux-headers", "ncurses-dev", "zlib-dev", "zstd", "gzip", "xz",
-           "diffutils", "findutils", "tar", "kmod", "cpio", "gmp-dev", "mpc1-dev", "mpfr-dev", "rsync"][],
-          (["clang" + $major, "lld" + $major, "llvm" + $major, "gcc", "binutils", "abuild"][] as $name
+           "diffutils", "findutils", "tar", "kmod", "cpio", "gmp-dev", "mpc1-dev", "mpfr-dev", "rsync",
+           "grep", "coreutils", "jq"][],
+          (["clang" + $major, "clang" + $major + "-libclang", "lld" + $major, "llvm" + $major,
+            "gcc", "binutils", "abuild", "rust", "rust-src", "cargo"][] as $name
            | ($toolchain.versions[$name] // error("Missing resolved Alpine package version for " + $name)) as $version
            | "\($name)=\($version)")
     ' "$resolved"

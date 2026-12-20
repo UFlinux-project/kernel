@@ -1,21 +1,21 @@
 # UFlinux kernel builder
 
-GitHub Actions builds installable Alpine APKs for six generic or virtual-machine targets and three board targets. A nightly run resolves upstream sources and skips a release whose inputs have already been published. A manual run can build the whole matrix or export a profiling kernel for a single flavor.
+GitHub Actions builds installable Alpine APKs for seven generic or virtual-machine targets and three board targets. A nightly run resolves upstream sources and skips a release whose inputs have already been published. A manual run can build the whole matrix or export a profiling kernel for a single eligible flavor.
 
 | Target | Alpine architecture | Kernel source |
 |---|---|---|
-| `x86_64`, `aarch64`, `riscv64` | Matching Alpine architecture | Latest stable kernel.org release, with Alpine's stable generic configs |
+| `x86_64`, `aarch64`, `ppc64le`, `riscv64` | Matching Alpine architecture | Latest stable kernel.org release, with Alpine's stable generic configs |
 | `nvidia` | `x86_64` | Same as `x86_64`, plus the latest NVIDIA open GPU kernel modules as a third package |
 | `virt-x86_64`, `virt-aarch64` | `x86_64`, `aarch64` | Same kernel.org source, with Alpine's stable VirtIO guest configs |
 | `orangepi-rv2` | `riscv64` | Newest release of the series its patch set tracks, 7.4 today, release candidate included, with the RV2 patch set and `rv2_defconfig` |
 | `dragon-q6a` | `aarch64` | The kernel referenced by Radxa's latest stable Q6A `linux-qcom` release |
 | `rpi` | `aarch64` | The kernel referenced by the latest stable Pi firmware release, with one 4 KiB `kernel8.img` for Pi 3, 4, and 5 |
 
-The x86_64 targets run on x86_64 workers. ARM64 targets use ARM64 workers. Orange Pi uses x86_64 Clang to cross-compile and QEMU user emulation for RISC-V APK packaging and install validation.
+The x86_64 targets run on x86_64 workers. ARM64 targets use ARM64 workers. PPC64LE and RISC-V use x86_64 Clang to cross-compile and QEMU user emulation for APK packaging and install validation. The generic PPC64LE kernel ships a little-endian ELF and boots under QEMU pSeries. It builds without PGO or BOLT.
 
 ## Build locally
 
-Install Python 3, Bash, curl, jq, and Docker. Install the corresponding QEMU system emulator to run the boot tests, and register RISC-V binfmt emulation on x86_64 to package Orange Pi. Podman is also supported via `CONTAINER_RUNTIME=podman`.
+Install Python 3, Bash, curl, jq, and Docker. Install the corresponding QEMU system emulator to run the boot tests, and register RISC-V or PPC64LE binfmt emulation on x86_64 to package foreign-architecture APKs. Podman is also supported via `CONTAINER_RUNTIME=podman`.
 
 ```sh
 python3 scripts/resolve.py --target virt-x86_64
@@ -24,6 +24,8 @@ scripts/boot-test.sh virt-x86_64 work/virt-x86_64
 ```
 
 Use a fresh output directory when repeating a build. Run `python3 scripts/resolve.py` to resolve the entire matrix. For source and patch validation without compilation, run `python3 scripts/build.py virt-x86_64 work/resolved.json work/patch-check --prepare-only`. A GitHub token in `GH_TOKEN` can raise the source resolver's API rate limit. A local build that ships signed modules exports `UFLINUX_MODULE_SIGNING_KEY` (base64-encoded combined key-and-certificate PEM) or `UFLINUX_MODULE_SIGNING_KEY_FILE`; without one, a flavor that requests signing warns and builds unsigned.
+
+The prepare-only command stages Bcachefs with Cargo and requires jq and a zstd-capable tar.
 
 Place target patches under `patches/<target>/` using numbered `.patch` filenames. Required local and vendor patches apply in order before BBRv3, BORE, and le9uo. BBRv3 is required and is built in as the default TCP congestion control. MGLRU is enabled at boot where the final Kconfig supports it. BORE and le9uo are used when the kernel series has a patch that applies cleanly. A candidate that only fails because the kernel moved past the revision the patch was written against is merged into the newer source instead of being matched by context, keeping both sides where a stable update and the patch add a line in the same place; those patches are recorded as `merged`. Inspect `build-<target>.json` in the release for patch hashes, feature status, and omitted optimizations.
 
@@ -81,6 +83,14 @@ Set the repository Actions secret `UFLINUX_MODULE_SIGNING_KEY` to the base64-enc
 Modules install Zstd-compressed (`.ko.zst`) and the ARM64 EFI flavors compress the boot image with Zstd. Alpine's `kmod` and `mkinitfs` are built against `zstd-dev`, and the in-kernel Zstd decompressor is already resident, so neither the initramfs generator nor early userspace needs anything extra.
 
 Each flavor now publishes two APKs: `linux-uflinux-<target>` (the boot files: kernel image, initramfs inputs, `System.map`, and build config) and `linux-uflinux-<target>-modules` (the whole `/lib/modules/<abi>` tree, including `modules.dep` and the built-in module lists). The kernel package depends on the exactly matching modules package, so `apk add ./linux-uflinux-<target>-<version>-r<revision>.apk` still installs both and the mkinitfs trigger still sees a complete module tree. A driverless guest can keep the kernel package and drop the modules package later if the package manager allows it.
+
+### Bcachefs
+
+Every modules APK ships `kernel/fs/bcachefs/bcachefs.ko.zst`. The resolver selects the newest stable Rust-based Bcachefs release and records its vendored archive, version, and SHA-256 for the entire matrix. Kbuild compiles it from those sources, with its bundled Rust support, and signs it with the kernel's module key. The upstream Kconfig selects its dependencies, including CRC64, LZ4 and LZ4HC, compression libraries, and POSIX ACLs. The build enables quotas and leaves standard latency accounting on.
+
+On PPC64LE, the builder applies compatibility fixes for affected versions. The module reads the page-cache order when sizing the writeback buffer pool, uses the kernel's C warning path when Rust warning assembly is unavailable, and keeps unused 32-bit futex types opaque.
+
+Publication requires the matching Bcachefs version, module ABI, signer, and dependency entries in every modules APK. Boot tests exercise load, write, and remount on x86_64, ARM64, and PPC64LE. Install Alpine's `bcachefs-tools` to manage Bcachefs data volumes.
 
 ### The `nvidia` flavor
 

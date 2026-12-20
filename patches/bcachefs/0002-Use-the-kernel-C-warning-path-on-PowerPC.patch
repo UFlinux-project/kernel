@@ -1,0 +1,31 @@
+--- a/src/fs/os/linux_kernel/vendor/kernel/bug.rs
++++ b/src/fs/os/linux_kernel/vendor/kernel/bug.rs
+@@ -9,7 +9,7 @@
+ #[macro_export]
+ #[doc(hidden)]
+ #[cfg(not(testlib))]
+-#[cfg(all(CONFIG_BUG, not(CONFIG_UML), not(CONFIG_LOONGARCH), not(CONFIG_ARM)))]
++#[cfg(all(CONFIG_BUG, not(CONFIG_UML), not(CONFIG_LOONGARCH), not(CONFIG_ARM), not(CONFIG_PPC)))]
+ #[cfg(linux_ge = "6.17")]
+ #[cfg(CONFIG_DEBUG_BUGVERBOSE)]
+ macro_rules! warn_flags {
+@@ -50,7 +50,7 @@
+ #[macro_export]
+ #[doc(hidden)]
+ #[cfg(not(testlib))]
+-#[cfg(all(CONFIG_BUG, not(CONFIG_UML), not(CONFIG_LOONGARCH), not(CONFIG_ARM)))]
++#[cfg(all(CONFIG_BUG, not(CONFIG_UML), not(CONFIG_LOONGARCH), not(CONFIG_ARM), not(CONFIG_PPC)))]
+ #[cfg(linux_ge = "6.17")]
+ #[cfg(not(CONFIG_DEBUG_BUGVERBOSE))]
+ macro_rules! warn_flags {
+@@ -108,8 +108,8 @@
+ #[macro_export]
+ #[doc(hidden)]
+ #[cfg(not(testlib))]
+-// vendored: and before 6.17, which has no ARCH_WARN_ASM for the asm above
+-#[cfg(all(CONFIG_BUG, any(CONFIG_LOONGARCH, CONFIG_ARM, all(not(CONFIG_UML), not(linux_ge = "6.17")))))]
++// These targets and older kernels use C WARN_ON when ARCH_WARN_ASM is unavailable.
++#[cfg(all(CONFIG_BUG, any(CONFIG_LOONGARCH, CONFIG_ARM, CONFIG_PPC, all(not(CONFIG_UML), not(linux_ge = "6.17")))))]
+ macro_rules! warn_flags {
+     ($file:expr, $flags:expr) => {
+         if false {

@@ -1,0 +1,65 @@
+--- a/src/fs/os/linux_kernel/codegen.h
++++ b/src/fs/os/linux_kernel/codegen.h
+@@ -101,13 +101,6 @@
+ const unsigned long RUST_CONST_HELPER_SB_ACTIVE		= SB_ACTIVE;
+ const loff_t RUST_CONST_HELPER_MAX_LFS_FILESIZE		= MAX_LFS_FILESIZE;
+ 
+-/*
+- * the largest folio, for vfs's writepage_buf_pool: pagemap.h's
+- * MAX_PAGECACHE_ORDER, whose min() isn't allowed at file scope
+- */
+-const unsigned int RUST_CONST_HELPER_MAX_PAGECACHE_ORDER	=
+-	MIN(MAX_XAS_ORDER, PREFERRED_MAX_PAGECACHE_ORDER);
+-
+ #ifdef CONFIG_PARAVIRT_XXL
+ /*
+  * pv_ops' irq ops, which percpu.rs's local_irq_save() and _restore() call
+@@ -211,6 +204,12 @@
+ const unsigned int RUST_CONST_HELPER_PF_MEMALLOC_NOWARN	= PF_MEMALLOC_NOWARN;
+ #endif
+ 
++/* The PowerPC page-table mode can determine this limit at runtime. */
++static inline unsigned int rust_max_pagecache_order(void)
++{
++	return MAX_PAGECACHE_ORDER;
++}
++
+ /* a macro, over the preempt count - and with PREEMPT_RT, the task's softirq count */
+ static inline bool rust_in_interrupt(void)
+ {
+--- a/src/fs/bcachefs/vfs/pagecache.rs
++++ b/src/fs/bcachefs/vfs/pagecache.rs
+@@ -108,8 +108,11 @@
+  * to MAX_PAGECACHE_ORDER pages, each contributing PAGE_SECTORS sector entries.
+  * Used to size the writepage_buf_pool reserve.
+  */
+-pub const WRITEPAGE_BUF_BYTES: usize =
+-    ((crate::os::kernel::PAGE_SIZE >> 9) << crate::c::MAX_PAGECACHE_ORDER) * core::mem::size_of::<FolioSector>();
++pub fn writepage_buf_bytes() -> usize {
++    // SAFETY: this reads the kernel's page-cache order and takes no arguments.
++    let order = unsafe { crate::c::rust_max_pagecache_order() };
++    ((crate::os::kernel::PAGE_SIZE >> 9) << order) * core::mem::size_of::<FolioSector>()
++}
+ 
+ /// A folio's sector state, under its FolioSectors' lock: written by writeback
+ /// completion with the folio unlocked, so the folio lock doesn't cover it.
+--- a/src/fs/bcachefs/vfs/mod.rs
++++ b/src/fs/bcachefs/vfs/mod.rs
+@@ -32,7 +32,7 @@
+ use crate::data_structures::fast_list::FastList;
+ use crate::util::futex::EventCount;
+ use crate::errcode::Errcode;
+-use crate::vfs::{inode::InodeInfo, pagecache::{FolioSector, WRITEPAGE_BUF_BYTES}};
++use crate::vfs::{inode::InodeInfo, pagecache::{FolioSector, writepage_buf_bytes}};
+ use crate::os::{workqueue::{Workqueue, WqFlags}, bio::BioSet};
+ use crate::util::{late::Late, mempool::Mempool};
+ use crate::fs::StateLock;
+@@ -53,7 +53,7 @@
+ 
+     #[late(BioSet::new(1), ENOMEM_nocow_flush_bioset_init)]
+     pub nocow_flush_bioset: Late<BioSet<crate::data::dev_bio::DevBio>, StateLock>,
+-    #[late(Mempool::with_size(4, WRITEPAGE_BUF_BYTES), ENOMEM_writepage_buf_pool_init)]
++    #[late(Mempool::with_size(4, writepage_buf_bytes()), ENOMEM_writepage_buf_pool_init)]
+     pub writepage_buf_pool: Late<Mempool<[FolioSector]>, StateLock>,
+     #[late(Workqueue::new(c"bcachefs_vfs_writeback",
+                           WqFlags::MEM_RECLAIM | WqFlags::FREEZABLE | WqFlags::UNBOUND, 1),

@@ -21,8 +21,9 @@ ALPINE = "https://cdn.alpinelinux.org"
 API = "https://api.github.com"
 RAW = "https://raw.githubusercontent.com"
 KERNEL_GIT = "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git"
-PLATFORMS = {"x86_64": "amd64", "aarch64": "arm64", "riscv64": "riscv64"}
+PLATFORMS = {"x86_64": "amd64", "aarch64": "arm64", "ppc64le": "ppc64le", "riscv64": "riscv64"}
 LLVM_APT_CODENAME = "resolute"
+BCACHEFS_RELEASES = "https://evilpiepirate.org/bcachefs-tools/"
 
 
 def fetch(url, *, missing=False):
@@ -180,6 +181,22 @@ def pi():
     return source
 
 
+def bcachefs():
+    """Resolve the latest stable Rust Bcachefs and pin the vendored release bytes."""
+    listing = fetch(BCACHEFS_RELEASES).decode()
+    versions = re.findall(r'href="bcachefs-tools-(\d+\.\d+\.\d+)\.tar\.zst"', listing)
+    if not versions:
+        raise ValueError("No Bcachefs releases found in the upstream archive")
+    version = max(versions, key=lambda version: tuple(map(int, version.split("."))))
+    if tuple(map(int, version.split("."))) < (1, 40, 0):
+        raise ValueError(f"Bcachefs {version} predates the Rust filesystem")
+    url = f"{BCACHEFS_RELEASES}bcachefs-tools-vendored-{version}.tar.zst"
+    payload = fetch(url)
+    if not payload.startswith(b"\x28\xb5\x2f\xfd"):
+        raise ValueError(f"Invalid vendored Bcachefs archive at {url}")
+    return {"version": version, "url": url, "sha256": hashlib.sha256(payload).hexdigest()}
+
+
 def nvidia_open():
     """Newest open-gpu-kernel-modules release, used by flavors that ship it as modules.
 
@@ -260,10 +277,14 @@ def toolchain(alpine, arch):
     packages = {}
     for block in blocks:
         fields = dict(line.split(":", 1) for line in block.splitlines() if ":" in line)
-        if re.fullmatch(r"(clang|lld|llvm|llvm-bolt|bolt)\d*|gcc|binutils|abuild", fields.get("P", "")):
+        if re.fullmatch(r"(clang|lld|llvm|llvm-bolt|bolt)\d*|clang\d+-libclang|gcc|binutils|abuild|rust|rust-src|cargo",
+                        fields.get("P", "")):
             packages[fields["P"]] = fields["V"]
     versions = {int(pkg[5:]) for pkg in packages if re.fullmatch(r"clang\d+", pkg)}
-    major = max(v for v in versions if f"lld{v}" in packages and f"llvm{v}" in packages)
+    major = max(v for v in versions if {f"lld{v}", f"llvm{v}", f"clang{v}-libclang"} <= packages.keys())
+    rust = tuple(map(int, packages["rust"].split("-")[0].split(".")))
+    if rust < (1, 89, 0) or packages["rust-src"].split("-")[0] != packages["rust"].split("-")[0]:
+        raise ValueError(f"{arch}: Bcachefs requires Rust 1.89 or newer and matching rust-src")
     return {"major": major, "versions": packages}
 
 
@@ -397,6 +418,7 @@ def resolve(selected=None, *, generate_profiles=False):
         target["alpine"] = alpine[target["apk"]]
         target["builder"] = "aarch64" if target["arch"] == "arm64" else "x86_64"
     result = {"apk_format": "v3-zstd9-ec384-2026", "targets": targets, "alpine": alpine, "aports": aports,
+              "bcachefs": bcachefs(),
               "toolchains": {arch: toolchain(alpine[arch], arch) for arch in ("x86_64", "aarch64")}}
     if generate_profiles:
         result["llvm"] = llvm()

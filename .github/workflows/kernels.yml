@@ -72,10 +72,12 @@ jobs:
           args=()
           [[ "$PROFILE_TARGET" == none ]] || args+=(--target "$PROFILE_TARGET")
           [[ "$GENERATE_PROFILES" != true ]] || args+=(--generate-profiles)
+          python3 scripts/test-verify-bcachefs.py
           python3 scripts/resolve.py "${args[@]}"
           matrix=$(jq -c '{include:[.targets|to_entries[]|{
             target:.key,runner:.value.runner,builder:.value.builder,
-            profile:(.value.source == "stable" and (.value.apk == "x86_64" or .value.apk == "aarch64"))
+            profile:(.value.profiles != false and .value.source == "stable" and
+                     (.value.apk == "x86_64" or .value.apk == "aarch64"))
           }]}' work/resolved.json)
           profile_matrix=$(jq -c '{include:[.include[]|select(.profile)]}' <<< "$matrix")
           bolt_matrix=$(jq -c --arg arm "$ARM_BOLT" '{include:[.include[]|select(.builder == "x86_64" or $arm != "")]}' <<< "$profile_matrix")
@@ -321,7 +323,7 @@ jobs:
           elif [[ "$REQUIRE_PROFILE" == true ]]; then
             args+=(--pgo-build)
           fi
-          if [[ "$REQUIRE_PROFILE" != true ]]; then
+          if [[ "$REQUIRE_PROFILE" != true && "$TARGET" != ppc64le ]]; then
             if ! scripts/prepare-bolt.sh "$TARGET" "work/$TARGET"; then
               rm -f "work/$TARGET/bolt/llvm-bolt"
               echo "::warning::BOLT tool unavailable for $TARGET"
@@ -337,6 +339,9 @@ jobs:
           [[ -z "$unlock_error" ]] || echo "::warning::$unlock_error"
           if [[ "$REQUIRE_PROFILE" == true ]]; then
             jq -e '.pgo == true' "work/$TARGET/build.json"
+          fi
+          if [[ "$TARGET" == ppc64le ]]; then
+            jq -e '.pgo == false and .bolt == false' "work/$TARGET/build.json"
           fi
           files=(stage kernel.config build.json "source-$TARGET.tar.zst")
           if [[ "$BOLT_RELEASE" == true ]]; then
@@ -434,7 +439,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.target == 'ppc64le' && 120 || 60 }}
     env:
       TARGET: ${{ matrix.target }}
       PROFILE_TARGET: ${{ inputs.profile_target || 'none' }}
@@ -476,7 +481,7 @@ jobs:
             cp work/"$TARGET"/stage/boot/module-cert-uflinux-x86_64.x509 dist/uflinux-module-cert.x509
           fi
           case "$TARGET" in
-            x86_64|aarch64|orangepi-rv2)
+            x86_64|aarch64|orangepi-rv2|ppc64le)
               arch=$(jq -r --arg target "$TARGET" '.[$target].apk' targets.json)
               cp work/"$TARGET"/apk-zstd "dist/apk-zstd-$arch"
               ;;
@@ -641,7 +646,7 @@ jobs:
               fi
             fi
           done
-          for arch in x86_64 aarch64 riscv64; do
+          for arch in $(jq -r '[.[] | .apk] | unique[]' targets.json); do
             test -s "dist/apk-zstd-$arch"
           done
           test -s dist/source-apk-zstd.tar.gz
@@ -669,10 +674,11 @@ jobs:
           series=$(jq -r '.alpine.x86_64.series' work/resolved.json)
           docker run --rm -e UFLINUX_APK_SIGNING_KEY -v "$PWD/dist:/dist" \
             -v "$PWD/work/signing-tools/apk-zstd:/apk-zstd:ro" \
-            -v "$PWD/scripts/sign.py:/sign.py:ro" "$(cat work/signing-image)" sh -ec '
+            -v "$PWD/scripts:/scripts:ro" "$(cat work/signing-image)" sh -ec '
               printf "https://cdn.alpinelinux.org/%s/main\n" "$1" >/etc/apk/repositories
-              apk add --no-progress openssl python3
-              UFLINUX_APK=/apk-zstd python3 /sign.py /dist
+              apk add --no-progress openssl python3 kmod
+              python3 /scripts/verify-bcachefs.py --release /dist --resolved /dist/resolved.json --apk /apk-zstd
+              UFLINUX_APK=/apk-zstd python3 /scripts/sign.py /dist
             ' sh "$series"
       - name: Publish complete release
         run: |

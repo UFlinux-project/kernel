@@ -66,9 +66,9 @@ jobs:
   publish:
     needs: prepare
     if: needs.prepare.outputs.changed == 'true'
-    uses: UFlinux-project/uflinux/.github/workflows/publish-apk.yml@0e2d6f5a585386773b84e2003db38f8561c9b2c3 # uflinux@0e2d6f5 Nouveau firmware ownership
+    uses: UFlinux-project/uflinux/.github/workflows/publish-apk.yml@8036d58b546d62d8e5b548fba96b05bfd75a1167 # PPC64LE kernel feed
     with:
-      publisher_sha: "0e2d6f5a585386773b84e2003db38f8561c9b2c3"
+      publisher_sha: "8036d58b546d62d8e5b548fba96b05bfd75a1167"
       epoch: ${{ needs.prepare.outputs.epoch }}
       revision: ${{ needs.prepare.outputs.tag }}
     # Explicit SFTP-only mapping hides the protected signing key in the called workflow.
