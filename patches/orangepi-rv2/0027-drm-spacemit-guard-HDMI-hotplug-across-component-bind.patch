@@ -1,0 +1,54 @@
+Subject: [PATCH] drm/spacemit: guard HDMI hotplug across component bind
+
+The HDMI IRQ is requested at probe time. A pending hot-plug event can
+run before the component creates its DRM connector, passing NULL to
+drm_helper_hpd_irq_event().
+
+Publish the DRM device after successful bind. Clear it and synchronize
+the IRQ before destroying the connector so an in-flight handler cannot
+use torn-down state.
+
+diff --git a/drivers/gpu/drm/spacemit/spacemit_hdmi.c b/drivers/gpu/drm/spacemit/spacemit_hdmi.c
+--- a/drivers/gpu/drm/spacemit/spacemit_hdmi.c
++++ b/drivers/gpu/drm/spacemit/spacemit_hdmi.c
+@@ -871,9 +871,12 @@
+ static irqreturn_t spacemit_hdmi_irq(int irq, void *dev_id)
+ {
+ 	struct spacemit_hdmi *hdmi = dev_id;
+-	hdmi->edid_done = false;
+-
+-	drm_helper_hpd_irq_event(hdmi->connector.dev);
++	struct drm_device *drm = smp_load_acquire(&hdmi->drm_dev);
++
++	if (drm) {
++		hdmi->edid_done = false;
++		drm_helper_hpd_irq_event(drm);
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -896,6 +899,7 @@
+ 
+ 	pm_runtime_resume_and_get(dev);
+ 
++	smp_store_release(&hdmi->drm_dev, drm);
+ 	return 0;
+ }
+ 
+@@ -904,6 +908,8 @@
+ {
+ 	struct spacemit_hdmi *hdmi = dev_get_drvdata(dev);
+ 
++	WRITE_ONCE(hdmi->drm_dev, NULL);
++	synchronize_irq(hdmi->irq);
+ 	hdmi->connector.funcs->destroy(&hdmi->connector);
+ 	hdmi->encoder.funcs->destroy(&hdmi->encoder);
+ 
+@@ -950,6 +956,7 @@
+ 	if (irq < 0)
+ 		return irq;
+ 
++	hdmi->irq = irq;
+ 	ret = devm_request_threaded_irq(dev, irq, spacemit_hdmi_hardirq,
+ 					spacemit_hdmi_irq, IRQF_SHARED,
+ 					dev_name(dev), hdmi);

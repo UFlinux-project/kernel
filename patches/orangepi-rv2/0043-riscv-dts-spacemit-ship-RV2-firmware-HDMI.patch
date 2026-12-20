@@ -1,0 +1,63 @@
+Subject: [PATCH] riscv: dts: ship the Orange Pi RV2 firmware HDMI handoff
+
+Keep the native pipeline available for development. The bootloader
+framebuffer uses the HDMI clock and domain to keep scanout alive on
+the same board where PowerVR supplies rendering.
+
+diff --git a/arch/riscv/boot/dts/spacemit/Makefile b/arch/riscv/boot/dts/spacemit/Makefile
+--- a/arch/riscv/boot/dts/spacemit/Makefile
++++ b/arch/riscv/boot/dts/spacemit/Makefile
+@@ -5,6 +5,7 @@
+ dtb-$(CONFIG_ARCH_SPACEMIT) += k1-musepi-pro.dtb
+ dtb-$(CONFIG_ARCH_SPACEMIT) += k1-orangepi-r2s.dtb
+ dtb-$(CONFIG_ARCH_SPACEMIT) += k1-orangepi-rv2.dtb
++dtb-$(CONFIG_ARCH_SPACEMIT) += k1-orangepi-rv2-firmware-fb.dtb
+ dtb-$(CONFIG_ARCH_SPACEMIT) += k3-com260-ifx.dtb
+ dtb-$(CONFIG_ARCH_SPACEMIT) += k3-deepcomputing-fml13v05.dtb
+ dtb-$(CONFIG_ARCH_SPACEMIT) += k3-pico-itx.dtb
+diff --git a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2-firmware-fb.dts b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2-firmware-fb.dts
+new file mode 100644
+--- /dev/null
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2-firmware-fb.dts
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: GPL-2.0 OR MIT
++#include "k1-orangepi-rv2.dts"
++
++/ {
++	chosen {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		framebuffer@7f700000 {
++			compatible = "simple-framebuffer";
++			reg = <0x0 0x7f700000 0x0 0x7e9000>;
++			width = <1920>;
++			height = <1080>;
++			stride = <7680>;
++			format = "x8r8g8b8";
++			clocks = <&syscon_apmu CLK_HDMI>;
++			power-domains = <&syscon_apmu K1_PMDOMAIN_HDMI>;
++			status = "okay";
++		};
++	};
++};
++
++&dpu_hdmi {
++	status = "disabled";
++};
++
++&hdmi {
++	status = "disabled";
++};
+diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
+--- a/arch/riscv/configs/rv2_defconfig
++++ b/arch/riscv/configs/rv2_defconfig
+@@ -240,6 +240,7 @@
+ CONFIG_DRM_NOUVEAU=m
+ CONFIG_DRM_RADEON=m
+ CONFIG_DRM_SPACEMIT_K1_DISPLAY=m
++CONFIG_DRM_SIMPLEDRM=m
+ CONFIG_DRM_SUN4I=m
+ CONFIG_DRM_VIRTIO_GPU=m
+ CONFIG_FB=y

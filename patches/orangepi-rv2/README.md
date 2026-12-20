@@ -14,9 +14,7 @@ is what a revival of that recipe would start from.
 
 ## The set
 
-Twenty-five patches on `v7.4-rc7`, written on branch `rv2-7.4`. Each one compiles and the set is
-ordered so that each is a self-contained change: a board description, then a driver, then the node
-that enables it.
+The set contains 42 patches for `v7.4-rc7`.
 
 | Patch | What it does | Upstream status |
 | --- | --- | --- |
@@ -38,6 +36,20 @@ that enables it.
 | `0021`–`0023` | display pipeline, MIPI DSI host, HDMI transmitter | new, for linux-arm-ml |
 | `0024` | display nodes | new, for linux-riscv |
 | `0025` | build the display driver | vendor-only, not for submission |
+| `0026` | use 16-bit accesses for SDHCI Host Control 2 during SDIO probe | local fix |
+| `0027` | guard HDMI hot-plug IRQs across DRM component bind and unbind | local fix |
+| `0028` | keep the current SDHCI pin configuration when a voltage state is absent | local fix |
+| `0029` | program all supported DMA address bits for Saturn display command lists | local fix |
+| `0030` | keep the RV2 JPEG engine disabled while its driver stalls at probe | local workaround |
+| `0031` | fix the RV2 Wi-Fi power-enable polarity and describe its supply | local fix |
+| `0032` | enable the P1 clock output that supplies the RV2 Wi-Fi module | local fix |
+| `0033` | use the in-band SDIO interrupt for RV2 Wi-Fi | local fix |
+| `0034` | enable zstd-compressed firmware loading in `rv2_defconfig` | local fix |
+| `0035` | build the kernel modules required by UFLinux's iwd backend | local fix |
+| `0036`–`0039` | register the CCU power-domain devices and add the SpacemiT APMU genpd driver | backports |
+| `0040` | describe the K1 PowerVR GPU and enable it on the RV2 | adapted from the GPU device-tree series |
+| `0041` | recognize the BXE-2-32 as experimental hardware | backport |
+| `0042` | build the SpacemiT power-domain driver in `rv2_defconfig` | local config |
 
 The set was twenty-six patches on `v7.3.9` until 19 Dec 2026. The one that went was the sync of
 the K1 and RV2 board files with what upstream took during the 7.4 merge window: OPP tables, the CPU
@@ -56,6 +68,12 @@ Patch 0002 describes the hardware on this board that the vendor tree drove throu
 drivers, now on the in-tree drivers: the AP6256 on SDIO with `mmc-pwrseq-simple` and `brcmfmac`,
 its Bluetooth function on `uart2` with `hci_uart`'s bcm protocol, the ES8323 codec behind
 `simple-audio-card`, the two header I2C buses and PWM14.
+
+The AP6256 also needs board-specific NVRAM at
+`/lib/firmware/brcm/brcmfmac43456-sdio.xunlong,orangepi-rv2.txt`. The
+[RV2 Wi-Fi bring-up notes](https://github.com/dgshue/OpenWrt-RISC/blob/master/docs/wifi-ap6256.md)
+describe the NVRAM extracted from the Orange Pi image. Alpine's `linux-firmware-brcm` supplies
+the firmware binary and CLM blob.
 
 Patches 0003 and 0004 are the one board-enabled vendor block with no upstream counterpart. The
 block is a 16 bit counter at 256 Hz with an unlock pair in front of every register and one MPMU bit
@@ -88,17 +106,35 @@ GEM; the vendor's writeback engine, sysfs interface, bootloader hand-off and GEM
 carried. Only the HDMI path is enabled, which is what the vendor board file does; the DSI path has
 no panel described.
 
-## What is not here
+## Experimental PowerVR on the RV2
 
-- **GPU.** `CONFIG_DRM_POWERVR` is set, but there is no GPU node. Upstream's `powervr` driver
-  (in `drivers/gpu/drm/imagination`) covers the K1's BXE-2-32 core in principle, but it refuses
-  unknown cores without `powervr.exp_hw_support=1`, its table of accepted cores holds three BVNCs
-  and the K1's `36.29.52.182` is not one of them, the APMU genpd driver the power domain needs is
-  in the series the PM maintainer took on 25 Nov 2026 (so 7.4, not 7.3), and
-  `powervr/rogue_36.29.52.182_v1.fw` is not in linux-firmware. The node is left out until all four
-  hold. The vendor `img-rogue` driver is not carried either: it is a different generation with a
-  private kernel/user ABI and must not be mixed with the Mesa `pvr` driver. The same genpd gap
-  blocks the AI core (`ky,x1-rproc` and its mailbox driver).
+Patches `0036`–`0042` enable the GPU's power island and describe the BXE-2-32 (BVNC
+`36.29.52.182`). The `powervr` module needs `exp_hw_support=1` and
+`powervr/rogue_36.29.52.182_v1.fw` from the
+[Imagination firmware branch](https://gitlab.freedesktop.org/imagination/linux-firmware/-/blob/powervr/powervr/rogue_36.29.52.182_v1.fw).
+
+The UFLinux image installs the `uflinux-rv2-powervr` APK. Its Mesa 26.3.2 recipe
+applies `mesa-powervr-transfer-heap.patch` before building the Vulkan driver with
+`-Dvulkan-drivers=imagination`. The transfer preparation array otherwise overflows the default
+musl worker stack in a Zink workload. For cross builds, build the compiler tools on the host
+first, pass `-Dmesa-clc=system -Dprecomp-compiler=system`, and generate
+`src/imagination/pco/usclib/pco_usclib.h` before the Vulkan target. The image uses the
+Alpine 3.25 Mesa EGL and Zink libraries with the board ICD in `/usr/share/uflinux/powervr/`.
+
+Pila needs the DRM card with HDMI scanout as `render-gpu` when using this firmware framebuffer.
+Mesa's render-only path renders on the separate PowerVR device and shares scanout buffers with
+the display driver. `MESA_LOADER_DRIVER_OVERRIDE=zink` on the display card bypasses that path.
+The UFLinux launcher selects the experimental ICD when the RV2 render node is available and
+passes `GSK_RENDERER=gl` to the GTK 4 session by default.
+
+Patch `0043` supplies the firmware framebuffer DTB used by the RV2 boot menu. Its
+`simple-framebuffer` node holds both
+`clocks = <&syscon_apmu CLK_HDMI>;` and
+`power-domains = <&syscon_apmu K1_PMDOMAIN_HDMI>;`. The APMU driver can otherwise switch
+off the HDMI power domain while simpledrm continues updating the framebuffer in memory.
+
+## Outstanding ports
+
 - **2D engine and video codec.** Described by a node, no driver. `v2d` is a misc-device task ABI
   rather than a decoder, and the codec's front end is the private `mvx` API with `linlon-*.fwb`
   firmware; the upstream home for the latter is the stateless uAPI driver, which is a rewrite, not

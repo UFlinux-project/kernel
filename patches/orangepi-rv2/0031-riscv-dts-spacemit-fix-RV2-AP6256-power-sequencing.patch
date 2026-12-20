@@ -1,0 +1,27 @@
+Subject: [PATCH] riscv: dts: spacemit: fix RV2 AP6256 power sequencing
+
+WL_REG_ON is high when Wi-Fi is enabled, so its use as a reset is active
+low. The module VBAT comes from the same EXT_3V3 regulator as PCIe.
+Describe both so the SDIO core powers and releases the card before
+enumeration.
+
+diff --git a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+--- a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+@@ -54,7 +54,7 @@
+ 	 */
+ 	wifi_pwrseq: wifi-pwrseq {
+ 		compatible = "mmc-pwrseq-simple";
+-		reset-gpios = <&gpio K1_GPIO(67) GPIO_ACTIVE_HIGH>;
++		reset-gpios = <&gpio K1_GPIO(67) GPIO_ACTIVE_LOW>;
+ 		post-power-on-delay-ms = <100>;
+ 	};
+ 
+@@ -528,6 +528,7 @@
+ 	no-sd;
+ 	keep-power-in-suspend;
+ 	mmc-pwrseq = <&wifi_pwrseq>;
++	vmmc-supply = <&pcie_vcc3v3>;
+ 	vqmmc-supply = <&buck3_1v8>;
+ 	#address-cells = <1>;
+ 	#size-cells = <0>;

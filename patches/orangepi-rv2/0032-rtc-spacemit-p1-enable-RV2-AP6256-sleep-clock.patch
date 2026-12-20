@@ -1,0 +1,52 @@
+Subject: [PATCH] rtc: spacemit-p1: enable the RV2's AP6256 sleep clock
+
+The Orange Pi RV2 uses the PMIC's 32KOUT pin as the AP6256 sleep clock.
+Enable the crystal, clock output and RTC counter at probe on that
+board. The bit definitions and programmed combination are also used by
+the vendor driver and the OpenWrt-RISC RV2 bring-up.
+
+diff --git a/drivers/rtc/rtc-spacemit-p1.c b/drivers/rtc/rtc-spacemit-p1.c
+--- a/drivers/rtc/rtc-spacemit-p1.c
++++ b/drivers/rtc/rtc-spacemit-p1.c
+@@ -8,6 +8,7 @@
+ #include <linux/bits.h>
+ #include <linux/device.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/rtc.h>
+@@ -32,7 +33,10 @@
+ #define RTC_TIME		0x0d	/* Offset of the seconds register */
+ 
+ #define RTC_CTRL		0x1d
++#define RTC_CRYSTAL_EN		BIT(0)
++#define RTC_OUT_32K_EN		BIT(1)
+ #define RTC_EN		BIT(2)
++#define RTC_CLK_SEL		BIT(3)
+ 
+ /* Number of attempts to read a consistent time stamp before giving up */
+ #define RTC_READ_TRIES		20	/* At least 1 */
+@@ -128,6 +132,7 @@
+ 	struct device *dev = &pdev->dev;
+ 	struct rtc_device *rtc;
+ 	struct p1_rtc *p1;
++	int ret;
+ 
+ 	p1 = devm_kzalloc_obj(dev, *p1);
+ 	if (!p1)
+@@ -137,6 +142,14 @@
+ 	p1->regmap = dev_get_regmap(dev->parent, NULL);
+ 	if (!p1->regmap)
+ 		return dev_err_probe(dev, -ENODEV, "failed to get regmap\n");
++
++	/* The RV2 wires the PMIC's 32KOUT to the AP6256 sleep clock. */
++	if (of_machine_is_compatible("xunlong,orangepi-rv2")) {
++		ret = regmap_set_bits(p1->regmap, RTC_CTRL, RTC_CRYSTAL_EN |
++				      RTC_OUT_32K_EN | RTC_EN | RTC_CLK_SEL);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to enable RTC clocks\n");
++	}
+ 
+ 	rtc = devm_rtc_allocate_device(dev);
+ 	if (IS_ERR(rtc))

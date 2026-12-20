@@ -1,0 +1,19 @@
+Subject: [PATCH] riscv: dts: spacemit: use the SDIO interrupt for RV2 Wi-Fi
+
+The K1 GPIO controller only supports edge detection, so requesting
+the AP6256's level-low host-wake IRQ fails. Use the existing in-band
+SDIO interrupt, which the host already advertises.
+
+diff --git a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+--- a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+@@ -537,9 +537,6 @@
+ 	wifi@1 {
+ 		reg = <1>;
+ 		compatible = "brcm,bcm4329-fmac";
+-		interrupt-parent = <&gpio>;
+-		interrupts = <K1_GPIO(66) IRQ_TYPE_LEVEL_LOW>;
+-		interrupt-names = "host-wake";
+ 	};
+ };
+ 

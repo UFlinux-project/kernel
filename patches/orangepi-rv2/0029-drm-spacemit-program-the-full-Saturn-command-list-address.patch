@@ -1,0 +1,43 @@
+Subject: [PATCH] drm/spacemit: program the full Saturn command list address
+
+Saturn has two high address bits for command lists. The driver programs
+them on ARM but zeros them on RISC-V, even though DMA allocations on the
+8 GiB Orange Pi RV2 can be above 4 GiB. The DPU then fetches from the wrong
+physical address and can continuously interrupt for framebuffer underrun.
+
+Always program the upper bits and constrain pipeline allocations to the
+address width shared by command lists and the display MMU.
+
+diff --git a/drivers/gpu/drm/spacemit/spacemit_cmdlist.c b/drivers/gpu/drm/spacemit/spacemit_cmdlist.c
+--- a/drivers/gpu/drm/spacemit/spacemit_cmdlist.c
++++ b/drivers/gpu/drm/spacemit/spacemit_cmdlist.c
+@@ -233,12 +233,9 @@
+ 			dpu_write_reg(hwdev, CMDLIST_REG, CMDLIST_BASE_ADDR, cmdlist_reg_14[i].cmdlist_ch_y, val);
+ 			val = ((priv->cmdlist_groups[i]->pa) & CMDLIST_ADDRL_ALIGN_MASK) >> CMDLIST_ADDRL_ALIGN_BITS;
+ 			dpu_write_reg(hwdev, CMDLIST_REG, CMDLIST_BASE_ADDR, cmdlist_reg_0[i].cmdlist_ch_start_addrl, val);
+-#if defined (CONFIG_ARM64) || defined (CONFIG_ARM_LPAE)
+-			val = (priv->cmdlist_groups[i]->pa) >> 32;
+-			dpu_write_reg(hwdev, CMDLIST_REG, CMDLIST_BASE_ADDR, cmdlist_reg_14[i].cmdlist_ch_start_addrh, val);
+-#else
+-			dpu_write_reg(hwdev, CMDLIST_REG, CMDLIST_BASE_ADDR, cmdlist_reg_14[i].cmdlist_ch_start_addrh, 0);
+-#endif
++			val = upper_32_bits(first_cl->pa) & CMDLIST_ADDRH_MASK;
++			dpu_write_reg(hwdev, CMDLIST_REG, CMDLIST_BASE_ADDR,
++				      cmdlist_reg_14[i].cmdlist_ch_start_addrh, val);
+ 			dpu_write_reg(hwdev, DPU_CTL_REG, DPU_CTRL_BASE_ADDR,
+ 			              dpu_ctl_reg_69[i].ctl_nml_cmdlist_rch_en, 1);
+ 			priv->cmdlist_groups[i] = NULL;
+diff --git a/drivers/gpu/drm/spacemit/spacemit_dpu.c b/drivers/gpu/drm/spacemit/spacemit_dpu.c
+--- a/drivers/gpu/drm/spacemit/spacemit_dpu.c
++++ b/drivers/gpu/drm/spacemit/spacemit_dpu.c
+@@ -701,8 +701,8 @@
+ 	if (IS_ERR(dpu->base))
+ 		return PTR_ERR(dpu->base);
+ 
+-	/* The pipeline reads framebuffers, page tables and command lists */
+-	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64));
++	/* The pipeline has 34-bit framebuffer, page table and command list addresses. */
++	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(34));
+ 	if (ret)
+ 		dev_warn(dev, "failed to set the DMA mask (%d)\n", ret);
+ 

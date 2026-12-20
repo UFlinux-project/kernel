@@ -1,0 +1,25 @@
+From: Iker Pedrosa <ipedrosa@redhat.com>
+Subject: [PATCH] drm/imagination: Add IMG BXE-2-32 as EXPERIMENTAL
+
+Add support for the IMG BXE-2-32 (BVNC 36.29.52.182) found in
+SpacemiT K1 SoCs as PVR_GPU_EXPERIMENTAL.
+
+This allows the GPU to be recognized and used when users set the
+exp_hw_support module parameter.
+
+Signed-off-by: Iker Pedrosa <ipedrosa@redhat.com>
+
+diff --git a/drivers/gpu/drm/imagination/pvr_device.c b/drivers/gpu/drm/imagination/pvr_device.c
+index 992509d95d28..9186f3df10c6 100644
+--- a/drivers/gpu/drm/imagination/pvr_device.c
++++ b/drivers/gpu/drm/imagination/pvr_device.c
+@@ -536,6 +536,9 @@ pvr_gpu_support_level(const struct pvr_gpu_id *gpu_id)
+ 	case PVR_PACKED_BVNC(36, 53, 104, 796):
+ 		return PVR_GPU_SUPPORTED;
+ 
++	case PVR_PACKED_BVNC(36, 29, 52, 182):
++		return PVR_GPU_EXPERIMENTAL;
++
+ 	default:
+ 		return PVR_GPU_UNKNOWN;
+ 	}

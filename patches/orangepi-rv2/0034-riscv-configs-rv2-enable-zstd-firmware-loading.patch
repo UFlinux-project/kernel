@@ -1,0 +1,19 @@
+Subject: [PATCH] riscv: configs: rv2: enable zstd firmware loading
+
+Alpine installs the Broadcom firmware compressed with zstd. Enable
+the firmware loader's zstd support so brcmfmac can use those files
+without an uncompressed duplicate.
+
+diff --git a/arch/riscv/configs/rv2_defconfig b/arch/riscv/configs/rv2_defconfig
+--- a/arch/riscv/configs/rv2_defconfig
++++ b/arch/riscv/configs/rv2_defconfig
+@@ -165,6 +165,9 @@
+ CONFIG_MICROSEMI_PHY=y
+ CONFIG_MOTORCOMM_PHY=y
+ CONFIG_BRCMFMAC=m
++CONFIG_FW_LOADER_COMPRESS=y
++# CONFIG_FW_LOADER_COMPRESS_XZ is not set
++CONFIG_FW_LOADER_COMPRESS_ZSTD=y
+ CONFIG_INPUT_MOUSEDEV=y
+ CONFIG_INPUT_EVDEV=y
+ CONFIG_KEYBOARD_GPIO=y

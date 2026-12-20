@@ -1,0 +1,52 @@
+From: Iker Pedrosa <ikerpedrosam@gmail.com>
+Subject: [PATCH] riscv: dts: spacemit: describe the RV2 PowerVR GPU
+
+Describe the BXE-2-32 node using the K1 multimedia bus and its APMU
+power domain. Restrict enablement to the Orange Pi RV2 where the device
+has been tested.
+
+Based on: https://lore.kernel.org/r/20261118-orangepi-gpu-v2-1-f68676f844eb@gmail.com
+
+diff --git a/arch/riscv/boot/dts/spacemit/k1.dtsi b/arch/riscv/boot/dts/spacemit/k1.dtsi
+--- a/arch/riscv/boot/dts/spacemit/k1.dtsi
++++ b/arch/riscv/boot/dts/spacemit/k1.dtsi
+@@ -5,6 +5,7 @@
+ 
+ #include <dt-bindings/clock/spacemit,k1-syscon.h>
+ #include <dt-bindings/phy/phy.h>
++#include <dt-bindings/power/spacemit,k1-power.h>
+ 
+ #include "k1-pdma.h"
+ 
+@@ -1537,6 +1538,17 @@
+ 			#size-cells = <2>;
+ 			dma-ranges = <0x0 0x00000000 0x0 0x00000000 0x0 0x80000000>,
+ 				     <0x0 0x80000000 0x1 0x00000000 0x3 0x80000000>;
++
++			gpu: gpu@cac00000 {
++				compatible = "spacemit,k1-gpu", "img,img-bxe-2-32", "img,img-rogue";
++				reg = <0x0 0xcac00000 0x0 0x80000>;
++				interrupts = <75>;
++				clocks = <&syscon_apmu CLK_GPU>;
++				clock-names = "core";
++				resets = <&syscon_apmu RESET_GPU>;
++				power-domains = <&syscon_apmu K1_PMDOMAIN_GPU>;
++				status = "disabled";
++			};
+ 		};
+ 
+ 		network-bus {
+diff --git a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+--- a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+@@ -235,6 +235,10 @@
+ 	};
+ };
+ 
++&gpu {
++	status = "okay";
++};
++
+ &i2c0 {
+ 	/* 40-pin header I2C0 */
+ 	pinctrl-names = "default";

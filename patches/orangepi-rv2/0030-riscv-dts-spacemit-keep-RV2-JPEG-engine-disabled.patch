@@ -1,0 +1,21 @@
+Subject: [PATCH] riscv: dts: spacemit: keep the RV2 JPEG engine disabled
+
+The K1 JPEG driver's probe stalls hardware discovery on the Orange Pi
+RV2. Booting to a serial rescue shell and loading the hardware modules
+in order reproduces the stall at k1_jpeg even with udev stopped.
+Keep the SoC node disabled on this board pending a probe fix.
+
+diff --git a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+--- a/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
++++ b/arch/riscv/boot/dts/spacemit/k1-orangepi-rv2.dts
+@@ -406,10 +406,6 @@
+ 	status = "okay";
+ };
+ 
+-&jpeg {
+-	status = "okay";
+-};
+-
+ &pcie1_phy {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&pcie1_3_cfg>;

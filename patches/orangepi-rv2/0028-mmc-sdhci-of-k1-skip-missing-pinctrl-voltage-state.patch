@@ -1,0 +1,21 @@
+Subject: [PATCH] mmc: sdhci-of-k1: skip missing pinctrl voltage state
+
+The pinctrl states are optional and lookup failures are represented by
+NULL. The Orange Pi RV2 SDIO controller only has a default state, so
+selecting the absent UHS state during 1.8 V power-up crashes in pinctrl.
+Keep the existing pin configuration when no state is defined for the
+requested voltage.
+
+diff --git a/drivers/mmc/host/sdhci-of-k1.c b/drivers/mmc/host/sdhci-of-k1.c
+--- a/drivers/mmc/host/sdhci-of-k1.c
++++ b/drivers/mmc/host/sdhci-of-k1.c
+@@ -428,6 +428,9 @@
+ 		return 0;
+ 	}
+ 
++	if (!state)
++		return 0;
++
+ 	ret = pinctrl_select_state(sdhst->pinctrl, state);
+ 	if (ret) {
+ 		dev_warn(mmc_dev(mmc), "failed to select pinctrl state: %d\n", ret);
