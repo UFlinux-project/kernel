@@ -22,6 +22,7 @@ on:
           - none
           - x86_64
           - nvidia
+          - nvdriver
           - aarch64
           - virt-x86_64
           - virt-aarch64
@@ -73,6 +74,7 @@ jobs:
           [[ "$PROFILE_TARGET" == none ]] || args+=(--target "$PROFILE_TARGET")
           [[ "$GENERATE_PROFILES" != true ]] || args+=(--generate-profiles)
           python3 scripts/test-verify-bcachefs.py
+          python3 scripts/test-nvdriver.py
           python3 scripts/resolve.py "${args[@]}"
           matrix=$(jq -c '{include:[.targets|to_entries[]|{
             target:.key,runner:.value.runner,builder:.value.builder,
@@ -335,6 +337,8 @@ jobs:
           # here, where it happened, instead of leaving it to the publish job.
           driver_error=$(jq -r '.nvidia.error // empty' "work/$TARGET/build.json")
           [[ -z "$driver_error" ]] || echo "::warning::$driver_error"
+          nvdriver_error=$(jq -r '.nvdriver.error // empty' "work/$TARGET/build.json")
+          [[ -z "$nvdriver_error" ]] || echo "::warning::$nvdriver_error"
           unlock_error=$(jq -r '.gpu_unlock.error // empty' "work/$TARGET/build.json")
           [[ -z "$unlock_error" ]] || echo "::warning::$unlock_error"
           if [[ "$REQUIRE_PROFILE" == true ]]; then
@@ -368,6 +372,7 @@ jobs:
     timeout-minutes: 60
     env:
       TARGET: ${{ matrix.target }}
+      BUILDER_ARCH: ${{ matrix.builder }}
       UFLINUX_PKGREL: ${{ github.run_number }}
       UFLINUX_KERNEL_PACKAGES: work/kernel-packages
       UFLINUX_MODULE_SIGNING_KEY: ${{ secrets.UFLINUX_MODULE_SIGNING_KEY }}
@@ -401,7 +406,7 @@ jobs:
           output="work/$TARGET"
           mkdir -p "$output"
           time tar --same-permissions -xf work/compiled.tar.zst -C "$output"
-          if [[ "$TARGET" == *x86_64 || "$TARGET" == nvidia ]]; then
+          if [[ "$BUILDER_ARCH" == x86_64 ]]; then
             tar -xf work/bolt-tool.tar -C "$output"
           else
             command -v llvm-bolt
@@ -643,6 +648,21 @@ jobs:
                   jq -e '.gpu_unlock.version and .gpu_unlock.ref and
                          (.gpu_unlock.firmware | length > 0)' "dist/build-$target.json" >/dev/null
                 fi
+              fi
+            fi
+            if [[ "$target" == nvdriver ]]; then
+              driver=(dist/linux-uflinux-nvdriver-driver-[0-9]*.apk)
+              userspace=(dist/uflinux-nvdriver-[0-9]*.apk)
+              firmware=(dist/uflinux-nvdriver-firmware-pre-gsp-[0-9]*.apk)
+              if jq -e '.nvdriver.error' "dist/build-$target.json" >/dev/null; then
+                [[ ${#driver[@]} == 0 && ${#userspace[@]} == 0 && ${#firmware[@]} == 0 ]]
+                echo "::warning::$(jq -r '.nvdriver.error' "dist/build-$target.json")"
+              else
+                [[ ${#driver[@]} == 1 && ${#userspace[@]} == 1 && ${#firmware[@]} == 1 ]]
+                jq -e '.nvdriver.version and .nvdriver.userspace_version' "dist/build-$target.json" >/dev/null
+                version=${driver[0]#dist/linux-uflinux-nvdriver-driver-}
+                [[ ${userspace[0]} == "dist/uflinux-nvdriver-$version" &&
+                   ${firmware[0]} == "dist/uflinux-nvdriver-firmware-pre-gsp-$version" ]]
               fi
             fi
           done

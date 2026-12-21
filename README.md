@@ -1,11 +1,12 @@
 # UFlinux kernel builder
 
-GitHub Actions builds installable Alpine APKs for seven generic or virtual-machine targets and three board targets. A nightly run resolves upstream sources and skips a release whose inputs have already been published. A manual run can build the whole matrix or export a profiling kernel for a single eligible flavor.
+GitHub Actions builds installable Alpine APKs for eight generic or virtual-machine targets and three board targets. A nightly run resolves upstream sources and skips a release whose inputs have already been published. A manual run can build the whole matrix or export a profiling kernel for a single eligible flavor.
 
 | Target | Alpine architecture | Kernel source |
 |---|---|---|
 | `x86_64`, `aarch64`, `ppc64le`, `riscv64` | Matching Alpine architecture | Latest stable kernel.org release, with Alpine's stable generic configs |
 | `nvidia` | `x86_64` | Same as `x86_64`, plus the latest NVIDIA open GPU kernel modules as a third package |
+| `nvdriver` | `x86_64` | Same as `x86_64`, plus the latest stable NVDRIVER and its matching NVIDIA desktop libraries and firmware |
 | `virt-x86_64`, `virt-aarch64` | `x86_64`, `aarch64` | Same kernel.org source, with Alpine's stable VirtIO guest configs |
 | `orangepi-rv2` | `riscv64` | Newest release of the series its patch set tracks, 7.4 today, release candidate included, with the RV2 patch set and `rv2_defconfig` |
 | `dragon-q6a` | `aarch64` | The kernel referenced by Radxa's latest stable Q6A `linux-qcom` release |
@@ -33,7 +34,7 @@ The generic kernels keep Alpine's CPU baselines. Optimizations use Clang, ThinLT
 
 ### UFlinux profiles
 
-Scheduled releases generate PGO profiles and apply BOLT wherever the release workflow has a compatible rewriter. Scheduled runs skip inputs that already have a published release. To run the same pipeline manually, dispatch the workflow on the default branch with `profile_target=none` and `generate_release_profiles=true`. A manual run that skips profile generation publishes anyway when `force_publish=true`: it ships the default-optimization kernels built without PGO or BOLT, under the same tag as an otherwise identical profile-less build. Force publish needs a full release build, so it cannot be combined with `profile_target`. The workflow independently profiles `x86_64`, `virt-x86_64`, `aarch64`, and `virt-aarch64` using mixed block I/O and loopback TCP in QEMU. Clang instrumentation covers selected built-in block, memory, filesystem, and networking code. The optimized kernel consumes the resulting instrumentation profile without including the counter exporter.
+Scheduled releases generate PGO profiles and apply BOLT wherever the release workflow has a compatible rewriter. Scheduled runs skip inputs that already have a published release. To run the same pipeline manually, dispatch the workflow on the default branch with `profile_target=none` and `generate_release_profiles=true`. A manual run that skips profile generation publishes anyway when `force_publish=true`: it ships the default-optimization kernels built without PGO or BOLT, under the same tag as an otherwise identical profile-less build. Force publish needs a full release build, so it cannot be combined with `profile_target`. The workflow independently profiles `x86_64`, `nvidia`, `nvdriver`, `virt-x86_64`, `aarch64`, and `virt-aarch64` using mixed block I/O and loopback TCP in QEMU. Clang instrumentation covers selected built-in block, memory, filesystem, and networking code. The optimized kernel consumes the resulting instrumentation profile without including the counter exporter.
 
 To collect a profile locally for a generic or virtual target, use matching Alpine build dependencies in both builds:
 
@@ -157,6 +158,10 @@ Set the protected `apk-signing` environment secret `APK_SIGNING_PRIVATE_KEY` to 
 After completing the [verified installation and upgrade guide](https://github.com/UFlinux-project/uflinux/blob/main/docs/apkv3.md), install the matching kernel with `apk add ./linux-uflinux-<target>-<version>-r<revision>.apk`. Alpine's mkinitfs trigger generates `/boot/initramfs-uflinux-<target>`. Point the bootloader at that initramfs and `/boot/vmlinuz-uflinux-<target>`. Generic and VM variants have distinct paths. Each APK also installs its kernel’s symbol map at `/boot/System.map-uflinux-<target>`. Keep the current boot entry available while testing a new kernel. Install the GPU and board firmware required by your hardware from your Alpine or UFlinux firmware packages.
 
 The `site.yml` workflow verifies and forwards signed APKv3 packages unchanged to the shared SFTP publisher. The unified feed records the kernel tag in `release.txt`.
+
+NVDRIVER releases publish `linux-uflinux-nvdriver-driver`, `uflinux-nvdriver`, and `uflinux-nvdriver-firmware-pre-gsp` with the kernel and its normal module package. The resolver follows the latest stable NVDRIVER tag and uses its declared R580 desktop ABI to select the NVIDIA installer and firmware manifest. A failed driver build or package verification records an omission in `build-nvdriver.json` and leaves the kernel pair available. To build just this target locally, run `python3 scripts/resolve.py --target nvdriver` followed by `scripts/container.sh nvdriver`.
+
+Before publishing the first NVDRIVER release to the unified feed, deploy the UFLinux repository validator that recognizes the NVDRIVER packages. Make `APK_REPOSITORY_PUBLISHER_SHA` available to the kernel and apps repositories with that UFLinux commit as its value, so both publishers and the origin validate the same package set.
 
 Existing installations need the new P-384 key and Zstandard-enabled apk-tools. Follow the [verified installation and upgrade guide](https://github.com/UFlinux-project/uflinux/blob/main/docs/apkv3.md) before using this feed, or install a fresh image.
 

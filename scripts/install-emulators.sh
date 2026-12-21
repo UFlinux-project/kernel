@@ -24,7 +24,7 @@ case "$target" in
     sudo apt-get update
     sudo apt-get install -y qemu-system-arm
     ;;
-  x86_64|nvidia|virt-x86_64)
+  x86_64|nvidia|nvdriver|virt-x86_64)
     sudo apt-get update
     sudo apt-get install -y qemu-system-x86
     ;;

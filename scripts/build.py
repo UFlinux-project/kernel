@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 
 import kernel_pgo
+import nvdriver
 from resolve import RAW, ROOT, fetch, make_variables
 
 
@@ -485,9 +486,11 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
     # The nvidia flavor ships the out-of-tree open kernel modules instead of nouveau, and
     # keeping nouveau built-in would let it claim the GPU before nvidia.ko is loaded.
     for driver in ("DRM_AMDGPU", "DRM_RADEON", "DRM_NOUVEAU", "DRM_XE"):
-        drop = virt or (driver == "DRM_NOUVEAU" and target.get("nvidia_open"))
+        drop = virt or (driver == "DRM_NOUVEAU" and (target.get("nvidia_open") or target.get("nvdriver_modules")))
         set_config("-d" if drop else "-m", driver)
-    set_config("-m" if name in ("x86_64", "nvidia") else "-d", "DRM_I915")
+    if target.get("nvdriver_modules"):
+        set_config("-d", "NOVA_CORE", "-d", "DRM_NOVA", "-d", "NOVA_DRM")
+    set_config("-m" if name in ("x86_64", "nvidia", "nvdriver") else "-d", "DRM_I915")
     if virt:
         set_config("-e", "PCI", "-e", "EFI", "-e", "EFI_STUB", "-e", "VIRTIO_PCI",
                    "-e", "VIRTIO_MMIO", "-e", "VIRTIO_BLK", "-e", "SCSI", "-e", "BLK_DEV_SD",
@@ -646,7 +649,7 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
         raise SystemExit(f"{name}: modules are not configured for zstd compression")
     if target.get("kernel_compression") == "zstd" and effective.get("KERNEL_ZSTD") != "y":
         raise SystemExit(f"{name}: the kernel image is not configured for zstd compression")
-    expected_i915 = name in ("x86_64", "nvidia")
+    expected_i915 = name in ("x86_64", "nvidia", "nvdriver")
     if (expected_i915 and effective.get("DRM_I915") != "m") or (
             not expected_i915 and effective.get("DRM_I915") in {"y", "m"}):
         raise SystemExit("Unexpected i915 configuration")
@@ -1025,7 +1028,7 @@ def stage(kernel, obj, dest, name, target, kbuild, image, abi):
         (modules / link).unlink(missing_ok=True)
     (modules / "kernel-suffix").write_text(f"-uflinux-{name}\n")
     (modules / "vmlinuz").symlink_to(f"../../../boot/vmlinuz-uflinux-{name}")
-    if name in ("x86_64", "nvidia") and not list(modules.rglob("i915.ko*")):
+    if name in ("x86_64", "nvidia", "nvdriver") and not list(modules.rglob("i915.ko*")):
         raise SystemExit("Missing i915 module")
     if target["arch"] not in {"x86", "powerpc"}:
         dtbs = boot / f"dtbs-uflinux-{name}"
@@ -1272,6 +1275,8 @@ def main():
     stage(kernel, obj, output / "stage", name, target, kbuild, image, abi)
     bcachefs = build_bcachefs(kernel, obj, output / "stage", bcachefs_source, kbuild, abi, jobs)
     driver = nvidia_modules(kernel, obj, output / "stage", output, name, target, abi, jobs) if target.get("nvidia_open") else None
+    nvdriver_record = (nvdriver.build_modules(kernel, obj, output / "stage", output, target, abi, jobs)
+                       if target.get("nvdriver_modules") else None)
     unlock = (gpu_unlock_module(kernel, obj, output / "stage", output, name, target, abi, jobs, driver)
               if target.get("gpu_unlock") else None)
     external = (external_modules(kernel, obj, output / "stage", name, target, kbuild, abi, jobs)
@@ -1306,6 +1311,8 @@ def main():
         omissions["MGLRU"] = "No MGLRU boot-default support in the effective Kconfig"
     if driver and driver.get("error"):
         omissions["NVIDIA open driver"] = driver["error"]
+    if nvdriver_record and nvdriver_record.get("error"):
+        omissions["NVDRIVER"] = nvdriver_record["error"]
     if unlock and unlock.get("error"):
         omissions["NVIDIA gpu-unlock"] = unlock["error"]
     for package in external or []:
@@ -1323,6 +1330,8 @@ def main():
                 "pgo_sha256": pgo_data["sha256"] if pgo else None}
     if driver:
         metadata["nvidia"] = driver
+    if nvdriver_record:
+        metadata["nvdriver"] = nvdriver_record
     if unlock:
         metadata["gpu_unlock"] = unlock
     if args.bolt_baseline and x86:

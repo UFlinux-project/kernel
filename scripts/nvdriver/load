@@ -1,0 +1,5 @@
+#!/bin/sh
+# NVDRIVER does not advertise an automatic PCI modalias.
+case "$(uname -r)" in
+    *-uflinux-nvdriver) exec /sbin/modprobe nvidia_rs_drm ;;
+esac

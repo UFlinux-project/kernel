@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from nvdriver import PACKAGES
 
 PROJECT = Path(__file__).resolve().parents[1]
 TARGETS = json.loads((PROJECT / "targets.json").read_text())
@@ -49,6 +50,8 @@ def packages_by_arch(release):
                    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*(?:_rc[0-9]+)?-r[0-9]+\.apk",
                                    path.name.removeprefix(prefix))]
         modules = list(release.glob(f"{prefix}modules-[0-9]*.apk"))
+        if target == "nvdriver" and not kernels and not modules:
+            continue
         if len(kernels) != 1 or len(modules) != 1 or modules[0].name != (
                 f"{prefix}modules-" + kernels[0].name.removeprefix(prefix)):
             raise SystemExit(f"{target}: missing or mismatched kernel release package pair")
@@ -61,6 +64,13 @@ def packages_by_arch(release):
         if target is None:
             raise SystemExit(f"{path.name}: names no configured kernel target")
         groups.setdefault(TARGETS[target]["apk"], []).append(path)
+    stack = {name: list(release.glob(f"{name}-[0-9]*.apk")) for name in PACKAGES}
+    if any(stack.values()):
+        if (not all(len(paths) == 1 for paths in stack.values())
+                or len({paths[0].name.removeprefix(name + "-") for name, paths in stack.items()}) != 1
+                or not list(release.glob("linux-uflinux-nvdriver-[0-9]*.apk"))):
+            raise SystemExit("Incomplete or mismatched NVDRIVER runtime package set")
+        groups["x86_64"].extend(stack[name][0] for name in PACKAGES if not name.startswith("linux-"))
     return groups
 
 

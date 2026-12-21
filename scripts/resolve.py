@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import tarfile
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -218,6 +219,73 @@ def nvidia_open():
             "url": f"https://codeload.github.com/{repo}/tar.gz/{tag}"}
 
 
+def nvdriver():
+    """Resolve the driver and its desktop ABI together for the entire build."""
+    repo = "nvdriver/nvdriver"
+    try:
+        tag = github(f"{repo}/releases/latest")["tag_name"]
+        if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+            raise ValueError(f"unexpected release tag {tag!r}")
+        ref = commit(repo, tag)
+        url = f"https://codeload.github.com/{repo}/tar.gz/{ref}"
+        baseline = fetch(raw(repo, ref, "version.mk")).decode()
+        version = re.search(r"^REFERENCE_DRIVER_VERSION\s*:=\s*(580\.\d+\.\d+)\s*$",
+                            baseline, re.M)
+        if not version:
+            raise ValueError("the release does not declare the supported R580 desktop ABI")
+        version = version[1]
+        rust = tomllib.loads(fetch(raw(repo, ref, "rust-toolchain.toml")).decode())["toolchain"]
+        channel = rust["channel"]
+        if not re.fullmatch(r"\d+\.\d+\.\d+", channel):
+            raise ValueError(f"expected a numbered Rust release, got {channel!r}")
+        manifest = tomllib.loads(fetch(f"https://static.rust-lang.org/dist/channel-rust-{channel}.toml").decode())
+        toolchain = {}
+        for component, arch in (("rustc", "x86_64-unknown-linux-musl"),
+                                ("rust-std", "x86_64-unknown-none")):
+            record = manifest["pkg"][component]["target"][arch]
+            toolchain[component] = {"url": record["xz_url"], "sha256": record["xz_hash"]}
+
+        firmware_release = github(f"nvdriver/nvdriver-firmware/releases/tags/linux-v{version}")
+        name = f"nvidia-linux-x86_64-{version}-firmware.json"
+        asset = next(item for item in firmware_release["assets"] if item["name"] == name)
+        firmware_url = asset["browser_download_url"]
+        contents = fetch(firmware_url)
+        if asset["digest"] != f"sha256:{hashlib.sha256(contents).hexdigest()}":
+            raise ValueError("the firmware manifest checksum does not match the release")
+        firmware = json.loads(contents)
+        installer = firmware["source"]
+        installer_name = f"NVIDIA-Linux-x86_64-{version}-no-compat32.run"
+        if (firmware["version"] != version or firmware["architecture"] != "x86_64"
+                or installer["url"] != f"https://download.nvidia.com/XFree86/Linux-x86_64/{version}/{installer_name}"
+                or not re.fullmatch(r"[a-f0-9]{64}", installer["sha256"])
+                or installer["sha256"] != installer["expected_checksum"]):
+            raise ValueError("the firmware manifest does not describe the matching NVIDIA installer")
+        images = {Path(item["source_path"]).name: item["sha256"] for item in firmware["files"]
+                  if item["type"] == "standalone" and item["source_path"].startswith("firmware/")}
+        if not {"gsp_tu10x.bin", "gsp_ga10x.bin"} <= images.keys():
+            raise ValueError("the firmware manifest is missing required GSP images")
+
+        # Reuse the distribution's musl/GLVND packaging helpers, pinned as a unit.
+        distro = "UFlinux-project/uflinux"
+        distro_ref = commit(distro, "main")
+        compatibility = {}
+        for name in ("build-gl", "libnvcompat.c", "libnvcompat.map", "COPYING.chimera"):
+            helper = raw(distro, distro_ref, f"aports/uflinux-nvidia/{name}")
+            compatibility[name] = {"url": helper, "sha256": hashlib.sha256(fetch(helper)).hexdigest()}
+        glvnd = "https://codeload.github.com/NVIDIA/libglvnd/tar.gz/refs/tags/v1.7.0"
+        return {
+            "version": tag[1:], "ref": ref, "url": url, "sha256": hashlib.sha256(fetch(url)).hexdigest(),
+            "rust": channel, "toolchain": toolchain, "userspace_version": version,
+            "installer": {"url": installer["url"], "sha256": installer["sha256"]},
+            "firmware": {"ref": firmware_release["tag_name"], "url": firmware_url,
+                         "sha256": asset["digest"].removeprefix("sha256:"), "images": images},
+            "compatibility": compatibility, "compatibility_ref": distro_ref,
+            "glvnd": {"url": glvnd, "sha256": hashlib.sha256(fetch(glvnd)).hexdigest()},
+        }
+    except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
+        return {"error": f"NVDRIVER release inputs are unavailable ({error})"}
+
+
 def make_variables(text):
     """Assignments of a Makefile with its line continuations joined, so values can be matched."""
     return re.sub(r"^\t+", "", text.replace("\\\n", " "), flags=re.M)
@@ -409,6 +477,8 @@ def resolve(selected=None, *, generate_profiles=False):
             if "nvidia" not in drivers:
                 drivers["nvidia"] = nvidia_open()
             target["nvidia"] = drivers["nvidia"]
+        if target.get("nvdriver_modules"):
+            target["nvdriver"] = nvdriver()
         if target.get("gpu_unlock"):
             if "gpu_unlock" not in drivers:
                 drivers["gpu_unlock"] = gpu_unlock()

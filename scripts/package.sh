@@ -18,6 +18,14 @@ modules_package="$package-modules"
 driver_package="$package-nvidia-open"
 release="$version-r$revision"
 abi=$(find /out/stage/lib/modules -mindepth 1 -maxdepth 1 -type d -printf '%f\n')
+if [ "$name" = nvdriver ]; then
+    rm -f /out/linux-uflinux-nvdriver-driver-*.apk /out/uflinux-nvdriver-*.apk
+    # The profiling workload exercises CPU, storage and networking. Defer
+    # userspace packaging so a training run cannot omit the release driver.
+    if [ -z "$profile_guest" ]; then
+        python3 "$(dirname "$0")/nvdriver.py" package /out "$abi" "$revision" "$release" "$key"
+    fi
+fi
 # The module tree is its own package, so a guest only pays for the drivers it needs.
 mkdir -p /out/modules-root/lib
 mv /out/stage/lib/modules /out/modules-root/lib/modules
@@ -25,7 +33,12 @@ mv /out/stage/lib/modules /out/modules-root/lib/modules
 # them, so they ship as a third package. They stay under the same module tree, where depmod runs.
 drivers=/out/modules-root/lib/modules/"$abi"/kernel/drivers/video
 mkdir -p /out/driver-root/lib/modules/"$abi"/kernel/drivers/video
-if [ -d "$drivers" ] && find "$drivers" -maxdepth 1 -name 'nvidia*.ko*' | grep -q .; then
+if [ "$name" = nvdriver ]; then
+    for module in "$drivers"/nvidia_rs*.ko.zst; do
+        [ ! -f "$module" ] || mv "$module" /out/driver-root/lib/modules/"$abi"/kernel/drivers/video/
+    done
+    nvidia=
+elif [ -d "$drivers" ] && find "$drivers" -maxdepth 1 -name 'nvidia*.ko*' | grep -q .; then
     mv "$drivers"/nvidia* /out/driver-root/lib/modules/"$abi"/kernel/drivers/video/
     nvidia=1
 else
@@ -96,6 +109,11 @@ if [ -n "$nvidia" ]; then
             /out/stage/usr/share/licenses/
     fi
 fi
+if [ "$name" = nvdriver ]; then
+    for module in /out/driver-root/lib/modules/"$abi"/kernel/drivers/video/nvidia_rs*.ko.zst; do
+        [ ! -f "$module" ] || mv "$module" "/out/stage/lib/modules/$abi/kernel/drivers/video/"
+    done
+fi
 rm -rf /out/modules-root /out/driver-root
 cp "$key.pub" /out/
 
@@ -108,6 +126,9 @@ expected=2
 i=0
 apks=
 for apk in /out/*.apk; do
+    case "${apk##*/}" in
+        linux-uflinux-nvdriver-driver-*|uflinux-nvdriver-*) continue ;;
+    esac
     i=$((i + 1))
     cp "$apk" "/guest/$(basename "$apk")"
     apks="$apks /$(basename "$apk")"
@@ -186,12 +207,15 @@ if [ -n "$unlock" ]; then
     test "$(grep -cE "(usr/)?lib/firmware/gpu-unlock/$unlock_nv/" /out/gpu-unlock-initramfs)" = "$count"
     rm -f /out/gpu-unlock-initramfs
 fi
+if [ "$name" = nvdriver ] && [ -z "$profile_guest" ]; then
+    python3 "$(dirname "$0")/nvdriver.py" verify /out "$abi" "$revision" /guest "$signer"
+fi
 cp "/guest/boot/initramfs-uflinux-$name" /out/initramfs
 chmod 644 /out/initramfs
 /out/apk-zstd verify /out/*.apk
 
 case "$name" in
-  x86_64|nvidia|aarch64|ppc64le|virt-*) ;;
+  x86_64|nvidia|nvdriver|aarch64|ppc64le|virt-*) ;;
   *) exit 0;;
 esac
 if [ -n "$profile_guest" ]; then
