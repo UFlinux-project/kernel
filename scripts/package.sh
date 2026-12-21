@@ -194,10 +194,6 @@ case "$name" in
   x86_64|nvidia|aarch64|ppc64le|virt-*) ;;
   *) exit 0;;
 esac
-apk add --no-progress bcachefs-tools
-truncate -s 0 /out/boot-test-bcachefs.raw
-truncate -s 512M /out/boot-test-bcachefs.raw
-bcachefs format --compression=lz4 --data_checksum=crc64 --metadata_checksum=crc64 /out/boot-test-bcachefs.raw >/dev/null
 if [ -n "$profile_guest" ]; then
     apk --root /guest add --no-progress fio iperf3
     install -m 755 "$(dirname "$0")/profile-guest.sh" /guest/sbin/uflinux-profile

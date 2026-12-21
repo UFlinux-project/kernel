@@ -160,3 +160,16 @@ fi
     sh /builder/scripts/package.sh "$@"
     ' sh "$target" "$version" "$revision" "$architecture" \
     "${UFLINUX_PROFILE_GUEST:-}"
+
+# Format on the native builder. QEMU user mode lacks the I/O calls used by
+# bcachefs-tools on PowerPC. The guest still mounts and verifies this disk.
+if [[ -f "$output/boot-test.ext4" ]]; then
+    native_image=$(alpine_image "$resolved" "$builder")
+    "$runtime" run --rm "${container_options[@]}" -v "$output:/out" "$native_image" sh -ec '
+        cp /out/repositories /etc/apk/repositories
+        apk add --no-progress bcachefs-tools
+        truncate -s 0 /out/boot-test-bcachefs.raw
+        truncate -s 512M /out/boot-test-bcachefs.raw
+        bcachefs format --compression=lz4 --data_checksum=crc64 --metadata_checksum=crc64 /out/boot-test-bcachefs.raw >/dev/null
+    '
+fi
