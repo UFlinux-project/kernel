@@ -240,14 +240,15 @@ test -b /dev/vda
 test -b /dev/vdb
 modprobe bcachefs
 grep -q '^bcachefs ' /proc/modules
-mkdir /bcachefs-test
-mount -t bcachefs /dev/vdb /bcachefs-test
-yes 'UFlinux Bcachefs smoke test' | head -c 2097152 >/bcachefs-test/sample
-sha256sum /bcachefs-test/sample >/bcachefs.sha256
-umount /bcachefs-test
-mount -t bcachefs /dev/vdb /bcachefs-test
-sha256sum -c /bcachefs.sha256
-umount /bcachefs-test
+# The initramfs can mount the root read-only. Keep scratch files on devtmpfs.
+mkdir /dev/bcachefs-test
+mount -t bcachefs /dev/vdb /dev/bcachefs-test
+yes 'UFlinux Bcachefs smoke test' | head -c 2097152 >/dev/bcachefs-test/sample
+sha256sum /dev/bcachefs-test/sample >/dev/bcachefs.sha256
+umount /dev/bcachefs-test
+mount -t bcachefs /dev/vdb /dev/bcachefs-test
+sha256sum -c /dev/bcachefs.sha256
+umount /dev/bcachefs-test
 @TAINT@
 echo UFLINUX_BOOT_OK
 poweroff -f

@@ -1,0 +1,335 @@
+name: Resume tested kernel release for v0.3.4
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  resolve:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.sources.outputs.matrix }}
+      fingerprint: ${{ steps.sources.outputs.fingerprint }}
+      generate_profiles: 'true'
+      full_release: 'true'
+      publish: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50712458019
+          name: resolved-inputs
+          path: work
+      - id: sources
+        env:
+          ARM_BOLT: ${{ vars.KERNEL_AARCH64_BOLT_RUNNER }}
+          GENERATE_PROFILES: 'true'
+        run: |
+          test "$(jq -r .fingerprint work/resolved.json)" = 7f2a878ccfa680a71ccc6b1513721714b88a4a324ee68b188842a718d9fdba3b
+          matrix=$(jq -c '{include:[.targets|to_entries[]|{
+            target:.key,runner:.value.runner,builder:.value.builder,
+            profile:(.value.profiles != false and .value.source == "stable" and
+                     (.value.apk == "x86_64" or .value.apk == "aarch64"))
+          }]}' work/resolved.json)
+          profile_matrix=$(jq -c '{include:[.include[]|select(.profile)]}' <<< "$matrix")
+          bolt_matrix=$(jq -c --arg arm "$ARM_BOLT" '{include:[.include[]|select(.builder == "x86_64" or $arm != "")]}' <<< "$profile_matrix")
+          source_hash=$(jq -r .fingerprint work/resolved.json)
+          recipe_hash=$(git ls-tree -r HEAD -- scripts patches profiles targets.json .github/workflows/kernels.yml | sha256sum | cut -d' ' -f1)
+          bolt_policy=
+          if [[ "$GENERATE_PROFILES" == true ]]; then
+            bolt_policy=$bolt_matrix
+          fi
+          fingerprint=$(printf '%s\n' "$source_hash" "$recipe_hash" "$GENERATE_PROFILES" "$bolt_policy" | sha256sum | cut -d' ' -f1)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.target == 'ppc64le' && 120 || 60 }}
+    env:
+      TARGET: ${{ matrix.target }}
+      PROFILE_TARGET: none
+      UFLINUX_PKGREL: '78'
+      BOLT_RELEASE: ${{ matrix.profile && needs.resolve.outputs.generate_profiles == 'true' && (matrix.builder == 'x86_64' || vars.KERNEL_AARCH64_BOLT_RUNNER != '') }}
+      UFLINUX_MODULE_SIGNING_KEY: ${{ secrets.UFLINUX_MODULE_SIGNING_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50712458019
+          name: resolved-inputs
+          path: work
+      - name: Install emulators
+        run: scripts/install-emulators.sh "$TARGET"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50712458019
+          name: ${{ env.BOLT_RELEASE == 'true' && 'rewritten' || 'compiled' }}-${{ matrix.target }}
+          path: work
+      - name: Package and install-test kernel
+        run: |
+          mkdir -p "work/$TARGET"
+          archive=compiled
+          [[ "$BOLT_RELEASE" != true ]] || archive=rewritten
+          time tar -xf "work/$archive.tar.zst" -C "work/$TARGET"
+          time env UFLINUX_KERNEL_PHASE=package scripts/container.sh "$TARGET" work/resolved.json "work/$TARGET"
+      - name: Boot-test packaged kernel
+        run: time scripts/boot-test.sh "$TARGET" "work/$TARGET"
+      - name: Collect release files
+        run: |
+          mkdir -p dist
+          cp work/"$TARGET"/*.apk work/"$TARGET"/source-*.tar.zst dist/
+          cp work/"$TARGET"/build.json "dist/build-$TARGET.json"
+          # One copy of the embedded module-signing certificate per release: every flavor is
+          # built with the same key, so the generic x86_64 build publishes it. In a package the
+          # file is per-flavor, so that two kernels can share a root.
+          if [[ "$TARGET" == x86_64 && -f work/"$TARGET"/stage/boot/module-cert-uflinux-x86_64.x509 ]]; then
+            cp work/"$TARGET"/stage/boot/module-cert-uflinux-x86_64.x509 dist/uflinux-module-cert.x509
+          fi
+          case "$TARGET" in
+            x86_64|aarch64|orangepi-rv2|ppc64le)
+              arch=$(jq -r --arg target "$TARGET" '.[$target].apk' targets.json)
+              cp work/"$TARGET"/apk-zstd "dist/apk-zstd-$arch"
+              ;;
+          esac
+          if [[ "$TARGET" == x86_64 ]]; then
+            cp work/"$TARGET"/source-apk-zstd.tar.gz dist/
+          fi
+          if [[ "$PROFILE_TARGET" != none ]]; then
+            zstd -T2 "work/$TARGET/vmlinux" -o "dist/vmlinux-$TARGET.zst"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-${{ matrix.target }}
+          path: dist
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.resolve.outputs.full_release == 'true'
+        with:
+          name: install-${{ matrix.target }}
+          path: |
+            work/${{ matrix.target }}/*.apk
+            work/${{ matrix.target }}/*.ec.pem.pub
+            work/${{ matrix.target }}/apk-zstd
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: diagnostics-${{ matrix.target }}
+          path: |
+            work/${{ matrix.target }}/kernel.config
+            work/${{ matrix.target }}/boot-test.log
+          overwrite: true
+
+  coexist:
+    needs: [resolve, build]
+    # !cancelled() keeps a dev release alive: without profiles the bolt job is skipped, and a
+    # skipped job would otherwise cascade down the needs graph and skip this job too, so a
+    # force-published release would never reach publish.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.resolve.outputs.full_release == 'true' }}
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET_ARCH: ${{ matrix.arch }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50712458019
+          name: resolved-inputs
+          path: work
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: install-${{ matrix.arch }}
+          path: work/generic
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: install-virt-${{ matrix.arch }}
+          path: work/virt
+      - name: Install generic and guest kernels together
+        run: |
+          source scripts/container.sh
+          image=$(alpine_image work/resolved.json "$TARGET_ARCH")
+          series=$(jq -r '.alpine.x86_64.series' work/resolved.json)
+          docker run --rm -v "$PWD/work:/work:ro" -v "$PWD/scripts:/scripts:ro" "$image" sh -ec '
+            printf "https://cdn.alpinelinux.org/%s/main\n" "$1" >/etc/apk/repositories
+            . /scripts/guest-root.sh
+            install_guest_root "$2"
+            for flavor in generic virt; do
+              key_name=$(ls "/work/$flavor/"*.ec.pem.pub)
+              cp "$key_name" "/guest/etc/apk/keys/${key_name##*/}"
+              # Each flavor publishes a kernel package and a matching -modules package.
+              find "/work/$flavor" -name "*.apk" -type f -exec cp {} "/guest/" \;
+            done
+            cp /work/generic/apk-zstd /guest/tmp/apk-zstd
+            chmod +x /guest/tmp/apk-zstd
+            chroot /guest sh -ec "/tmp/apk-zstd add /*.apk"
+            for flavor in "$2" "virt-$2"; do
+              test -s "/guest/boot/vmlinuz-uflinux-$flavor"
+              test -s "/guest/boot/initramfs-uflinux-$flavor"
+            done
+          ' sh "$series" "$TARGET_ARCH"
+
+  publish:
+    environment: apk-signing
+    needs: [resolve, build, coexist]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.coexist.result == 'success' && needs.resolve.outputs.publish == 'true' }}
+    runs-on: ubuntu-26.04
+    concurrency:
+      group: kernels-publish-${{ needs.resolve.outputs.fingerprint }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
+      GENERATED_PROFILES: ${{ needs.resolve.outputs.generate_profiles == 'true' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kernel-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50712458019
+          name: resolved-inputs
+          path: work
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.resolve.outputs.generate_profiles == 'true'
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50712458019
+          pattern: "*-profile-*"
+          path: work/release-profiles
+      - name: Check release assets
+        run: |
+          shopt -s nullglob
+          for target in $(jq -r 'keys[]' targets.json); do
+            files=(dist/linux-uflinux-"$target"-[0-9]*.apk)
+            [[ ${#files[@]} == 1 ]]
+            modules=(dist/linux-uflinux-"$target"-modules-[0-9]*.apk)
+            [[ ${#modules[@]} == 1 ]]
+            test -s "dist/build-$target.json"
+            test -s "dist/source-$target.tar.zst"
+            if [[ "$(jq -r --arg target "$target" '.[$target].nvidia_open // false' targets.json)" == true ]]; then
+              # The out-of-tree driver is its own package, versioned with the driver. NVIDIA only
+              # supports kernels as new as the driver itself, so a newer kernel can fail the driver
+              # build; that costs the driver package, not the release, but it has to be visible.
+              driver=(dist/linux-uflinux-"$target"-nvidia-open-[0-9]*.apk)
+              if [[ ${#driver[@]} == 1 ]]; then
+                jq -e '.nvidia.version' "dist/build-$target.json" >/dev/null
+              elif jq -e '.nvidia.error' "dist/build-$target.json" >/dev/null; then
+                echo "::warning::$(jq -r '.nvidia.error' "dist/build-$target.json")"
+              else
+                echo "::error::The $target flavor has neither a driver package nor a recorded driver failure"
+                exit 1
+              fi
+              # gpu-unlock rides in the driver package, so it is only expected when that package
+              # exists. Its firmware is generated at build time, so a recorded release without any
+              # firmware file means the generation step silently produced nothing.
+              if [[ "$(jq -r --arg target "$target" '.[$target].gpu_unlock // false' targets.json)" == true &&
+                    ${#driver[@]} == 1 ]]; then
+                if jq -e '.gpu_unlock.error' "dist/build-$target.json" >/dev/null; then
+                  echo "::warning::$(jq -r '.gpu_unlock.error' "dist/build-$target.json")"
+                else
+                  jq -e '.gpu_unlock.version and .gpu_unlock.ref and
+                         (.gpu_unlock.firmware | length > 0)' "dist/build-$target.json" >/dev/null
+                fi
+              fi
+            fi
+          done
+          for arch in $(jq -r '[.[] | .apk] | unique[]' targets.json); do
+            test -s "dist/apk-zstd-$arch"
+          done
+          test -s dist/source-apk-zstd.tar.gz
+          cp work/resolved.json dist/
+          if [[ "$GENERATED_PROFILES" == true ]]; then
+            PROFILE_FINGERPRINT=$(cd work/release-profiles && sha256sum -- */*.json */kernel.* | sha256sum | cut -d' ' -f1)
+            printf '%s\n' "$PROFILE_FINGERPRINT" > dist/profile-fingerprint.txt
+          fi
+          printf '%s\n' "$FINGERPRINT" > dist/input-fingerprint.txt
+          source scripts/container.sh
+          alpine_image work/resolved.json x86_64 > work/signing-image
+      - name: Build Zstandard-enabled signing tool
+        run: |
+          series=$(jq -r '.alpine.x86_64.series' work/resolved.json)
+          aports_ref=$(jq -er .aports work/resolved.json)
+          docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$PWD/work:/work" \
+            "$(cat work/signing-image)" sh -ec '
+              printf "https://cdn.alpinelinux.org/%s/main\n" "$1" >/etc/apk/repositories
+              sh /scripts/build-apk-zstd.sh "$2" "$1" /work/signing-tools
+            ' sh "$series" "$aports_ref"
+      - name: Sign and verify APKs
+        env:
+          UFLINUX_APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_PRIVATE_KEY }}
+        run: |
+          series=$(jq -r '.alpine.x86_64.series' work/resolved.json)
+          docker run --rm -e UFLINUX_APK_SIGNING_KEY -v "$PWD/dist:/dist" \
+            -v "$PWD/work/signing-tools/apk-zstd:/apk-zstd:ro" \
+            -v "$PWD/scripts:/scripts:ro" "$(cat work/signing-image)" sh -ec '
+              printf "https://cdn.alpinelinux.org/%s/main\n" "$1" >/etc/apk/repositories
+              apk add --no-progress openssl python3 kmod
+              python3 /scripts/verify-bcachefs.py --release /dist --resolved /dist/resolved.json --apk /apk-zstd
+              UFLINUX_APK=/apk-zstd python3 /scripts/sign.py /dist
+            ' sh "$series"
+      - name: Publish complete release
+        run: |
+          tag="kernels-${FINGERPRINT:0:24}"
+          if state=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ "$state" == false ]]; then exit 0; fi
+          else
+            # A long build is usually behind main by the time it publishes, and
+            # GitHub rejects a GITHUB_TOKEN release whose target_commitish is
+            # not the current default branch tip, so let the release target the
+            # branch and record the producing commit in the notes instead.
+            gh release create "$tag" --draft --title "UFlinux kernels ${FINGERPRINT:0:12}" \
+              --notes "Signed Alpine kernel APKs built from ${GITHUB_SHA}. See the build manifests and SHA256SUMS."
+          fi
+          expected=$(find dist -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          existing=$(gh release view "$tag" --json assets --jq '.assets[].name')
+          while IFS= read -r asset; do
+            if [[ -n "$asset" && ! -f "dist/$asset" ]]; then
+              gh release delete-asset "$tag" "$asset" --yes
+            fi
+          done <<< "$existing"
+          gh release upload "$tag" dist/* --clobber
+          actual=$(gh release view "$tag" --json assets --jq '.assets[].name' | LC_ALL=C sort)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::The uploaded release assets differ from the local release files"
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true
+            exit 1
+          fi
+          gh release edit "$tag" --draft=false
