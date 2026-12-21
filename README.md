@@ -68,7 +68,10 @@ The measured baseline for `virt-x86_64` was about 25.7 MiB resident at `Freeing 
 
 - `KALLSYMS_ALL` and `LATENCYTOP` are off. `LATENCYTOP` selects both `KALLSYMS_ALL` and `SCHEDSTATS`, so all three are cleared in one pass. `KALLSYMS_ALL` alone is 1.4 MiB of `.rodata` on the guest flavor. `KALLSYMS` stays on, so `perf`, `ftrace`, and lockdep still resolve symbols.
 - `LOG_BUF_SHIFT` is 16 and `DYNAMIC_DEBUG` is off, which removes 288 KiB of static log buffers and 100 KiB of `_ddebug` tables.
-- `NR_CPUS` and `HZ` are per-flavor: 512 for the ARM64 flavors, 256 for the x86_64 flavors, 8 for Orange Pi, 4 for Raspberry Pi; 1000 Hz on generic flavors, 300 Hz in the guests, and the vendor value on the boards. Per-CPU allocations and the scheduler tick both scale with these.
+- `NR_CPUS` is set per flavor and controls per-CPU allocations. All flavors use tickless idle (`CONFIG_NO_HZ_IDLE=y`). The scheduler tick runs at 1000 Hz on active CPUs, with a 300 Hz rate on the SpacemiT K1 kernel (`orangepi-rv2`).
+- All flavors default to full preemption (`CONFIG_PREEMPT=y`) and enable scheduler autogrouping (`CONFIG_SCHED_AUTOGROUP=y`). The `x86_64`, `nvidia`, and `virt-x86_64` flavors use the ORC stack unwinder (`CONFIG_UNWINDER_ORC=y`).
+- All flavors compile in Kernel Samepage Merging (`CONFIG_KSM=y`) and Pressure Stall Information (`CONFIG_PSI=y`). KSM scanning starts off. PSI accounting starts on and reports CPU, memory, and I/O pressure under `/proc/pressure/`.
+- All flavors enable block-I/O cgroups and throttling, BPF JIT support, and ZRAM writeback support. The Zswap shrinker is on by default. ZRAM writeback requires a backing device.
 - `INIT_ON_ALLOC_DEFAULT_ON` and `IKCONFIG` are per-flavor. `SCHEDSTATS` is opt-in.
 - `MODULE_UNLOAD` stays on everywhere: it is the only way a rarely used driver returns its memory at runtime.
 - `TRIM_UNUSED_KSYMS` is deliberately never enabled. It shrinks the export table to what in-tree modules use, which breaks out-of-tree DKMS builds against the full table.
@@ -91,6 +94,10 @@ Every modules APK ships `kernel/fs/bcachefs/bcachefs.ko.zst`. The resolver selec
 On PPC64LE, the builder applies compatibility fixes for affected versions. The module reads the page-cache order when sizing the writeback buffer pool, uses the kernel's C warning path when Rust warning assembly is unavailable, and keeps unused 32-bit futex types opaque.
 
 Publication requires the matching Bcachefs version, module ABI, signer, and dependency entries in every modules APK. Boot tests exercise load, write, and remount on x86_64, ARM64, and PPC64LE. Install Alpine's `bcachefs-tools` to manage Bcachefs data volumes.
+
+All flavors ship Btrfs and the NFSv3 and NFSv4 clients as modules. Kernels ship the `ntfs` driver as a module, with `ntfs3` on Raspberry Pi while its vendor kernel lacks the newer driver. Orange Pi RV2 also ships TUN, EROFS, the NFS server, and the SMB server as modules and enables fscrypt and fs-verity.
+
+KVM ships as modules on x86_64, RISC-V, and PPC64LE. ARM64 kernels build in KVM because their Kconfig exposes it as a boolean.
 
 ### The `nvidia` flavor
 

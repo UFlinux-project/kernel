@@ -442,16 +442,38 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
                "-e", "TRANSPARENT_HUGEPAGE", "-d", "TRANSPARENT_HUGEPAGE_ALWAYS",
                "-d", "TRANSPARENT_HUGEPAGE_NEVER", "-e", "TRANSPARENT_HUGEPAGE_MADVISE",
                "-e", "LRU_GEN", "-e", "LRU_GEN_ENABLED", "-e", "SWAP", "-e", "ZSWAP", "-d", "ZSWAP_DEFAULT_ON",
-               "-e", "ZSWAP_COMPRESSOR_DEFAULT_ZSTD", "-e", "CRYPTO_LZ4", "-e", "CRYPTO_ZSTD",
-               "-m", "ZRAM", "-e", "ZRAM_BACKEND_LZ4", "-e", "ZRAM_BACKEND_ZSTD",
+               "-e", "ZSWAP_COMPRESSOR_DEFAULT_ZSTD", "-e", "ZSWAP_SHRINKER_DEFAULT_ON",
+               "-e", "CRYPTO_LZ4", "-e", "CRYPTO_ZSTD",
+               "-m", "ZRAM", "-e", "ZRAM_WRITEBACK", "-e", "ZRAM_BACKEND_LZ4", "-e", "ZRAM_BACKEND_ZSTD",
                "-e", "ZRAM_DEF_COMP_ZSTD", "-e", "MD", "-m", "BLK_DEV_DM",
-               "-m", "DM_THIN_PROVISIONING", "-m", "XFS_FS",
+               "-m", "DM_THIN_PROVISIONING", "-m", "XFS_FS", "-m", "FUSE_FS",
                *(option for key in crypto for option in ("-e", key)))
     set_config("-m", "BCACHEFS_FS", "-e", "QUOTA", "-e", "BCACHEFS_QUOTA",
                "-e", "CRC_OPTIMIZATIONS", "-d", "BCACHEFS_NO_LATENCY_ACCT",
                "-d", "BCACHEFS_DEBUG", "-d", "BCACHEFS_INJECT_TRANSACTION_RESTARTS",
                "-d", "BCACHEFS_TESTS", "-d", "BCACHEFS_LOCK_TIME_STATS",
                "-d", "BCACHEFS_PATH_TRACEPOINTS", "-d", "BCACHEFS_TRANS_KMALLOC_TRACE")
+    set_config("-e", "BLK_CGROUP", "-e", "BLK_DEV_THROTTLING", "-e", "BPF_SYSCALL", "-e", "BPF_JIT",
+               "-e", "VIRTUALIZATION")
+    # The Raspberry Pi 6.18 tree predates the new ntfs driver.
+    ntfs, other_ntfs = "NTFS_FS", "NTFS3_FS"
+    if name == "rpi" and not (kernel / "fs/ntfs/Kconfig").is_file():
+        ntfs, other_ntfs = other_ntfs, ntfs
+    set_config("-d", other_ntfs)
+    required_modules = ["FUSE_FS", "BTRFS_FS", "NFS_FS", "NFS_V3", "NFS_V4", ntfs]
+    if name == "orangepi-rv2":
+        required_modules.extend(("TUN", "EROFS_FS", "NFSD", "SMB_SERVER"))
+        set_config("-e", "FS_ENCRYPTION", "-e", "FS_VERITY", "-e", "NFSD_V4")
+    if target["arch"] == "arm64":
+        set_config("-e", "KVM")
+    elif target["arch"] == "powerpc":
+        # KVM is a bool on PowerPC. The Book3S options control the modules.
+        required_modules.extend(("KVM_BOOK3S_64", "KVM_BOOK3S_64_HV"))
+    else:
+        required_modules.append("KVM")
+        if target["arch"] == "x86":
+            required_modules.extend(("KVM_INTEL", "KVM_AMD"))
+    set_config(*(flag for module in required_modules for flag in ("-m", module)))
     if target["arch"] == "powerpc":
         set_config("-e", "PPC64", "-e", "CPU_LITTLE_ENDIAN", "-e", "PPC_PSERIES",
                    "-e", "PPC_POWERNV", "-e", "HVC_CONSOLE", "-e", "VIRTIO_PCI",
@@ -497,6 +519,12 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
     if "hz" in target:
         set_config(*[flag for hz in (100, 250, 300, 1000)
                      for flag in ("-e" if hz == target["hz"] else "-d", f"HZ_{hz}")])
+    set_config("-d", "HZ_PERIODIC", "-d", "NO_HZ_FULL", "-e", "NO_HZ_IDLE")
+    set_config("-e", "KSM", "-e", "PSI", "-d", "PSI_DEFAULT_DISABLED")
+    set_config("-d", "PREEMPT_NONE", "-d", "PREEMPT_VOLUNTARY", "-d", "PREEMPT_LAZY",
+               "-d", "PREEMPT_RT", "-e", "PREEMPT", "-e", "SCHED_AUTOGROUP")
+    if target["arch"] == "x86":
+        set_config("-d", "UNWINDER_FRAME_POINTER", "-d", "UNWINDER_GUESS", "-e", "UNWINDER_ORC")
     # Module loading: sign every module with the release key and store them zstd-compressed.
     # ZSTD_DECOMPRESS is already built in everywhere, so in-kernel decompression is free and
     # keeps initramfs generators from needing their own zstd support.
@@ -552,11 +580,30 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
     effective = normalize()
     if effective.get("BCACHEFS_FS") != "m" or effective.get("BCACHEFS_QUOTA") != "y":
         raise SystemExit(f"{name}: Bcachefs and its quota support are required")
+    for module in required_modules:
+        if effective.get(module) != "m":
+            raise SystemExit(f"{name}: CONFIG_{module}=m is required")
+    if effective.get(other_ntfs) in {"y", "m"}:
+        raise SystemExit(f"{name}: CONFIG_{other_ntfs} must be disabled")
+    if target["arch"] == "arm64" and effective.get("KVM") != "y":
+        raise SystemExit(f"{name}: CONFIG_KVM=y is required")
+    if name == "orangepi-rv2" and any(effective.get(key) != "y" for key in ("FS_ENCRYPTION", "FS_VERITY", "NFSD_V4")):
+        raise SystemExit(f"{name}: fscrypt, fs-verity and NFSv4 server support are required")
     missing = [key for key in bcachefs_dependencies if effective.get(key) not in {"y", "m"}]
     if missing:
         raise SystemExit(f"{name}: missing Bcachefs kernel features: {', '.join(missing)}")
     if effective.get("TRANSPARENT_HUGEPAGE") != "y" or effective.get("TRANSPARENT_HUGEPAGE_MADVISE") != "y":
         raise SystemExit(f"{name}: transparent huge pages must default to madvise")
+    if effective.get("NO_HZ_IDLE") != "y":
+        raise SystemExit(f"{name}: tickless idle is required (CONFIG_NO_HZ_IDLE=y)")
+    for option in ("KSM", "PSI", "PREEMPT", "SCHED_AUTOGROUP", "BLK_CGROUP", "BLK_DEV_THROTTLING",
+                   "BPF_SYSCALL", "BPF_JIT", "ZRAM_WRITEBACK", "ZSWAP_SHRINKER_DEFAULT_ON"):
+        if effective.get(option) != "y":
+            raise SystemExit(f"{name}: CONFIG_{option}=y is required")
+    if effective.get("PSI_DEFAULT_DISABLED") == "y":
+        raise SystemExit(f"{name}: pressure stall accounting must be active by default")
+    if target["arch"] == "x86" and effective.get("UNWINDER_ORC") != "y":
+        raise SystemExit(f"{name}: CONFIG_UNWINDER_ORC=y is required")
     if effective.get(symbol) != "y" or effective.get("DEFAULT_TCP_CONG") != f'"{algorithm}"':
         raise SystemExit("BBRv3 was not built in as the default TCP congestion control")
     missing_crypto = [f"CONFIG_{key}" for key in crypto if effective.get(key) != "y"]
