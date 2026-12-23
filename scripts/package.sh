@@ -285,7 +285,8 @@ script = script.replace("@MGLRU@", 'test "$(( $(cat /sys/kernel/mm/lru_gen/enabl
 script = script.replace("@LE9UO@", """test -r /proc/sys/vm/workingset_protection
 mount -o remount,rw /
 mount -t cgroup2 none /sys/fs/cgroup
-echo +memory >/sys/fs/cgroup/cgroup.subtree_control
+echo "+cpu +memory" >/sys/fs/cgroup/cgroup.subtree_control
+@DMEM@
 mkdir -p /sys/fs/cgroup/reclaim
 echo 67108864 >/sys/fs/cgroup/reclaim/memory.max
 timeout 30 sh -ec '
@@ -297,6 +298,8 @@ timeout 30 sh -ec '
 grep -qx 'oom_kill 0' /sys/fs/cgroup/reclaim/memory.events
 rmdir /sys/fs/cgroup/reclaim
 """ if "source" in meta["patches"]["le9uo"] else ':')
+script = script.replace("@DMEM@", "echo +dmem >/sys/fs/cgroup/cgroup.subtree_control; test -r /sys/fs/cgroup/dmem.capacity"
+                        if meta.get("dmem") else ":")
 path = Path("/guest/sbin/uflinux-test")
 path.write_text(script)
 path.chmod(0o755)

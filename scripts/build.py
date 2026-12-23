@@ -454,6 +454,12 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
                "-d", "BCACHEFS_DEBUG", "-d", "BCACHEFS_INJECT_TRANSACTION_RESTARTS",
                "-d", "BCACHEFS_TESTS", "-d", "BCACHEFS_LOCK_TIME_STATS",
                "-d", "BCACHEFS_PATH_TRACEPOINTS", "-d", "BCACHEFS_TRANS_KMALLOC_TRACE")
+    # Valve's TTM eviction policy is upstream on current stable kernels.
+    # Older vendor kernels may lack the controller or the TTM integration.
+    set_config("-e", "CGROUPS", "-e", "CGROUP_SCHED", "-e", "FAIR_GROUP_SCHED")
+    has_dmem = bool(re.search(r"^config CGROUP_DMEM\b", (kernel / "init/Kconfig").read_text(), re.M))
+    if has_dmem:
+        set_config("-e", "CGROUP_DMEM")
     set_config("-e", "BLK_CGROUP", "-e", "BLK_DEV_THROTTLING", "-e", "BPF_SYSCALL", "-e", "BPF_JIT",
                "-e", "VIRTUALIZATION")
     # The Raspberry Pi 6.18 tree predates the new ntfs driver.
@@ -599,7 +605,9 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
         raise SystemExit(f"{name}: transparent huge pages must default to madvise")
     if effective.get("NO_HZ_IDLE") != "y":
         raise SystemExit(f"{name}: tickless idle is required (CONFIG_NO_HZ_IDLE=y)")
-    for option in ("KSM", "PSI", "PREEMPT", "SCHED_AUTOGROUP", "BLK_CGROUP", "BLK_DEV_THROTTLING",
+    if has_dmem and effective.get("CGROUP_DMEM") != "y":
+        raise SystemExit(f"{name}: CONFIG_CGROUP_DMEM=y is required")
+    for option in ("CGROUPS", "CGROUP_SCHED", "FAIR_GROUP_SCHED", "KSM", "PSI", "PREEMPT", "SCHED_AUTOGROUP", "BLK_CGROUP", "BLK_DEV_THROTTLING",
                    "BPF_SYSCALL", "BPF_JIT", "ZRAM_WRITEBACK", "ZSWAP_SHRINKER_DEFAULT_ON"):
         if effective.get(option) != "y":
             raise SystemExit(f"{name}: CONFIG_{option}=y is required")
@@ -1318,7 +1326,12 @@ def main():
     for package in external or []:
         if package.get("error"):
             omissions[package["dir"]] = package["error"]
-    metadata = {"target": name, "arch": target["apk"], "version": target["version"],
+    ttm_source = kernel / "drivers/gpu/drm/ttm/ttm_bo.c"
+    ttm = ttm_source.read_text() if ttm_source.is_file() else ""
+    dmem = settings.get("CGROUP_DMEM") == "y"
+    metadata = {"target": name, "dmem": dmem,
+                "ttm_vram_protection": dmem and "dmem_cgroup_below_low" in ttm and
+                    "dmem_cgroup_get_common_ancestor" in ttm, "arch": target["apk"], "version": target["version"],
                 "source": target["ref"], "source_url": target["url"], "abi": abi, "patches": records,
                 "pgo": bool(pgo), "pgo_instrumented": args.profile_build, "bolt": bolt_applied, "omissions": omissions,
                 "bbrv3": bbr[0], "mglru": settings.get("LRU_GEN_ENABLED") == "y",
