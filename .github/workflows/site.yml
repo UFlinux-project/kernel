@@ -66,7 +66,7 @@ jobs:
             echo "::error::Set APK_REPOSITORY_PUBLISHER_SHA to the deployed NVDRIVER-aware UFlinux publisher commit"
             exit 1
           fi
-          echo "sha=${PUBLISHER_SHA:-9efc48317a365c1e0bd4c4d7a63749985244020d}" >> "$GITHUB_OUTPUT"
+          echo "sha=${PUBLISHER_SHA:-dcfe4d7aec50351d93b579f1822cb445374dc824}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.release.outputs.changed == 'true'
         with:
@@ -80,7 +80,7 @@ jobs:
   publish:
     needs: prepare
     if: needs.prepare.outputs.changed == 'true'
-    uses: UFlinux-project/uflinux/.github/workflows/publish-apk.yml@9efc48317a365c1e0bd4c4d7a63749985244020d # Unified APK feed
+    uses: UFlinux-project/uflinux/.github/workflows/publish-apk.yml@dcfe4d7aec50351d93b579f1822cb445374dc824 # Unified APK feed
     with:
       publisher_sha: ${{ needs.prepare.outputs.publisher_sha }}
       epoch: ${{ needs.prepare.outputs.epoch }}
