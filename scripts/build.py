@@ -496,7 +496,11 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
         set_config("-d" if drop else "-m", driver)
     if target.get("nvdriver_modules"):
         set_config("-d", "NOVA_CORE", "-d", "DRM_NOVA", "-d", "NOVA_DRM")
-    set_config("-m" if name in ("x86_64", "nvidia", "nvdriver") else "-d", "DRM_I915")
+    pc = name in ("x86_64", "nvidia", "nvdriver")
+    set_config("-m" if pc else "-d", "DRM_I915")
+    firmware_display = ("SYSFB_SIMPLEFB", "DRM_SIMPLEDRM", "ACPI_BGRT", "FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER")
+    if pc:
+        set_config(*(flag for option in firmware_display for flag in ("-e", option)), "-d", "LOGO")
     if virt:
         set_config("-e", "PCI", "-e", "EFI", "-e", "EFI_STUB", "-e", "VIRTIO_PCI",
                    "-e", "VIRTIO_MMIO", "-e", "VIRTIO_BLK", "-e", "SCSI", "-e", "BLK_DEV_SD",
@@ -657,9 +661,14 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
         raise SystemExit(f"{name}: modules are not configured for zstd compression")
     if target.get("kernel_compression") == "zstd" and effective.get("KERNEL_ZSTD") != "y":
         raise SystemExit(f"{name}: the kernel image is not configured for zstd compression")
-    expected_i915 = name in ("x86_64", "nvidia", "nvdriver")
-    if (expected_i915 and effective.get("DRM_I915") != "m") or (
-            not expected_i915 and effective.get("DRM_I915") in {"y", "m"}):
+    if pc:
+        for option in firmware_display:
+            if effective.get(option) != "y":
+                raise SystemExit(f"{name}: CONFIG_{option}=y is required for firmware display handoff")
+        if effective.get("LOGO") == "y":
+            raise SystemExit(f"{name}: disable CONFIG_LOGO to preserve the firmware splash")
+    if (pc and effective.get("DRM_I915") != "m") or (
+            not pc and effective.get("DRM_I915") in {"y", "m"}):
         raise SystemExit("Unexpected i915 configuration")
     if name == "rpi" and effective.get("ARM64_4K_PAGES") != "y":
         raise SystemExit("Raspberry Pi needs a 4 KiB kernel")
