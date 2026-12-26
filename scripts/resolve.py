@@ -27,9 +27,33 @@ LLVM_APT_CODENAME = "resolute"
 BCACHEFS_RELEASES = "https://evilpiepirate.org/bcachefs-tools/"
 
 
-def fetch(url, *, missing=False):
+RETRYABLE = (408, 429, 500, 502, 503, 504)
+
+
+def contents_url(url):
+    """The authenticated API address for one raw-host file, or None when no token can serve it.
+
+    The raw host answers an anonymous reader out of the connection budget of the
+    runner's shared IP, so it returns `503 Backend.max_conn reached` for as long
+    as the whole matrix is asking, and no backoff we can afford outlasts that.
+    The contents endpoint serves the same bytes against the token's own quota,
+    which is the one a run of this size is provisioned for.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.hostname != "raw.githubusercontent.com" or not os.getenv("GH_TOKEN"):
+        return None
+    parts = parsed.path.split("/", 4)
+    if len(parts) != 5:
+        return None
+    return (f"{API}/repos/{parts[1]}/{parts[2]}/contents/{urllib.parse.quote(parts[4], safe='/')}"
+            f"?ref={urllib.parse.quote(parts[3], safe='')}")
+
+
+def fetch(url, *, missing=False, accept=None):
     """Read a URL, riding out the throttling and flakes a matrix run hits on shared runners."""
     headers = {"User-Agent": "uflinux-kernel-builder"}
+    if accept:
+        headers["Accept"] = accept
     token = os.getenv("GH_TOKEN")
     if token and urllib.parse.urlparse(url).hostname == "api.github.com":
         headers["Authorization"] = f"Bearer {token}"
@@ -40,8 +64,11 @@ def fetch(url, *, missing=False):
         except urllib.error.HTTPError as error:
             if missing and error.code == 404:
                 return None
-            if error.code not in (408, 429, 500, 502, 503, 504) or attempt == 4:
-                raise
+            if error.code not in RETRYABLE or attempt == 4:
+                mirror = contents_url(url)
+                if mirror is None or error.code not in RETRYABLE:
+                    raise
+                return fetch(mirror, missing=missing, accept="application/vnd.github.raw")
             # A throttle says how long to wait; anything else backs off on our own.
             asked = error.headers.get("Retry-After")
             delay = int(asked) if asked and asked.isdigit() else 2 ** attempt
