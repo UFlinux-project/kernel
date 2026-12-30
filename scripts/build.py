@@ -71,6 +71,14 @@ def prepare_bcachefs(kernel, source, target, records):
             patches.append("0002-Use-the-kernel-C-warning-path-on-PowerPC.patch")
         if codegen.is_file() and 'const OPAQUE_TYPE: &[&str] = &["fid"];' in codegen.read_text():
             patches.append("0003-Keep-unused-compat-futex-types-opaque.patch")
+        # Bcachefs still uses libclang to read GCC's headers. The Ubuntu
+        # builder's Rust compiler also gates inline asm on PowerPC.
+        rust_makefile = kernel / BCACHEFS_SOURCE / BCACHEFS_KBUILD / "Makefile.rust"
+        vendor_lib = tree / "vendor/kernel/lib.rs"
+        if rust_makefile.is_file() and "-fpatchable-function-entry=" not in rust_makefile.read_text():
+            patches.append("0004-Skip-GCC-patchable-entry-for-bindgen.patch")
+        if vendor_lib.is_file() and "asm_experimental_arch" not in vendor_lib.read_text():
+            patches.append("0005-Enable-POWER-inline-assembly-for-vendored-kernel.patch")
         for name in patches:
             patch = ROOT / "patches/bcachefs" / name
             run("git", "apply", f"--directory={BCACHEFS_SOURCE}", str(patch), cwd=kernel)
@@ -405,12 +413,65 @@ def module_signing_key(kernel, obj, target, name):
     return relative
 
 
+POWER_DRIVERS = ROOT / "configs/ppc64le-drivers.config"
+
+# Check both Kconfig and modules_install. Some options (for example
+# USB_RTL8153_ECM) can produce a related driver without the one we need.
+POWER_MODULES = {
+    "DRM_AMDGPU": "amdgpu", "DRM_RADEON": "radeon", "DRM_XE": "xe",
+    "DRM_NOUVEAU": "nouveau", "DRM_VIRTIO_GPU": "virtio-gpu", "DRM_MGAG200": "mgag200",
+    "I2C_DESIGNWARE_PCI": "i2c-designware-pci", "I2C_NVIDIA_GPU": "i2c-nvidia-gpu",
+    "UCSI_CCG": "ucsi_ccg",
+    "SCSI_IPR": "ipr", "BLK_DEV_NVME": "nvme", "USB_UAS": "uas", "MMC_BLOCK": "mmc_block",
+    "R8169": "r8169", "REALTEK_PHY": "realtek", "USB_RTL8152": "r8152", "IGB": "igb", "IGC": "igc",
+    "IXGBE": "ixgbe", "BNXT": "bnxt_en", "AQTION": "atlantic",
+    "NET_SCH_FQ_CODEL": "sch_fq_codel", "RFKILL": "rfkill", "CFG80211": "cfg80211",
+    "MAC80211": "mac80211", "IWLWIFI": "iwlwifi", "ATH9K": "ath9k",
+    "BT": "bluetooth", "BT_HCIBTUSB": "btusb", "USB_SERIAL": "usbserial",
+    "USB_SERIAL_FTDI_SIO": "ftdi_sio", "USB_SERIAL_CH341": "ch341",
+    "USB_SERIAL_CP210X": "cp210x", "USB_SERIAL_PL2303": "pl2303",
+    "USB_VIDEO_CLASS": "uvcvideo", "USB_PRINTER": "usblp", "SND_USB_AUDIO": "snd-usb-audio",
+    "HID_MULTITOUCH": "hid-multitouch", "HID_WACOM": "wacom", "JOYSTICK_XPAD": "xpad",
+}
+
+
+def check_power_drivers(effective):
+    required = ("CC_IS_GCC", "PPC_4K_PAGES", "DRM_AMD_DC", "DRM_AMD_DC_FP",
+                "DRM_AMDGPU_SI", "DRM_AMDGPU_CIK", "DRM_AMD_DC_SI", "HSA_AMD",
+                "DRM_XE_DISPLAY", "DRM_VIRTIO_GPU_KMS", "DRM_FBDEV_EMULATION", "VT", "VT_CONSOLE",
+                "HVC_CONSOLE", "HVC_OPAL", "WLAN", "NET_SCHED", "HIDRAW")
+    missing = [key for key in required if effective.get(key) != "y"]
+    if missing:
+        raise SystemExit(f"ppc64le: missing built-in features: {', '.join(missing)}")
+    if effective.get("HSA_AMD_SVM") == "y":
+        raise SystemExit("ppc64le: HSA_AMD_SVM triggers a POWER8 hash MMU warning")
+    # A stable kernel update can rename optional symbols. Surface those changes
+    # even when none of the required drivers above have disappeared.
+    dropped = sorted(key for key in values(POWER_DRIVERS) if effective.get(key) not in {"y", "m"})
+    if dropped:
+        print(f"ppc64le: Kconfig dropped optional driver settings: {', '.join(dropped)}", flush=True)
+
+
+def check_power_modules(modules):
+    # modules.order records uncompressed paths even for zstd-compressed builds.
+    # Check every in-tree module as well as the required driver names.
+    installed = {str(path.relative_to(modules)).removesuffix(".zst")
+                 for path in (modules / "kernel").rglob("*.ko*") if path.is_file()}
+    missing = set((modules / "modules.order").read_text().splitlines()) - installed
+    missing.update(set(POWER_MODULES.values()) - {Path(path).stem for path in installed})
+    if missing:
+        raise SystemExit(f"ppc64le: missing installed modules: {', '.join(sorted(missing))}")
+
+
 def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc=False):
     config = obj / ".config"
     if "config_url" in target:
         get(target["config_url"], config)
     else:
         run(*kbuild, *target["defconfig"])
+    if target["arch"] == "powerpc":
+        run("sh", str(kernel / "scripts/kconfig/merge_config.sh"), "-m", "-Q", "-O", str(obj),
+            str(config), str(POWER_DRIVERS), cwd=obj)
     config_tool = [str(kernel / "scripts/config"), "--file", str(config)]
 
     def set_config(*options):
@@ -474,6 +535,14 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
     if target["arch"] == "arm64":
         set_config("-e", "KVM")
     elif target["arch"] == "powerpc":
+        # Xe requires 4 KiB pages. AMD Display Core requires GCC on POWER.
+        # Keep both the local VT and the firmware console available at boot.
+        set_config("-d", "PPC_64K_PAGES", "-e", "PPC_4K_PAGES", "-e", "PCI",
+                   "-e", "NET_VENDOR_REALTEK", "-m", "R8169",
+                   "-m", "DRM", "-e", "DRM_AMD_DC", "-e", "DRM_XE_DISPLAY",
+                   "-e", "DRM_FBDEV_EMULATION", "-e", "DRM_VIRTIO_GPU_KMS",
+                   "-e", "VT", "-e", "VT_CONSOLE", "-e", "HVC_OPAL")
+        required_modules.extend(POWER_MODULES)
         # KVM is a bool on PowerPC. The Book3S options control the modules.
         required_modules.extend(("KVM_BOOK3S_64", "KVM_BOOK3S_64_HV"))
     else:
@@ -670,6 +739,8 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
     if (pc and effective.get("DRM_I915") != "m") or (
             not pc and effective.get("DRM_I915") in {"y", "m"}):
         raise SystemExit("Unexpected i915 configuration")
+    if target["arch"] == "powerpc":
+        check_power_drivers(effective)
     if name == "rpi" and effective.get("ARM64_4K_PAGES") != "y":
         raise SystemExit("Raspberry Pi needs a 4 KiB kernel")
     return effective
@@ -1047,6 +1118,8 @@ def stage(kernel, obj, dest, name, target, kbuild, image, abi):
     (modules / "vmlinuz").symlink_to(f"../../../boot/vmlinuz-uflinux-{name}")
     if name in ("x86_64", "nvidia", "nvdriver") and not list(modules.rglob("i915.ko*")):
         raise SystemExit("Missing i915 module")
+    if target["arch"] == "powerpc":
+        check_power_modules(modules)
     if target["arch"] not in {"x86", "powerpc"}:
         dtbs = boot / f"dtbs-uflinux-{name}"
         if not name.startswith("virt-"):
@@ -1164,7 +1237,10 @@ def main():
                       KBUILD_BUILD_TIMESTAMP="Thu Jan  1 00:00:00 UTC 1970", KBUILD_BUILD_VERSION="1",
                       SOURCE_DATE_EPOCH="0", KCONFIG_NOTIMESTAMP="1", LC_ALL="C")
     gcc = target.get("compiler") == "gcc"
-    toolchain = ["CC=gcc", "HOSTCC=gcc", "HOSTCXX=g++"] if gcc else ["LLVM=1", "LLVM_IAS=1"]
+    prefix = target.get("cross_compile", "")
+    cc = prefix + "gcc" if gcc else "clang"
+    toolchain = ([f"CROSS_COMPILE={prefix}", f"CC={cc}", "HOSTCC=gcc", "HOSTCXX=g++"]
+                 if gcc else ["LLVM=1", "LLVM_IAS=1"])
     kbuild = ["make", "-C", str(kernel), f"O={obj}", f"ARCH={target['arch']}", "LOCALVERSION=", *toolchain]
     if args.apply_collected_bolt:
         apply_collected_bolt(output, name, target, kbuild)
@@ -1208,7 +1284,7 @@ def main():
     bolt, bolt_data = profile(name, "bolt", target)
     settings = configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc)
     flags = ["KCFLAGS=-O3"] if not target.get("disable_o3") else []
-    compiler = run("gcc" if gcc else "clang", "--version", capture=True).splitlines()[0]
+    compiler = run(cc, "--version", capture=True).splitlines()[0]
     identity = {
         "target": name, "source": target["ref"], "patches": records,
         "instrumentation_sha256": kernel_pgo.checksum(Path(kernel_pgo.__file__)),

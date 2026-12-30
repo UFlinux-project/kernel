@@ -1,0 +1,11 @@
+--- a/arch/powerpc/xmon/xmon.c
++++ b/arch/powerpc/xmon/xmon.c
+@@ -481,7 +481,7 @@
+ 	volatile int cmd = 0;
+ 	struct bpt *volatile bp;
+ 	long recurse_jmp[JMP_BUF_LEN];
+-	bool locked_down;
++	volatile bool locked_down;
+ 	unsigned long offset;
+ 	unsigned long flags;
+ #ifdef CONFIG_SMP

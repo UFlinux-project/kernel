@@ -84,7 +84,7 @@ jobs:
           profile_matrix=$(jq -c '{include:[.include[]|select(.profile)]}' <<< "$matrix")
           bolt_matrix=$(jq -c --arg arm "$ARM_BOLT" '{include:[.include[]|select(.builder == "x86_64" or $arm != "")]}' <<< "$profile_matrix")
           source_hash=$(jq -r .fingerprint work/resolved.json)
-          recipe_hash=$(git ls-tree -r HEAD -- scripts patches profiles targets.json .github/workflows/kernels.yml | sha256sum | cut -d' ' -f1)
+          recipe_hash=$(git ls-tree -r HEAD -- scripts configs patches profiles targets.json .github/workflows/kernels.yml | sha256sum | cut -d' ' -f1)
           bolt_policy=
           if [[ "$GENERATE_PROFILES" == true ]]; then
             bolt_policy=$bolt_matrix

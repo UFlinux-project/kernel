@@ -88,7 +88,14 @@ aports_ref=$(jq -er .aports "$resolved")
 series=$(jq -r '.alpine.x86_64.series' "$resolved")
 printf 'https://cdn.alpinelinux.org/%s/main\nhttps://cdn.alpinelinux.org/%s/community\n' "$series" "$series" >"$output/repositories"
 cp "$resolved" "$output/resolved.json"
-if [[ "$phase" != package ]]; then
+if [[ "$target" == ppc64le && "$phase" != package ]]; then
+    # Alpine's native GCC targets the builder. Use the POWER cross compiler
+    # for Kbuild only, then package the staged files on Alpine as usual.
+    "$runtime" run --rm "${container_options[@]}" --platform linux/amd64 \
+        -e UFLINUX_MODULE_SIGNING_KEY -v "$repo:/builder:ro" -v "$output:/out" \
+        docker.io/library/ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c \
+        bash /builder/scripts/compile-power.sh "$profile"
+elif [[ "$phase" != package ]]; then
     build_image=$(alpine_image "$resolved" "$builder")
     # Forwarded only when set; an unset -e argument is simply skipped by the runtime.
     build_options=("${container_options[@]}" -e UFLINUX_MODULE_SIGNING_KEY)

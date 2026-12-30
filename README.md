@@ -12,7 +12,19 @@ GitHub Actions builds installable Alpine APKs for eight generic or virtual-machi
 | `dragon-q6a` | `aarch64` | The kernel referenced by Radxa's latest stable Q6A `linux-qcom` release |
 | `rpi` | `aarch64` | The kernel referenced by the latest stable Pi firmware release, with one 4 KiB `kernel8.img` for Pi 3, 4, and 5 |
 
-The x86_64 targets run on x86_64 workers. ARM64 targets use ARM64 workers. PPC64LE and RISC-V use x86_64 Clang to cross-compile and QEMU user emulation for APK packaging and install validation. The generic PPC64LE kernel ships a little-endian ELF and boots under QEMU pSeries. It builds without PGO or BOLT.
+The x86_64 targets run on x86_64 workers. ARM64 targets use ARM64 workers. PPC64LE and RISC-V cross-compile on x86_64 and use QEMU user emulation for Alpine APK packaging and install validation. RISC-V uses Clang. The PPC64LE builder uses Ubuntu 26.04's `powerpc64le-linux-gnu-gcc` in a separate compile container. It ships a little-endian ELF and boots under QEMU pSeries without PGO or BOLT.
+
+### POWER drivers and serial consoles
+
+The ppc64le build merges [a hardware configuration fragment](configs/ppc64le-drivers.config) into Alpine's POWER base before running `olddefconfig`. It includes portable PCIe, USB and peripheral drivers from the x86_64 and aarch64 configurations. The fragment covers Ethernet, Wi-Fi, Bluetooth, SAS and RAID, USB serial and storage, cameras, audio, input devices and hardware monitoring. Install the firmware packages for your devices.
+
+The kernel uses **4 KiB pages** for discrete Intel Xe cards and GCC for AMD Display Core. The page size affects the entire kernel. Keep a working boot entry and matching modules when upgrading from a 64 KiB kernel. The POWER configuration retains the OPAL and pSeries consoles and excludes i915, x86 laptop drivers and ARM board support.
+
+AMD KFD remains enabled. The ppc64le kernel disables shared virtual memory (`HSA_AMD_SVM`) because registering GPU device memory triggered a hash MMU warning on the POWER8 S814 with a Navi 10 Radeon.
+
+When updating the baseline, compare the two `lts.*.config` files at the `aports` revision in `work/resolved.json` with the final POWER `kernel.config`. Check the dependencies of missing devices before adding them to the fragment. The builder reports options dropped by Kconfig and fails if a required feature or staged module disappears. The pSeries boot test loads representative drivers and checks both `/dev/rfkill` and `fq_codel`.
+
+On UFlinux, **Start UFlinux** runs the graphical greeter on VT1 and keeps the selected HVC available for serial login. **UFlinux serial console** is the text-only recovery entry.
 
 ## Build locally
 
@@ -30,7 +42,7 @@ The prepare-only command stages Bcachefs with Cargo and requires jq and a zstd-c
 
 Place target patches under `patches/<target>/` using numbered `.patch` filenames. Required local and vendor patches apply in order before BBRv3, BORE, and le9uo. BBRv3 is required and is built in as the default TCP congestion control. MGLRU is enabled at boot where the final Kconfig supports it. BORE and le9uo are used when the kernel series has a patch that applies cleanly. A candidate that only fails because the kernel moved past the revision the patch was written against is merged into the newer source instead of being matched by context, keeping both sides where a stable update and the patch add a line in the same place; those patches are recorded as `merged`. Inspect `build-<target>.json` in the release for patch hashes, feature status, and omitted optimizations.
 
-The generic kernels keep Alpine's CPU baselines. Optimizations use Clang, ThinLTO in distributed mode where supported, and `-O3` when the kernel compiles with it. On generic `aarch64`, GUD uses Kbuild’s optimization level because its module link failed Clang’s fortified-read check at `-O3`. The BOLT integration uses the exact linked binary and runs before the boot image is generated.
+The generic kernels keep Alpine's CPU baselines. Clang builds use distributed ThinLTO where supported. The builder tries `-O3` when the kernel compiles with it. On generic `aarch64`, GUD uses Kbuild’s optimization level because its module link failed Clang’s fortified-read check at `-O3`. The BOLT integration uses the exact linked binary and runs before the boot image is generated.
 
 ### UFlinux profiles
 

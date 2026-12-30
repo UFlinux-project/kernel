@@ -1,0 +1,10 @@
+--- a/src/fs/os/linux_kernel/vendor/kernel/lib.rs
++++ b/src/fs/os/linux_kernel/vendor/kernel/lib.rs
+@@ -12,6 +12,7 @@
+ //! do so first instead of bypassing this crate.
+ 
+ #![no_std]
++#![cfg_attr(target_arch = "powerpc64", feature(asm_experimental_arch))]
+ //
+ // Please see https://github.com/Rust-for-Linux/linux/issues/2 for details on
+ // the unstable features in use.

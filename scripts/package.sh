@@ -251,6 +251,17 @@ rm -f /dev/bbr-fifo
 @MGLRU@
 @LE9UO@
 modprobe virtio_net || test -d /sys/class/net/eth0
+if [ "$(uname -m)" = ppc64le ]; then
+    # Exercise the installed modules and dependency database in the pSeries
+    # guest. These drivers can register without physical adapters attached.
+    for driver in igb r8152 btusb ftdi_sio uas uvcvideo mac80211 rfkill sch_fq_codel; do
+        modprobe "$driver"
+        grep -q "^$driver " /proc/modules
+    done
+    test -c /dev/rfkill
+    echo fq_codel >/proc/sys/net/core/default_qdisc
+    grep -qx fq_codel /proc/sys/net/core/default_qdisc
+fi
 @SIGMODULE@
 @TAINT@
 ip link set eth0 up
