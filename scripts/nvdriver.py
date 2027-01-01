@@ -192,12 +192,17 @@ def package(output, abi, release, revision, key):
     firmware_package = "uflinux-nvdriver-firmware-pre-gsp"
     apk = output / "apk-zstd"
     try:
+        if "vaapi" not in info:
+            raise ValueError("resolve NVDRIVER inputs again to include the VA-API sources")
         with tempfile.TemporaryDirectory(dir=output, prefix="nvdriver-packaging-") as temporary:
             work = Path(temporary)
             run("apk", "add", "--no-progress", "alpine-sdk", "gcompat", "libx11-dev", "libxext-dev",
-                "meson", "patchelf", "samurai", "curl")
+                "meson", "patchelf", "samurai", "curl", "clang23", "compiler-rt", "lld23", "llvm23",
+                "gst-plugins-bad-dev", "libdrm-dev", "libva-dev", "mesa-dev")
             upstream = unpack(info, work, "source")
             unpack(info["glvnd"], work, "libglvnd-1.7.0")
+            vaapi = unpack(info["vaapi"]["driver"], work, "nvidia-vaapi-driver")
+            headers = unpack(info["vaapi"]["headers"], work, "nv-codec-headers")
             for name, helper in info["compatibility"].items():
                 download(helper, work / name)
             installer = work / "NVIDIA.run"
@@ -207,6 +212,11 @@ def package(output, abi, release, revision, key):
             installer.unlink()
             root, pre_gsp, modules = (work / name for name in ("userspace", "pre-gsp", "modules"))
             stage_userspace(work, upstream, vendor, info, root, pre_gsp)
+            run("sh", "-ec", '''
+                . "$1/build-vaapi"
+                build_vaapi "$2" "$3" "$1/vaapi-build"
+                package_vaapi "$2" "$3" "$1/vaapi-build" "$4" uflinux-nvdriver
+            ''', "sh", work, vaapi, headers, root)
             for module in driver["modules"]:
                 relative = Path("lib/modules") / abi / INSTALL_DIR / f"{module}.ko.zst"
                 install_file(output / "stage" / relative, modules / relative)
@@ -220,6 +230,7 @@ def package(output, abi, release, revision, key):
                  " ".join((f"{prefix}={release}", f"{driver_package}={version}", f"{firmware_package}={version}",
                            "gcompat", "eudev", "libx11", "libxext", "libxcb", "libdrm", "mesa-gbm",
                            "wayland-libs-client", "wayland-libs-server", "libcrypto3", "libgcc",
+                           "libva", "mesa-egl", "so:libgstcodecparsers-1.0.so.0",
                            *(f"!{name}" for name in CONFLICTS))), "NVDRIVER userspace and GSP firmware"),
             )
             files = []
@@ -231,6 +242,8 @@ def package(output, abi, release, revision, key):
                            "--info", f"url:{PROJECT}", "--info", f"license:{license_name}"]
                 if dependencies:
                     command.extend(("--info", f"depends:{dependencies}"))
+                if name == "uflinux-nvdriver":
+                    command.extend(("--info", "replaces:libva-vdpau-driver"))
                 run(*command, "--output", path)
                 files.append(path)
             run(apk, "verify", *files)
@@ -281,11 +294,19 @@ def verify_guest(output, abi, revision, guest, signer):
         ):
             if not (guest / "lib/firmware" / relative).stat().st_size:
                 raise ValueError(f"empty firmware {relative}")
-        for relative in ("usr/lib/libcuda.so.1", "usr/lib/libnvidia-ml.so.1",
+        for relative in ("usr/lib/libcuda.so.1", "usr/lib/libnvcuvid.so.1", "usr/lib/libnvidia-ml.so.1", "usr/lib/libva.so.2",
                          "usr/lib/libEGL_nvidia.so.0", "usr/lib/gbm/nvidia-drm_gbm.so",
                          "usr/lib/uflinux-nvidia/libEGL.so.1"):
             if not (guest / relative).is_file():
                 raise ValueError(f"unresolved userspace file {relative}")
+        vaapi = Path("usr/lib/dri/nvidia_drv_video.so")
+        installed = guest / vaapi
+        if not installed.is_file() or installed.is_symlink():
+            raise ValueError(f"missing native VA-API driver {vaapi}")
+        symbols = run("readelf", "--dyn-syms", "--wide", installed, stdout=sp.PIPE).stdout
+        if not any(line.endswith(" __vaDriverInit_1_0") for line in symbols.splitlines()):
+            raise ValueError(f"missing libva entry point in {vaapi}")
+        run("chroot", guest, "/lib/ld-musl-x86_64.so.1", "--list", f"/{vaapi}")
         run("chroot", guest, "/usr/bin/nvidia-smi", "--help", stdout=sp.DEVNULL)
     except (OSError, ValueError, sp.CalledProcessError) as error:
         omit(output, metadata, version, f"NVDRIVER failed the package installation check ({error})")

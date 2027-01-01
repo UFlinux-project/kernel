@@ -292,14 +292,26 @@ def nvdriver():
         if not {"gsp_tu10x.bin", "gsp_ga10x.bin"} <= images.keys():
             raise ValueError("the firmware manifest is missing required GSP images")
 
-        # Reuse the distribution's musl/GLVND packaging helpers, pinned as a unit.
+        # Reuse the distribution's userspace build helpers, pinned as a unit.
         distro = "UFlinux-project/uflinux"
         distro_ref = commit(distro, "main")
         compatibility = {}
-        for name in ("build-gl", "libnvcompat.c", "libnvcompat.map", "COPYING.chimera"):
+        for name in ("build-gl", "libnvcompat.c", "libnvcompat.map", "COPYING.chimera", "build-vaapi"):
             helper = raw(distro, distro_ref, f"aports/uflinux-nvidia/{name}")
             compatibility[name] = {"url": helper, "sha256": hashlib.sha256(fetch(helper)).hexdigest()}
         glvnd = "https://codeload.github.com/NVIDIA/libglvnd/tar.gz/refs/tags/v1.7.0"
+        # Keep these pins in step with the distribution's uflinux-nvidia APKBUILD.
+        # The codec headers must support the R580 userspace resolved above.
+        vaapi = {
+            "driver": {
+                "url": "https://codeload.github.com/elFarto/nvidia-vaapi-driver/tar.gz/refs/tags/v0.0.19",
+                "sha256": "5decce34d4ebf2640aad6d694218e985f33af6b126b70ab8616c287192d5f677",
+            },
+            "headers": {
+                "url": "https://codeload.github.com/FFmpeg/nv-codec-headers/tar.gz/refs/tags/n13.0.19.0",
+                "sha256": "86d15d1a7c0ac73a0eafdfc57bebfeba7da8264595bf531cf4d8db1c22940116",
+            },
+        }
         return {
             "version": tag[1:], "ref": ref, "url": url, "sha256": hashlib.sha256(fetch(url)).hexdigest(),
             "rust": channel, "toolchain": toolchain, "userspace_version": version,
@@ -308,6 +320,7 @@ def nvdriver():
                          "sha256": asset["digest"].removeprefix("sha256:"), "images": images},
             "compatibility": compatibility, "compatibility_ref": distro_ref,
             "glvnd": {"url": glvnd, "sha256": hashlib.sha256(fetch(glvnd)).hexdigest()},
+            "vaapi": vaapi,
         }
     except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
         return {"error": f"NVDRIVER release inputs are unavailable ({error})"}
