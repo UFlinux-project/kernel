@@ -602,10 +602,15 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
         set_config(*[flag for hz in (100, 250, 300, 1000)
                      for flag in ("-e" if hz == target["hz"] else "-d", f"HZ_{hz}")])
     set_config("-d", "HZ_PERIODIC", "-d", "NO_HZ_FULL", "-e", "NO_HZ_IDLE")
+    # Bridge uses rootless OCI namespaces and a private ELF interpreter table.
+    set_config("-e", "NAMESPACES", "-e", "USER_NS", "-e", "PID_NS", "-e", "NET_NS",
+               "-e", "IPC_NS", "-e", "UTS_NS", "-e", "SECCOMP", "-e", "SECCOMP_FILTER",
+               "-e", "FUTEX", "-e", "BINFMT_MISC", "-m", "NTSYNC")
     set_config("-e", "KSM", "-e", "PSI", "-d", "PSI_DEFAULT_DISABLED")
     set_config("-d", "PREEMPT_NONE", "-d", "PREEMPT_VOLUNTARY", "-d", "PREEMPT_LAZY",
                "-d", "PREEMPT_RT", "-e", "PREEMPT", "-e", "SCHED_AUTOGROUP")
     if target["arch"] == "x86":
+        set_config("-e", "IA32_EMULATION", "-d", "IA32_EMULATION_DEFAULT_DISABLED")
         set_config("-d", "UNWINDER_FRAME_POINTER", "-d", "UNWINDER_GUESS", "-e", "UNWINDER_ORC")
     # Module loading: sign every module with the release key and store them zstd-compressed.
     # ZSTD_DECOMPRESS is already built in everywhere, so in-kernel decompression is free and
@@ -690,6 +695,14 @@ def configure(kernel, obj, target, name, kbuild, bbr, bcachefs_dependencies, gcc
         raise SystemExit(f"{name}: CONFIG_UNWINDER_ORC=y is required")
     if effective.get(symbol) != "y" or effective.get("DEFAULT_TCP_CONG") != f'"{algorithm}"':
         raise SystemExit("BBRv3 was not built in as the default TCP congestion control")
+    for option in ("USER_NS", "PID_NS", "NET_NS", "IPC_NS", "UTS_NS", "SECCOMP_FILTER",
+                   "FUTEX", "BINFMT_MISC"):
+        if effective.get(option) != "y":
+            raise SystemExit(f"{name}: CONFIG_{option}=y is required for rootless containers")
+    if target["arch"] == "x86" and effective.get("IA32_EMULATION") != "y":
+        raise SystemExit(f"{name}: 32-bit x86 compatibility missing")
+    if effective.get("NTSYNC") not in ("m", "y"):
+        raise SystemExit(f"{name}: NTSYNC support missing")
     missing_crypto = [f"CONFIG_{key}" for key in crypto if effective.get(key) != "y"]
     if missing_crypto:
         raise SystemExit(f"{name}: required crypto options are not built in: {', '.join(missing_crypto)}")
