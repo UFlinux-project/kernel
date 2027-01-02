@@ -307,7 +307,9 @@ def verify_guest(output, abi, revision, guest, signer):
         if not any(line.endswith(" __vaDriverInit_1_0") for line in symbols.splitlines()):
             raise ValueError(f"missing libva entry point in {vaapi}")
         run("chroot", guest, "/lib/ld-musl-x86_64.so.1", "--list", f"/{vaapi}")
-        run("chroot", guest, "/usr/bin/nvidia-smi", "--help", stdout=sp.DEVNULL)
+        # gcompat needs /proc/self/exe. Run the command in the boot test.
+        if not os.access(guest / "usr/bin/nvidia-smi", os.X_OK):
+            raise ValueError("missing executable nvidia-smi")
     except (OSError, ValueError, sp.CalledProcessError) as error:
         omit(output, metadata, version, f"NVDRIVER failed the package installation check ({error})")
     finally:

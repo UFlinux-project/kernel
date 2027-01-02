@@ -228,10 +228,11 @@ from pathlib import Path
 meta = json.loads(Path(sys.argv[1]).read_text())
 sigmodule = sys.argv[2] if len(sys.argv) > 2 else ''
 script = '''#!/bin/sh
-set -eu
+set -eux
 grep -qs " /proc proc " /proc/mounts || mount -t proc proc /proc
 grep -qs " /sys sysfs " /proc/mounts || mount -t sysfs sysfs /sys
 test "$(uname -r)" = "@ABI@"
+@NVSMI@
 test "$(cat /proc/sys/net/ipv4/tcp_congestion_control)" = "@BBR@"
 ip link set lo up
 # Hold the loopback connection open: ss only lists ESTABLISHED sockets, and with
@@ -242,10 +243,21 @@ mkfifo /dev/bbr-fifo
 holder=$!
 nc -l -p 19000 < /dev/bbr-fifo >/dev/null &
 server=$!
+# Under TCG the client can be scheduled before nc starts listening.
+tries=0
+until ss -ltn | grep -q ':19000 '; do
+    tries=$((tries + 1))
+    test "$tries" -lt 10
+    sleep 1
+done
 nc 127.0.0.1 19000 </dev/zero >/dev/null &
 client=$!
-sleep 1
-ss -tin | grep -qw @BBR@
+tries=0
+until ss -tin | grep -qw @BBR@; do
+    tries=$((tries + 1))
+    test "$tries" -lt 5
+    sleep 1
+done
 kill "$server" "$client" "$holder" 2>/dev/null || :
 rm -f /dev/bbr-fifo
 @MGLRU@
@@ -285,6 +297,8 @@ echo UFLINUX_BOOT_OK
 poweroff -f
 '''
 script = script.replace("@ABI@", meta["abi"]).replace("@BBR@", meta["bbrv3"])
+script = script.replace("@NVSMI@", "/usr/bin/nvidia-smi --help >/dev/null"
+                        if Path("/guest/usr/bin/nvidia-smi").exists() else ":")
 # Loading a signed module and then checking the taint word is the only end-to-end proof
 # that the embedded key verifies the signatures the build attached.
 script = script.replace("@SIGMODULE@", f'modprobe {sigmodule}\ngrep -q "^{sigmodule} " /proc/modules'
@@ -315,5 +329,10 @@ path = Path("/guest/sbin/uflinux-test")
 path.write_text(script)
 path.chmod(0o755)
 PY
-truncate -s 640M /out/boot-test.ext4
+# Driver libraries and firmware alone can exceed the old 640 MiB image.
+# Leave room for ext4 metadata and the guest's memory reclaim workload.
+guest_mib=$(du -sm /guest | cut -f1)
+image_mib=$((guest_mib + guest_mib / 4 + 192))
+if [ "$image_mib" -lt 640 ]; then image_mib=640; fi
+truncate -s "${image_mib}M" /out/boot-test.ext4
 mkfs.ext4 -q -F -d /guest /out/boot-test.ext4
